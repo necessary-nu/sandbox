@@ -1,8 +1,3640 @@
-// Rust port of bubblewrap. Syscalls go through raw `libc` in `unsafe`
-// blocks, mirroring the C control flow; memory and strings use owned Rust
-// types. Modules mirror the original translation units.
+// The `bwrap` binary — literal port of bubblewrap.c. Links the shared library
+// modules (utils, bind_mount, network) and carries the sandbox setup, argument
+// parsing, and child-monitoring logic. Syscalls go through raw `libc` in
+// `unsafe`, mirroring the C control flow, flags, and ordering exactly. C's
+// file-scope globals become module-level `static mut`; C `char *` values are
+// carried as raw `*const c_char` pointers (leaked owned CStrings), mirroring
+// the C pointer graph faithfully.
+
 #![allow(dead_code)]
+#![allow(clippy::missing_safety_doc)]
+#![allow(non_upper_case_globals)]
+#![allow(non_camel_case_types)]
+#![allow(static_mut_refs)]
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::missing_transmute_annotations)]
+// The C code assigns ns_uid/ns_gid right after clone() and again in the child
+// branch; the first assignment is dead in the parent branch. Preserved as-is.
+#![allow(unused_assignments)]
+// The literal port mirrors C's declare-at-top / explicit-return / portability
+// cast style; these clippy lints flag that intentional structure.
+#![allow(clippy::needless_late_init)]
+#![allow(clippy::needless_return)]
+#![allow(clippy::unnecessary_cast)]
 
-mod utils;
+use bubblewrap::{bind_mount, network, utils};
 
-fn main() {}
+use bind_mount::bind_mount_result::BIND_MOUNT_SUCCESS;
+use bind_mount::{
+    bind_mount, bind_option_t, die_with_bind_result, BIND_DEVICES, BIND_FAIL_OPEN, BIND_READONLY,
+    BIND_RECURSIVE,
+};
+use network::loopback_setup;
+use utils::{
+    copy_file_data, create_file, create_pid_socketpair, die, die_with_error, die_with_mount_error,
+    ensure_dir, ensure_file, fork_intermediate_child, get_file_mode, get_newroot_path,
+    get_oldroot_path, load_file_at, load_file_data, mkdir_with_parents, pivot_root, raw_clone,
+    read_pid_from_socket, readlink_malloc, send_pid_on_socket, strconcat, strconcat3, warn,
+    write_file_at, write_to_fd, xasprintf, BWRAP_LEVEL_PREFIX,
+};
+
+use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void, CStr, CString};
+use std::mem;
+use std::os::unix::ffi::OsStrExt;
+use std::process;
+use std::ptr;
+use std::ptr::addr_of_mut;
+use std::sync::atomic::Ordering;
+
+// ---------------------------------------------------------------------------
+// errno helpers (utils keeps its own private ones)
+// ---------------------------------------------------------------------------
+fn errno() -> c_int {
+    unsafe { *libc::__errno_location() }
+}
+
+fn set_errno(e: c_int) {
+    unsafe { *libc::__errno_location() = e }
+}
+
+// Retry a syscall returning an int on EINTR (mirrors TEMP_FAILURE_RETRY).
+fn tfr_int(mut f: impl FnMut() -> c_int) -> c_int {
+    loop {
+        let r = f();
+        if r == -1 && errno() == libc::EINTR {
+            continue;
+        }
+        return r;
+    }
+}
+
+fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
+    loop {
+        let r = f();
+        if r == -1 && errno() == libc::EINTR {
+            continue;
+        }
+        return r;
+    }
+}
+
+// Interpret a raw C string pointer as a &CStr.
+unsafe fn cstr<'a>(p: *const c_char) -> &'a CStr {
+    CStr::from_ptr(p)
+}
+
+// Leak an owned CString, returning a stable *const c_char (mirrors the C code's
+// habit of keeping strings allocated for the process lifetime).
+fn leak_cstring(s: CString) -> *const c_char {
+    s.into_raw() as *const c_char
+}
+
+// Local constants not present in the libc crate.
+// PACKAGE_STRING comes from meson (project 'bubblewrap' version '0.12.0').
+const PACKAGE_STRING: &str = "bubblewrap 0.12.0";
+// _LINUX_CAPABILITY_VERSION_3 from <linux/capability.h>.
+const _LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+// CAP_LAST_CAP from <sys/capability.h>; a compile-time value in the C build.
+const CAP_LAST_CAP: c_ulong = 40;
+// EXIT_SUCCESS / EXIT_FAILURE from <stdlib.h>.
+const EXIT_SUCCESS: c_int = 0;
+const EXIT_FAILURE: c_int = 1;
+// We limit the size of a tmpfs to half the architecture's address space.
+const MAX_TMPFS_BYTES: usize = usize::MAX >> 1;
+
+#[inline]
+fn cap_to_mask_0(x: c_ulong) -> u32 {
+    1u32 << (x & 31)
+}
+
+#[inline]
+fn cap_to_mask_1(x: c_ulong) -> u32 {
+    cap_to_mask_0(x.wrapping_sub(32))
+}
+
+// ---------------------------------------------------------------------------
+// Capability syscalls (glibc wrappers, not exposed by the libc crate) and
+// cap_from_name (from libcap, loaded lazily via dlopen since -lcap is not
+// linkable in this build).
+// ---------------------------------------------------------------------------
+#[repr(C)]
+struct cap_user_header {
+    version: u32,
+    pid: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct cap_user_data {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+extern "C" {
+    fn capget(hdr: *mut cap_user_header, data: *mut cap_user_data) -> c_int;
+    fn capset(hdr: *const cap_user_header, data: *const cap_user_data) -> c_int;
+    // GNU extension not exposed by the libc crate; returns a malloc'd string.
+    fn get_current_dir_name() -> *mut c_char;
+}
+
+// cap_from_name(const char *, cap_value_t *) -> int; cap_value_t is int.
+unsafe fn cap_from_name(name: *const c_char, cap: *mut c_int) -> c_int {
+    static mut LIBCAP: *mut c_void = ptr::null_mut();
+    static mut TRIED: bool = false;
+    static mut FN: Option<unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int> = None;
+
+    if !TRIED {
+        TRIED = true;
+        LIBCAP = libc::dlopen(c"libcap.so.2".as_ptr(), libc::RTLD_NOW);
+        if !LIBCAP.is_null() {
+            let sym = libc::dlsym(LIBCAP, c"cap_from_name".as_ptr());
+            if !sym.is_null() {
+                FN = Some(mem::transmute(sym));
+            }
+        }
+    }
+
+    match FN {
+        Some(f) => f(name, cap),
+        None => -1,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Globals to avoid having to use getuid(), since the uid/gid changes at runtime
+// ---------------------------------------------------------------------------
+static mut real_uid: libc::uid_t = 0;
+static mut real_gid: libc::gid_t = 0;
+static mut overflow_uid: libc::uid_t = 0;
+static mut overflow_gid: libc::gid_t = 0;
+static mut argv0: *const c_char = ptr::null();
+static mut host_tty_dev: *const c_char = ptr::null();
+static mut proc_fd: c_int = -1;
+static mut opt_exec_label: *const c_char = ptr::null();
+static mut opt_file_label: *const c_char = ptr::null();
+static mut opt_as_pid_1: bool = false;
+
+static mut opt_argv0: *const c_char = ptr::null();
+static mut opt_chdir_path: *const c_char = ptr::null();
+static mut opt_assert_userns_disabled: bool = false;
+static mut opt_disable_userns: bool = false;
+static mut opt_unshare_user: bool = false;
+static mut opt_unshare_user_try: bool = false;
+static mut opt_unshare_pid: bool = false;
+static mut opt_unshare_ipc: bool = false;
+static mut opt_unshare_net: bool = false;
+static mut opt_unshare_uts: bool = false;
+static mut opt_unshare_cgroup: bool = false;
+static mut opt_unshare_cgroup_try: bool = false;
+static mut opt_needs_devpts: bool = false;
+static mut opt_new_session: bool = false;
+static mut opt_die_with_parent: bool = false;
+static mut opt_sandbox_uid: libc::uid_t = libc::uid_t::MAX; // (uid_t) -1
+static mut opt_sandbox_gid: libc::gid_t = libc::gid_t::MAX; // (gid_t) -1
+static mut opt_sync_fd: c_int = -1;
+static mut opt_block_fd: c_int = -1;
+static mut opt_userns_block_fd: c_int = -1;
+static mut opt_info_fd: c_int = -1;
+static mut opt_json_status_fd: c_int = -1;
+static mut opt_seccomp_fd: c_int = -1;
+static mut opt_sandbox_hostname: *const c_char = ptr::null();
+static mut opt_args_data: *mut c_char = ptr::null_mut(); // owned
+static mut opt_userns_fd: c_int = -1;
+static mut opt_userns2_fd: c_int = -1;
+static mut opt_pidns_fd: c_int = -1;
+static mut opt_tmp_overlay_count: c_int = 0;
+static mut next_perms: c_int = -1;
+static mut next_size_arg: libc::size_t = 0;
+static mut next_overlay_src_count: c_int = 0;
+static mut opt_not_a_security_boundary: bool = false;
+
+// Set if --cap-add or --cap-drop were used
+static mut opt_cap_add_or_drop_used: bool = false;
+// The capability set we'll target, used if above is true
+static mut requested_caps: [u32; 2] = [0, 0];
+
+// ---------------------------------------------------------------------------
+// NsInfo
+// ---------------------------------------------------------------------------
+// [spec:bubblewrap:def:bubblewrap.ns-info]
+struct NsInfo {
+    name: &'static CStr,
+    do_unshare: *mut bool,
+    id: libc::ino_t,
+}
+
+// The C code statically initializes ns_infos with pointers to the opt_unshare_*
+// globals. Those pointers cannot be formed in a Rust const initializer, so the
+// do_unshare pointers are filled in by init_ns_infos() at startup. The trailing
+// {NULL,...} sentinel of the C array is replaced by a fixed length of 6.
+static mut ns_infos: [NsInfo; 6] = [
+    NsInfo {
+        name: c"cgroup",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+    NsInfo {
+        name: c"ipc",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+    NsInfo {
+        name: c"mnt",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+    NsInfo {
+        name: c"net",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+    NsInfo {
+        name: c"pid",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+    NsInfo {
+        name: c"uts",
+        do_unshare: ptr::null_mut(),
+        id: 0,
+    },
+];
+
+unsafe fn init_ns_infos() {
+    ns_infos[0].do_unshare = addr_of_mut!(opt_unshare_cgroup);
+    ns_infos[1].do_unshare = addr_of_mut!(opt_unshare_ipc);
+    // ns_infos[2] is "mnt": do_unshare stays NULL (always read).
+    ns_infos[3].do_unshare = addr_of_mut!(opt_unshare_net);
+    ns_infos[4].do_unshare = addr_of_mut!(opt_unshare_pid);
+    ns_infos[5].do_unshare = addr_of_mut!(opt_unshare_uts);
+}
+
+// ---------------------------------------------------------------------------
+// SetupOpType / SetupOpFlag / SetupOp
+// ---------------------------------------------------------------------------
+// [spec:bubblewrap:def:bubblewrap.setup-op-type]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+enum SetupOpType {
+    SETUP_BIND_MOUNT,
+    SETUP_RO_BIND_MOUNT,
+    SETUP_DEV_BIND_MOUNT,
+    SETUP_OVERLAY_MOUNT,
+    SETUP_TMP_OVERLAY_MOUNT,
+    SETUP_RO_OVERLAY_MOUNT,
+    SETUP_OVERLAY_SRC,
+    SETUP_MOUNT_PROC,
+    SETUP_MOUNT_DEV,
+    SETUP_MOUNT_TMPFS,
+    SETUP_MOUNT_MQUEUE,
+    SETUP_MAKE_DIR,
+    SETUP_MAKE_FILE,
+    SETUP_MAKE_BIND_FILE,
+    SETUP_MAKE_RO_BIND_FILE,
+    SETUP_MAKE_SYMLINK,
+    SETUP_REMOUNT_RO_NO_RECURSIVE,
+    SETUP_SET_HOSTNAME,
+    SETUP_CHMOD,
+}
+use SetupOpType::*;
+
+// [spec:bubblewrap:def:bubblewrap.setup-op-flag]
+// C's `typedef enum` is used as a bitmask (values are OR'd together and the
+// flags field is also assigned 0), so it is ported as an integer type with
+// named bit constants rather than a Rust `enum`.
+type SetupOpFlag = c_int;
+const NO_CREATE_DEST: SetupOpFlag = 1 << 0;
+const ALLOW_NOTEXIST: SetupOpFlag = 1 << 1;
+
+// [spec:bubblewrap:def:bubblewrap.setup-op]
+#[repr(C)]
+struct SetupOp {
+    typ: SetupOpType,
+    source: *const c_char,
+    dest: *const c_char,
+    fd: c_int,
+    flags: SetupOpFlag,
+    perms: c_int,
+    size: libc::size_t, // number of bytes, zero means unset/default
+    next: *mut SetupOp,
+}
+
+static mut ops: *mut SetupOp = ptr::null_mut();
+static mut last_op: *mut SetupOp = ptr::null_mut();
+
+unsafe fn op_append_new() -> *mut SetupOp {
+    let self_ = Box::into_raw(Box::new(SetupOp {
+        typ: SETUP_BIND_MOUNT,
+        source: ptr::null(),
+        dest: ptr::null(),
+        fd: 0,
+        flags: 0,
+        perms: 0,
+        size: 0,
+        next: ptr::null_mut(),
+    }));
+
+    if !last_op.is_null() {
+        (*last_op).next = self_;
+    } else {
+        ops = self_;
+    }
+
+    last_op = self_;
+    self_
+}
+
+// [spec:bubblewrap:def:bubblewrap.setup-op-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-new-fn]
+unsafe fn setup_op_new(typ: SetupOpType) -> *mut SetupOp {
+    let op = op_append_new();
+
+    (*op).typ = typ;
+    (*op).fd = -1;
+    (*op).flags = 0;
+    op
+}
+
+// ---------------------------------------------------------------------------
+// LockFile
+// ---------------------------------------------------------------------------
+// [spec:bubblewrap:def:bubblewrap.lock-file]
+#[repr(C)]
+struct LockFile {
+    path: *const c_char,
+    fd: c_int,
+    next: *mut LockFile,
+}
+
+static mut lock_files: *mut LockFile = ptr::null_mut();
+static mut last_lock_file: *mut LockFile = ptr::null_mut();
+
+unsafe fn lock_file_append_new() -> *mut LockFile {
+    let self_ = Box::into_raw(Box::new(LockFile {
+        path: ptr::null(),
+        fd: 0,
+        next: ptr::null_mut(),
+    }));
+
+    if !last_lock_file.is_null() {
+        (*last_lock_file).next = self_;
+    } else {
+        lock_files = self_;
+    }
+
+    last_lock_file = self_;
+    self_
+}
+
+// [spec:bubblewrap:def:bubblewrap.lock-file-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.lock-file-new-fn]
+unsafe fn lock_file_new(path: *const c_char) -> *mut LockFile {
+    let lock = lock_file_append_new();
+
+    (*lock).path = path;
+    lock
+}
+
+// ---------------------------------------------------------------------------
+// SeccompProgram
+// ---------------------------------------------------------------------------
+// [spec:bubblewrap:def:bubblewrap.seccomp-program]
+#[repr(C)]
+struct SeccompProgram {
+    program: libc::sock_fprog,
+    next: *mut SeccompProgram,
+    // Owns the BPF buffer that program.filter points into (C leaks it via
+    // steal_pointer; here it lives as long as the node).
+    _data: Vec<u8>,
+}
+
+static mut seccomp_programs: *mut SeccompProgram = ptr::null_mut();
+static mut last_seccomp_program: *mut SeccompProgram = ptr::null_mut();
+
+unsafe fn seccomp_program_append_new(data: Vec<u8>) -> *mut SeccompProgram {
+    let self_ = Box::into_raw(Box::new(SeccompProgram {
+        program: libc::sock_fprog {
+            len: 0,
+            filter: ptr::null_mut(),
+        },
+        next: ptr::null_mut(),
+        _data: data,
+    }));
+
+    if !last_seccomp_program.is_null() {
+        (*last_seccomp_program).next = self_;
+    } else {
+        seccomp_programs = self_;
+    }
+
+    last_seccomp_program = self_;
+    self_
+}
+
+// [spec:bubblewrap:def:bubblewrap.seccomp-program-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn]
+unsafe fn seccomp_program_new(fd: *mut c_int) -> *mut SeccompProgram {
+    // load_file_data returns the buffer with an added trailing NUL; the C `len`
+    // out-param is the byte count without that terminator.
+    let data = load_file_data(*fd);
+
+    let data = match data {
+        Some(d) => d,
+        None => die_with_error("Can't read seccomp data"),
+    };
+    let len = data.len() - 1;
+
+    libc::close(*fd);
+    *fd = -1;
+
+    if len % 8 != 0 {
+        die("Invalid seccomp data, must be multiple of 8");
+    }
+
+    let self_ = seccomp_program_append_new(data);
+    (*self_).program.len = (len / 8) as c_ushort;
+    (*self_).program.filter = (*self_)._data.as_ptr() as *mut libc::sock_filter;
+    self_
+}
+
+// [spec:bubblewrap:def:bubblewrap.seccomp-programs-apply-fn]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn]
+unsafe fn seccomp_programs_apply() {
+    let mut program = seccomp_programs;
+
+    while !program.is_null() {
+        if libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER as c_ulong,
+            &(*program).program as *const libc::sock_fprog,
+        ) != 0
+        {
+            if errno() == libc::EINVAL {
+                die("Unable to set up system call filtering as requested: \
+                     prctl(PR_SET_SECCOMP) reported EINVAL. \
+                     (Hint: this requires a kernel configured with \
+                     CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER.)");
+            }
+
+            die_with_error("prctl(PR_SET_SECCOMP)");
+        }
+
+        program = (*program).next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// usage
+// ---------------------------------------------------------------------------
+// [spec:bubblewrap:def:bubblewrap.usage-fn]
+// [spec:bubblewrap:sem:bubblewrap.usage-fn]
+unsafe fn usage(ecode: c_int, use_stdout: bool) -> ! {
+    let a0 = if argv0.is_null() {
+        "bwrap".to_string()
+    } else {
+        cstr(argv0).to_string_lossy().into_owned()
+    };
+
+    let header = format!("usage: {a0} [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
+    let body = "\
+    --help                       Print this help\n\
+    --version                    Print version\n\
+    --args FD                    Parse NUL-separated args from FD\n\
+    --argv0 VALUE                Set argv[0] to the value VALUE before running the program\n\
+    --level-prefix               Prepend e.g. <3> to diagnostic messages\n\
+    --unshare-all                Unshare every namespace we support by default\n\
+    --share-net                  Retain the network namespace (can only combine with --unshare-all)\n\
+    --unshare-user               Create new user namespace (may be automatically implied if not root)\n\
+    --unshare-user-try           Create new user namespace if possible else continue by skipping it\n\
+    --unshare-ipc                Create new ipc namespace\n\
+    --unshare-pid                Create new pid namespace\n\
+    --unshare-net                Create new network namespace\n\
+    --unshare-uts                Create new uts namespace\n\
+    --unshare-cgroup             Create new cgroup namespace\n\
+    --unshare-cgroup-try         Create new cgroup namespace if possible else continue by skipping it\n\
+    --userns FD                  Use this user namespace (cannot combine with --unshare-user)\n\
+    --userns2 FD                 After setup switch to this user namespace, only useful with --userns\n\
+    --disable-userns             Disable further use of user namespaces inside sandbox\n\
+    --assert-userns-disabled     Fail unless further use of user namespace inside sandbox is disabled\n\
+    --pidns FD                   Use this pid namespace (as parent namespace if using --unshare-pid)\n\
+    --uid UID                    Custom uid in the sandbox (requires --unshare-user or --userns)\n\
+    --gid GID                    Custom gid in the sandbox (requires --unshare-user or --userns)\n\
+    --hostname NAME              Custom hostname in the sandbox (requires --unshare-uts)\n\
+    --chdir DIR                  Change directory to DIR\n\
+    --clearenv                   Unset all environment variables\n\
+    --setenv VAR VALUE           Set an environment variable\n\
+    --unsetenv VAR               Unset an environment variable\n\
+    --lock-file DEST             Take a lock on DEST while sandbox is running\n\
+    --sync-fd FD                 Keep this fd open while sandbox is running\n\
+    --bind SRC DEST              Bind mount the host path SRC on DEST\n\
+    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n\
+    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n\
+    --dev-bind-try SRC DEST      Equal to --dev-bind but ignores non-existent SRC\n\
+    --ro-bind SRC DEST           Bind mount the host path SRC readonly on DEST\n\
+    --ro-bind-try SRC DEST       Equal to --ro-bind but ignores non-existent SRC\n\
+    --bind-fd FD DEST            Bind open directory or path fd on DEST\n\
+    --ro-bind-fd FD DEST         Bind open directory or path fd read-only on DEST\n\
+    --remount-ro DEST            Remount DEST as readonly; does not recursively remount\n\
+    --overlay-src SRC            Read files from SRC in the following overlay\n\
+    --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and\n\
+                                 WORKDIR an empty directory on the same filesystem as RWSRC\n\
+    --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs\n\
+    --ro-overlay DEST            Mount overlayfs read-only on DEST\n\
+    --exec-label LABEL           Exec label for the sandbox\n\
+    --file-label LABEL           File label for temporary sandbox content\n\
+    --proc DEST                  Mount new procfs on DEST\n\
+    --dev DEST                   Mount new dev on DEST\n\
+    --tmpfs DEST                 Mount new tmpfs on DEST\n\
+    --mqueue DEST                Mount new mqueue on DEST\n\
+    --dir DEST                   Create dir at DEST\n\
+    --file FD DEST               Copy from FD to destination DEST\n\
+    --bind-data FD DEST          Copy from FD to file which is bind-mounted on DEST\n\
+    --ro-bind-data FD DEST       Copy from FD to file which is readonly bind-mounted on DEST\n\
+    --symlink SRC DEST           Create symlink at DEST with target SRC\n\
+    --seccomp FD                 Load and use seccomp rules from FD (not repeatable)\n\
+    --add-seccomp-fd FD          Load and use seccomp rules from FD (repeatable)\n\
+    --block-fd FD                Block on FD until some data to read is available\n\
+    --userns-block-fd FD         Block on FD until the user namespace is ready\n\
+    --info-fd FD                 Write information about the running container to FD\n\
+    --json-status-fd FD          Write container status to FD as multiple JSON documents\n\
+    --new-session                Create a new terminal session\n\
+    --die-with-parent            Kills with SIGKILL child process (COMMAND) when bwrap or bwrap's parent dies.\n\
+    --as-pid-1                   Do not install a reaper process with PID=1\n\
+    --cap-add CAP                Add cap CAP when running as privileged user\n\
+    --cap-drop CAP                Drop cap CAP when running as privileged user\n\
+    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n\
+    --size BYTES                 Set size of next argument (only for --tmpfs)\n\
+    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n\
+    --not-a-security-boundary    Do not fail hard when some sandbox setup steps fail;\n\
+                                 use only when the sandbox is not a security boundary\n";
+
+    if use_stdout {
+        print!("{header}{body}");
+    } else {
+        eprint!("{header}{body}");
+    }
+    process::exit(ecode);
+}
+
+// If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
+// to the current process when our parent dies.
+// [spec:bubblewrap:def:bubblewrap.handle-die-with-parent-fn]
+// [spec:bubblewrap:sem:bubblewrap.handle-die-with-parent-fn]
+unsafe fn handle_die_with_parent() {
+    if opt_die_with_parent && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+        die_with_error("prctl");
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.block-sigchild-fn]
+// [spec:bubblewrap:sem:bubblewrap.block-sigchild-fn]
+unsafe fn block_sigchild() {
+    let mut mask: libc::sigset_t = mem::zeroed();
+    let mut status: c_int = 0;
+
+    libc::sigemptyset(&mut mask);
+    libc::sigaddset(&mut mask, libc::SIGCHLD);
+
+    if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
+        die_with_error("sigprocmask");
+    }
+
+    // Reap any outstanding zombies that we may have inherited
+    while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
+}
+
+// [spec:bubblewrap:def:bubblewrap.unblock-sigchild-fn]
+// [spec:bubblewrap:sem:bubblewrap.unblock-sigchild-fn]
+unsafe fn unblock_sigchild() {
+    let mut mask: libc::sigset_t = mem::zeroed();
+
+    libc::sigemptyset(&mut mask);
+    libc::sigaddset(&mut mask, libc::SIGCHLD);
+
+    if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut()) == -1 {
+        die_with_error("sigprocmask");
+    }
+}
+
+// Closes all fd:s except 0,1,2 and the passed in array of extra fds
+// [spec:bubblewrap:def:bubblewrap.close-extra-fds-fn]
+// [spec:bubblewrap:sem:bubblewrap.close-extra-fds-fn]
+unsafe fn close_extra_fds(data: *mut c_void, fd: c_int) -> c_int {
+    let extra_fds = data as *mut c_int;
+    let mut i = 0isize;
+
+    while *extra_fds.offset(i) != -1 {
+        if fd == *extra_fds.offset(i) {
+            return 0;
+        }
+        i += 1;
+    }
+
+    if fd <= 2 {
+        return 0;
+    }
+
+    libc::close(fd);
+    0
+}
+
+// [spec:bubblewrap:def:bubblewrap.propagate-exit-status-fn]
+// [spec:bubblewrap:sem:bubblewrap.propagate-exit-status-fn]
+fn propagate_exit_status(status: c_int) -> c_int {
+    if libc::WIFEXITED(status) {
+        return libc::WEXITSTATUS(status);
+    }
+
+    // The process died of a signal, we can't really report that, but we can at
+    // least be bash-compatible: 128+n if terminated by signal n.
+    if libc::WIFSIGNALED(status) {
+        return 128 + libc::WTERMSIG(status);
+    }
+
+    // Weird?
+    255
+}
+
+// [spec:bubblewrap:def:bubblewrap.dump-info-fn]
+// [spec:bubblewrap:sem:bubblewrap.dump-info-fn]
+unsafe fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
+    let bytes = output.to_bytes();
+    if write_to_fd(fd, bytes) != 0 && exit_on_error {
+        die_with_error("Write to info_fd");
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.report-child-exit-status-fn]
+// [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn]
+unsafe fn report_child_exit_status(exitc: c_int, setup_finished_fd: c_int) {
+    let mut data = [0u8; 2];
+    if opt_json_status_fd == -1 || setup_finished_fd == -1 {
+        return;
+    }
+
+    let s = tfr_ssize(|| libc::read(setup_finished_fd, data.as_mut_ptr() as *mut c_void, 2));
+    if s == -1 && errno() != libc::EAGAIN {
+        die_with_error("read eventfd");
+    }
+    if s != 1 {
+        // Is 0 if pipe closed before exec, is 2 if closed after exec.
+        return;
+    }
+
+    let output = xasprintf(&format!("{{ \"exit-code\": {exitc} }}\n"));
+    dump_info(opt_json_status_fd, &output, false);
+    libc::close(opt_json_status_fd);
+    opt_json_status_fd = -1;
+    libc::close(setup_finished_fd);
+}
+
+// This stays around for as long as the initial process in the app does and when
+// that exits it exits, propagating the exit status.
+// [spec:bubblewrap:def:bubblewrap.monitor-child-fn]
+// [spec:bubblewrap:sem:bubblewrap.monitor-child-fn]
+unsafe fn monitor_child(
+    event_fd: c_int,
+    child_pid: libc::pid_t,
+    setup_finished_fd: c_int,
+) -> c_int {
+    let mut val: u64 = 0;
+    let mut mask: libc::sigset_t = mem::zeroed();
+    let mut fds: [libc::pollfd; 2] = mem::zeroed();
+    let num_fds;
+    let mut fdsi: libc::signalfd_siginfo = mem::zeroed();
+    let mut dont_close: [c_int; 4] = [-1, -1, -1, -1];
+    let mut j: usize = 0;
+    let exitc;
+    let mut died_status: c_int = 0;
+
+    // Close all extra fds in the monitoring process. Any passed in fds have been
+    // passed on to the child anyway.
+    if event_fd != -1 {
+        dont_close[j] = event_fd;
+        j += 1;
+    }
+    if opt_json_status_fd != -1 {
+        dont_close[j] = opt_json_status_fd;
+        j += 1;
+    }
+    if setup_finished_fd != -1 {
+        dont_close[j] = setup_finished_fd;
+        j += 1;
+    }
+    assert!(j < dont_close.len());
+    let mut cb =
+        |fd: c_int| -> c_int { close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd) };
+    utils::fdwalk(proc_fd, &mut cb);
+
+    libc::sigemptyset(&mut mask);
+    libc::sigaddset(&mut mask, libc::SIGCHLD);
+
+    let signal_fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+    if signal_fd == -1 {
+        die_with_error("Can't create signalfd");
+    }
+
+    num_fds = if event_fd != -1 { 2 } else { 1 };
+    fds[0].fd = signal_fd;
+    fds[0].events = libc::POLLIN;
+    if event_fd != -1 {
+        fds[1].fd = event_fd;
+        fds[1].events = libc::POLLIN;
+    }
+
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        let res = libc::poll(fds.as_mut_ptr(), num_fds as libc::nfds_t, -1);
+        if res == -1 && errno() != libc::EINTR {
+            die_with_error("poll");
+        }
+
+        // Always read from the eventfd first, if pid 2 died then pid 1 often
+        // dies too, and we could race, reporting that first and we'd lose the
+        // real exit status.
+        if event_fd != -1 {
+            let s = libc::read(event_fd, &mut val as *mut u64 as *mut c_void, 8);
+            if s == -1 && errno() != libc::EINTR && errno() != libc::EAGAIN {
+                die_with_error("read eventfd");
+            } else if s == 8 {
+                exitc = val as c_int - 1;
+                report_child_exit_status(exitc, setup_finished_fd);
+                return exitc;
+            }
+        }
+
+        // We need to read the signal_fd, or it will keep polling as read,
+        // however we ignore the details as we get them from waitpid below.
+        let s = libc::read(
+            signal_fd,
+            &mut fdsi as *mut libc::signalfd_siginfo as *mut c_void,
+            mem::size_of::<libc::signalfd_siginfo>(),
+        );
+        if s == -1 && errno() != libc::EINTR && errno() != libc::EAGAIN {
+            die_with_error("read signalfd");
+        }
+
+        // We may actually get several sigchld compressed into one SIGCHLD, so
+        // we have to handle all of them.
+        loop {
+            let died_pid = libc::waitpid(-1, &mut died_status, libc::WNOHANG);
+            if died_pid <= 0 {
+                break;
+            }
+            // We may be getting sigchild from other children too. Ignore them.
+            if died_pid == child_pid {
+                let exitc = propagate_exit_status(died_status);
+                report_child_exit_status(exitc, setup_finished_fd);
+                return exitc;
+            }
+        }
+    }
+}
+
+// This is pid 1 in the app sandbox. It reaps zombies and reports the initial
+// process's exit status to the monitor.
+// [spec:bubblewrap:def:bubblewrap.do-init-fn]
+// [spec:bubblewrap:sem:bubblewrap.do-init-fn]
+unsafe fn do_init(event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
+    let mut initial_exit_status = 1;
+
+    let mut lock = lock_files;
+    while !lock.is_null() {
+        let fd = tfr_int(|| libc::open((*lock).path, libc::O_RDONLY | libc::O_CLOEXEC));
+        if fd == -1 {
+            die_with_error(&format!(
+                "Unable to open lock file {}",
+                cstr((*lock).path).to_string_lossy()
+            ));
+        }
+
+        let l = libc::flock {
+            l_type: libc::F_RDLCK as c_short,
+            l_whence: libc::SEEK_SET as c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+
+        if tfr_int(|| libc::fcntl(fd, libc::F_SETLK, &l)) < 0 {
+            die_with_error(&format!(
+                "Unable to lock file {}",
+                cstr((*lock).path).to_string_lossy()
+            ));
+        }
+
+        // Keep fd open to hang on to lock
+        (*lock).fd = fd;
+
+        lock = (*lock).next;
+    }
+
+    // Optionally bind our lifecycle to that of the caller
+    handle_die_with_parent();
+
+    seccomp_programs_apply();
+
+    loop {
+        let mut status: c_int = 0;
+        let child = tfr_int(|| libc::wait(&mut status));
+        if child == initial_pid {
+            initial_exit_status = propagate_exit_status(status);
+
+            if event_fd != -1 {
+                let val: u64 = initial_exit_status as u64 + 1;
+                let _res = tfr_int(|| {
+                    libc::write(event_fd, &val as *const u64 as *const c_void, 8) as c_int
+                });
+                // Ignore res, if e.g. the parent died and closed event_fd we
+                // don't want to error out here.
+            }
+        }
+
+        if child == -1 && errno() != libc::EINTR {
+            if errno() != libc::ECHILD {
+                die_with_error("init wait()");
+            }
+            break;
+        }
+    }
+
+    // Close FDs.
+    let mut lock = lock_files;
+    while !lock.is_null() {
+        if (*lock).fd >= 0 {
+            libc::close((*lock).fd);
+            (*lock).fd = -1;
+        }
+        lock = (*lock).next;
+    }
+
+    initial_exit_status
+}
+
+// [spec:bubblewrap:def:bubblewrap.drop-all-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-all-caps-fn]
+unsafe fn drop_all_caps(keep_requested_caps: bool) {
+    let hdr = cap_user_header {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+
+    if keep_requested_caps {
+        // Avoid calling capset() unless we need to; systemd-nspawn is known to
+        // install a seccomp policy denying capset().
+        if !opt_cap_add_or_drop_used && real_uid == 0 {
+            return;
+        }
+        data[0].effective = requested_caps[0];
+        data[0].permitted = requested_caps[0];
+        data[0].inheritable = requested_caps[0];
+        data[1].effective = requested_caps[1];
+        data[1].permitted = requested_caps[1];
+        data[1].inheritable = requested_caps[1];
+    }
+
+    if capset(&hdr, data.as_ptr()) < 0 {
+        // We still try to drop privileges for the init process unconditionally.
+        // Since due to the systemd seccomp filter that will fail, ignore it.
+        if errno() == libc::EPERM && real_uid == 0 {
+            return;
+        } else {
+            die_with_error("capset failed");
+        }
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.has-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.has-caps-fn]
+unsafe fn has_caps() -> bool {
+    let mut hdr = cap_user_header {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+
+    if capget(&mut hdr, data.as_mut_ptr()) < 0 {
+        die_with_error("capget failed");
+    }
+
+    data[0].permitted != 0 || data[1].permitted != 0
+}
+
+// Most of the code here is used both to add caps to the ambient capabilities
+// and drop caps from the bounding set.
+// [spec:bubblewrap:def:bubblewrap.prctl-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.prctl-caps-fn]
+unsafe fn prctl_caps(caps: *const u32, do_cap_bounding: bool, do_set_ambient: bool) {
+    // We ignore both EINVAL and EPERM, as we are actually relying on
+    // PR_SET_NO_NEW_PRIVS to ensure the right capabilities are available.
+    let mut cap: c_ulong = 0;
+    while cap <= CAP_LAST_CAP {
+        let mut keep = false;
+        if cap < 32 {
+            if cap_to_mask_0(cap) & *caps.add(0) != 0 {
+                keep = true;
+            }
+        } else if cap_to_mask_1(cap) & *caps.add(1) != 0 {
+            keep = true;
+        }
+
+        if keep && do_set_ambient {
+            let res = libc::prctl(
+                libc::PR_CAP_AMBIENT,
+                libc::PR_CAP_AMBIENT_RAISE as c_ulong,
+                cap,
+                0,
+                0,
+            );
+            if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
+                die_with_error(&format!("Adding ambient capability {cap}"));
+            }
+        }
+
+        if !keep && do_cap_bounding {
+            let res = libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
+            if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
+                die_with_error(&format!("Dropping capability {cap} from bounds"));
+            }
+        }
+
+        cap += 1;
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.drop-cap-bounding-set-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-cap-bounding-set-fn]
+unsafe fn drop_cap_bounding_set(drop_all: bool) {
+    if !drop_all {
+        prctl_caps(requested_caps.as_ptr(), true, false);
+    } else {
+        let no_caps: [u32; 2] = [0, 0];
+        prctl_caps(no_caps.as_ptr(), true, false);
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.set-ambient-capabilities-fn]
+// [spec:bubblewrap:sem:bubblewrap.set-ambient-capabilities-fn]
+unsafe fn set_ambient_capabilities() {
+    prctl_caps(requested_caps.as_ptr(), false, true);
+}
+
+// [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
+unsafe fn acquire_privs() {
+    let euid = libc::geteuid();
+
+    // Are we setuid ?
+    if real_uid != euid {
+        // Historically we supported this, but now we only do user namespaces
+        die("setuid use of bubblewrap is not supported");
+    } else if real_uid != 0 && has_caps() {
+        // We have some capabilities in the non-setuid case, which should not
+        // happen. Probably caused by the binary being setcap instead of setuid.
+        die("Unexpected capabilities but not setuid, old file caps config?");
+    } else if real_uid == 0 {
+        // If our uid is 0, default to inheriting all caps; the caller can drop
+        // them via --cap-drop. This needs to happen before --cap-drop parsing.
+        let mut hdr = cap_user_header {
+            version: _LINUX_CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+
+        if capget(&mut hdr, data.as_mut_ptr()) < 0 {
+            die_with_error("capget (for uid == 0) failed");
+        }
+
+        requested_caps[0] = data[0].effective;
+        requested_caps[1] = data[1].effective;
+    }
+
+    // Else, we try unprivileged user namespaces
+}
+
+// This is called once we're inside the namespace
+// [spec:bubblewrap:def:bubblewrap.switch-to-user-with-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.switch-to-user-with-privs-fn]
+unsafe fn switch_to_user_with_privs() {
+    // If we're in a new user namespace, we got back the bounding set, clear it.
+    if opt_unshare_user || opt_userns_fd != -1 {
+        drop_cap_bounding_set(false);
+    }
+
+    // If we switched to a new user namespace it may allow other uids/gids.
+    if opt_userns_fd != -1 {
+        if opt_sandbox_uid != real_uid && libc::setuid(opt_sandbox_uid) < 0 {
+            die_with_error(&format!("unable to switch to uid {opt_sandbox_uid}"));
+        }
+
+        if opt_sandbox_gid != real_gid && libc::setgid(opt_sandbox_gid) < 0 {
+            die_with_error(&format!("unable to switch to gid {opt_sandbox_gid}"));
+        }
+    }
+}
+
+// Call setuid() and use capset() to adjust capabilities
+// [spec:bubblewrap:def:bubblewrap.drop-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-privs-fn]
+unsafe fn drop_privs(keep_requested_caps: bool) {
+    drop_all_caps(keep_requested_caps);
+
+    // We don't have any privs now, so mark us dumpable which makes /proc/self be
+    // owned by the user instead of root.
+    if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+        die_with_error("can't set dumpable");
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.write-uid-gid-map-fn]
+// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn]
+unsafe fn write_uid_gid_map(
+    sandbox_uid: libc::uid_t,
+    parent_uid: libc::uid_t,
+    sandbox_gid: libc::uid_t,
+    parent_gid: libc::uid_t,
+    pid: libc::pid_t,
+    deny_groups: bool,
+    map_root: bool,
+) {
+    let dir: CString = if pid == -1 {
+        CString::new("self").unwrap()
+    } else {
+        CString::new(format!("{pid}")).unwrap()
+    };
+
+    let dir_fd = libc::openat(proc_fd, dir.as_ptr(), libc::O_PATH);
+    if dir_fd < 0 {
+        die_with_error(&format!("open /proc/{} failed", dir.to_string_lossy()));
+    }
+
+    let uid_map: CString = if map_root && parent_uid != 0 && sandbox_uid != 0 {
+        CString::new(format!(
+            "0 {overflow_uid} 1\n{sandbox_uid} {parent_uid} 1\n"
+        ))
+        .unwrap()
+    } else {
+        CString::new(format!("{sandbox_uid} {parent_uid} 1\n")).unwrap()
+    };
+
+    let gid_map: CString = if map_root && parent_gid != 0 && sandbox_gid != 0 {
+        CString::new(format!(
+            "0 {overflow_gid} 1\n{sandbox_gid} {parent_gid} 1\n"
+        ))
+        .unwrap()
+    } else {
+        CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
+    };
+
+    if write_file_at(dir_fd, c"uid_map", Some(&uid_map)) != 0 {
+        die_with_error("setting up uid map");
+    }
+
+    if deny_groups && write_file_at(dir_fd, c"setgroups", Some(c"deny\n")) != 0 {
+        // If /proc/[pid]/setgroups does not exist, assume we are running a linux
+        // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
+        if errno() != libc::ENOENT {
+            die_with_error("error writing to setgroups");
+        }
+    }
+
+    if write_file_at(dir_fd, c"gid_map", Some(&gid_map)) != 0 {
+        die_with_error("setting up gid map");
+    }
+
+    libc::close(dir_fd);
+}
+
+// [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
+unsafe fn setup_op_bind_mount(options: bind_option_t, src: *const c_char, dest: *const c_char) {
+    let mut failing_path: Option<CString> = None;
+
+    // We always bind directories recursively, otherwise this would let us
+    // access files that are otherwise covered on the host.
+    let bind_result = bind_mount(
+        proc_fd,
+        Some(cstr(src)),
+        cstr(dest),
+        BIND_RECURSIVE | options,
+        Some(&mut failing_path),
+    );
+
+    if bind_result != BIND_MOUNT_SUCCESS {
+        die_with_bind_result(
+            bind_result,
+            errno(),
+            failing_path.as_deref(),
+            &format!(
+                "Can't bind mount {} on {}",
+                cstr(src).to_string_lossy(),
+                cstr(dest).to_string_lossy()
+            ),
+        );
+    }
+
+    assert!(failing_path.is_none()); // otherwise we would have died
+}
+
+// [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
+unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_char) {
+    // This check should be unnecessary but better be safe than sorry.
+    if size > MAX_TMPFS_BYTES {
+        die_with_error(&format!(
+            "Specified tmpfs size too large ({size} > {MAX_TMPFS_BYTES})"
+        ));
+    }
+
+    let mode: CString = if size != 0 {
+        CString::new(format!("mode={perms:#o},size={size}")).unwrap()
+    } else {
+        CString::new(format!("mode={perms:#o}")).unwrap()
+    };
+
+    let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt());
+    let opt_ptr = match &opt_label {
+        Some(c) => c.as_ptr() as *const c_void,
+        None => ptr::null(),
+    };
+    if libc::mount(
+        c"tmpfs".as_ptr(),
+        dest,
+        c"tmpfs".as_ptr(),
+        libc::MS_NOSUID | libc::MS_NODEV,
+        opt_ptr,
+    ) != 0
+    {
+        die_with_mount_error(&format!(
+            "Can't mount tmpfs on {}",
+            cstr(dest).to_string_lossy()
+        ));
+    }
+}
+
+// Helper: opt_file_label as Option<&CStr>.
+unsafe fn opt_file_label_opt<'a>() -> Option<&'a CStr> {
+    if opt_file_label.is_null() {
+        None
+    } else {
+        Some(cstr(opt_file_label))
+    }
+}
+
+// Helper: opt_exec_label as Option<&CStr>.
+unsafe fn opt_exec_label_opt<'a>() -> Option<&'a CStr> {
+    if opt_exec_label.is_null() {
+        None
+    } else {
+        Some(cstr(opt_exec_label))
+    }
+}
+
+// A local StringBuilder-equivalent for overlay option assembly. utils's
+// StringBuilder has private fields and no accessor for the built bytes, so we
+// build into a Vec<u8> here and reproduce strappend_escape_for_mount_options.
+fn sb_append(sb: &mut Vec<u8>, s: &[u8]) {
+    sb.extend_from_slice(s);
+}
+
+fn sb_append_escape_for_mount_options(sb: &mut Vec<u8>, s: &[u8]) {
+    for &c in s {
+        if matches!(c, b'\\' | b',' | b':') {
+            sb.push(b'\\');
+        }
+        sb.push(c);
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.setup-newroot-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn]
+unsafe fn setup_newroot(unshare_pid: bool) {
+    let mut tmp_overlay_idx = 0;
+
+    let mut op = ops;
+    while !op.is_null() {
+        let mut source: Option<CString> = None;
+        let mut dest: Option<CString> = None;
+        let mut source_mode: c_int = 0;
+
+        if !(*op).source.is_null() && (*op).typ != SETUP_MAKE_SYMLINK {
+            let s = get_oldroot_path(cstr((*op).source));
+            source_mode = get_file_mode(&s);
+            if source_mode < 0 {
+                if (*op).flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                    op = (*op).next;
+                    continue; // Ignore and move on
+                }
+                die_with_error(&format!(
+                    "Can't get type of source {}",
+                    cstr((*op).source).to_string_lossy()
+                ));
+            }
+            source = Some(s);
+        }
+
+        if !(*op).dest.is_null() && ((*op).flags & NO_CREATE_DEST) == 0 {
+            let mut parent_mode: libc::mode_t = 0o755;
+
+            // If we're creating a file that is inaccessible by the owning group,
+            // try to achieve least-astonishment by creating parents also
+            // inaccessible by that group.
+            if (*op).perms >= 0 && ((*op).perms & 0o070) == 0 {
+                parent_mode &= !0o050;
+            }
+
+            // The same, but for users other than the owner and group.
+            if (*op).perms >= 0 && ((*op).perms & 0o007) == 0 {
+                parent_mode &= !0o005;
+            }
+
+            let d = get_newroot_path(cstr((*op).dest));
+            if mkdir_with_parents(&d, parent_mode, false) != 0 {
+                die_with_error(&format!(
+                    "Can't mkdir parents for {}",
+                    cstr((*op).dest).to_string_lossy()
+                ));
+            }
+            dest = Some(d);
+        }
+
+        match (*op).typ {
+            SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT => {
+                let dest = dest.as_ref().unwrap();
+                let source = source.as_ref().unwrap();
+                if source_mode == libc::S_IFDIR as c_int {
+                    if ensure_dir(dest, 0o755) != 0 {
+                        die_with_error(&format!(
+                            "Can't mkdir {}",
+                            cstr((*op).dest).to_string_lossy()
+                        ));
+                    }
+                } else if ensure_file(dest, 0o444) != 0 {
+                    die_with_error(&format!(
+                        "Can't create file at {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                let mut bind_flags: bind_option_t = 0;
+
+                if opt_not_a_security_boundary {
+                    bind_flags |= BIND_FAIL_OPEN;
+                }
+
+                if (*op).typ == SETUP_RO_BIND_MOUNT {
+                    bind_flags |= BIND_READONLY;
+                }
+
+                if (*op).typ == SETUP_DEV_BIND_MOUNT {
+                    bind_flags |= BIND_DEVICES;
+                }
+
+                setup_op_bind_mount(bind_flags, source.as_ptr(), dest.as_ptr());
+
+                if (*op).fd >= 0 {
+                    let mut fd_st: libc::stat = mem::zeroed();
+                    let mut mount_st: libc::stat = mem::zeroed();
+
+                    // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
+                    if libc::fstat((*op).fd, &mut fd_st) != 0 {
+                        die_with_error(&format!("Can't stat fd {}", (*op).fd));
+                    }
+                    if libc::lstat(dest.as_ptr(), &mut mount_st) != 0 {
+                        die_with_error(&format!("Can't stat mount at {}", dest.to_string_lossy()));
+                    }
+
+                    if fd_st.st_ino != mount_st.st_ino || fd_st.st_dev != mount_st.st_dev {
+                        die_with_error("Race condition binding dirfd");
+                    }
+
+                    libc::close((*op).fd);
+                    (*op).fd = -1;
+                }
+            }
+
+            SETUP_OVERLAY_MOUNT | SETUP_RO_OVERLAY_MOUNT | SETUP_TMP_OVERLAY_MOUNT => {
+                let dest = dest.as_ref().unwrap();
+                let mut sb: Vec<u8> = Vec::new();
+                let mut multi_src = false;
+
+                if ensure_dir(dest, 0o755) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if !(*op).source.is_null() {
+                    sb_append(&mut sb, b"upperdir=/oldroot");
+                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    sb_append(&mut sb, b",workdir=/oldroot");
+                    op = (*op).next;
+                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    sb_append(&mut sb, b",");
+                } else if (*op).typ == SETUP_TMP_OVERLAY_MOUNT {
+                    sb_append(
+                        &mut sb,
+                        format!(
+                            "upperdir=/tmp-overlay-upper-{0},workdir=/tmp-overlay-work-{0},",
+                            tmp_overlay_idx
+                        )
+                        .as_bytes(),
+                    );
+                    tmp_overlay_idx += 1;
+                }
+
+                sb_append(&mut sb, b"lowerdir=/oldroot");
+                while !(*op).next.is_null() && (*(*op).next).typ == SETUP_OVERLAY_SRC {
+                    op = (*op).next;
+                    if multi_src {
+                        sb_append(&mut sb, b":/oldroot");
+                    }
+                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    multi_src = true;
+                }
+
+                sb_append(&mut sb, b",userxattr");
+
+                let mut data = sb.clone();
+                data.push(0);
+                if libc::mount(
+                    c"overlay".as_ptr(),
+                    dest.as_ptr(),
+                    c"overlay".as_ptr(),
+                    libc::MS_MGC_VAL | libc::MS_NOSUID | libc::MS_NODEV,
+                    data.as_ptr() as *const c_void,
+                ) != 0
+                {
+                    // The standard ELOOP message is not helpful here.
+                    let opts = String::from_utf8_lossy(&sb);
+                    if errno() == libc::ELOOP {
+                        die(&format!(
+                            "Can't make overlay mount on {} with options {}: \
+                             Overlay directories may not overlap",
+                            dest.to_string_lossy(),
+                            opts
+                        ));
+                    }
+                    die_with_mount_error(&format!(
+                        "Can't make overlay mount on {} with options {}",
+                        dest.to_string_lossy(),
+                        opts
+                    ));
+                }
+            }
+
+            SETUP_REMOUNT_RO_NO_RECURSIVE => {
+                let dest = dest.as_ref().unwrap();
+                let mut failing_path: Option<CString> = None;
+
+                let bind_result =
+                    bind_mount(proc_fd, None, dest, BIND_READONLY, Some(&mut failing_path));
+
+                if bind_result != BIND_MOUNT_SUCCESS {
+                    die_with_bind_result(
+                        bind_result,
+                        errno(),
+                        failing_path.as_deref(),
+                        &format!("Can't remount readonly on {}", dest.to_string_lossy()),
+                    );
+                }
+
+                assert!(failing_path.is_none()); // otherwise we would have died
+            }
+
+            SETUP_MOUNT_PROC => {
+                let dest = dest.as_ref().unwrap();
+                if ensure_dir(dest, 0o755) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if unshare_pid || opt_pidns_fd != -1 {
+                    // Our own procfs
+                    if libc::mount(
+                        c"proc".as_ptr(),
+                        dest.as_ptr(),
+                        c"proc".as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
+                        ptr::null(),
+                    ) != 0
+                    {
+                        die_with_mount_error(&format!(
+                            "Can't mount proc on {}",
+                            dest.to_string_lossy()
+                        ));
+                    }
+                } else {
+                    // Use system procfs, as we share pid namespace anyway
+                    setup_op_bind_mount(0, c"oldroot/proc".as_ptr(), dest.as_ptr());
+                }
+
+                // Cover weird old subdirs of /proc that could be problematic.
+                let cover_proc_dirs: [&CStr; 4] = [c"sys", c"sysrq-trigger", c"irq", c"bus"];
+                for name in cover_proc_dirs {
+                    let subdir = strconcat3(Some(dest), Some(c"/"), Some(name));
+                    if libc::access(subdir.as_ptr(), libc::W_OK) < 0 {
+                        // The file is already read-only or doesn't exist.
+                        if errno() == libc::EACCES
+                            || errno() == libc::ENOENT
+                            || errno() == libc::EROFS
+                        {
+                            continue;
+                        }
+
+                        die_with_error(&format!("Can't access {}", subdir.to_string_lossy()));
+                    }
+
+                    setup_op_bind_mount(BIND_READONLY, subdir.as_ptr(), subdir.as_ptr());
+                }
+            }
+
+            SETUP_MOUNT_DEV => {
+                let dest = dest.as_ref().unwrap();
+                if ensure_dir(dest, 0o755) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                setup_op_tmpfs_mount(0o755, 0, dest.as_ptr());
+
+                let devnodes: [&CStr; 6] =
+                    [c"null", c"zero", c"full", c"random", c"urandom", c"tty"];
+                for node in devnodes {
+                    let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
+                    let node_src = strconcat(Some(c"/oldroot/dev/"), Some(node));
+                    if create_file(&node_dest, 0o444, None) != 0 {
+                        die_with_error(&format!(
+                            "Can't create file {}/{}",
+                            cstr((*op).dest).to_string_lossy(),
+                            node.to_string_lossy()
+                        ));
+                    }
+                    setup_op_bind_mount(BIND_DEVICES, node_src.as_ptr(), node_dest.as_ptr());
+                }
+
+                let stdionodes: [&CStr; 3] = [c"stdin", c"stdout", c"stderr"];
+                for (i, node) in stdionodes.iter().enumerate() {
+                    let target = xasprintf(&format!("/proc/self/fd/{i}"));
+                    let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
+                    if libc::symlink(target.as_ptr(), node_dest.as_ptr()) < 0 {
+                        die_with_error(&format!(
+                            "Can't create symlink {}/{}",
+                            cstr((*op).dest).to_string_lossy(),
+                            node.to_string_lossy()
+                        ));
+                    }
+                }
+
+                // /dev/fd and /dev/core - legacy, but both nspawn and docker do these
+                {
+                    let dev_fd = strconcat(Some(dest), Some(c"/fd"));
+                    if libc::symlink(c"/proc/self/fd".as_ptr(), dev_fd.as_ptr()) < 0 {
+                        die_with_error(&format!(
+                            "Can't create symlink {}",
+                            dev_fd.to_string_lossy()
+                        ));
+                    }
+                }
+                {
+                    let dev_core = strconcat(Some(dest), Some(c"/core"));
+                    if libc::symlink(c"/proc/kcore".as_ptr(), dev_core.as_ptr()) < 0 {
+                        die_with_error(&format!(
+                            "Can't create symlink {}",
+                            dev_core.to_string_lossy()
+                        ));
+                    }
+                }
+
+                {
+                    let pts = strconcat(Some(dest), Some(c"/pts"));
+                    let ptmx = strconcat(Some(dest), Some(c"/ptmx"));
+                    let shm = strconcat(Some(dest), Some(c"/shm"));
+
+                    if libc::mkdir(shm.as_ptr(), 0o755) == -1 {
+                        die_with_error(&format!(
+                            "Can't create {}/shm",
+                            cstr((*op).dest).to_string_lossy()
+                        ));
+                    }
+
+                    if libc::mkdir(pts.as_ptr(), 0o755) == -1 {
+                        die_with_error(&format!(
+                            "Can't create {}/devpts",
+                            cstr((*op).dest).to_string_lossy()
+                        ));
+                    }
+
+                    if libc::mount(
+                        c"devpts".as_ptr(),
+                        pts.as_ptr(),
+                        c"devpts".as_ptr(),
+                        libc::MS_NOSUID | libc::MS_NOEXEC,
+                        c"newinstance,ptmxmode=0666,mode=620".as_ptr() as *const c_void,
+                    ) != 0
+                    {
+                        die_with_mount_error(&format!(
+                            "Can't mount devpts on {}",
+                            pts.to_string_lossy()
+                        ));
+                    }
+
+                    if libc::symlink(c"pts/ptmx".as_ptr(), ptmx.as_ptr()) != 0 {
+                        die_with_error(&format!(
+                            "Can't make symlink at {}/ptmx",
+                            cstr((*op).dest).to_string_lossy()
+                        ));
+                    }
+                }
+
+                // If stdout is a tty, create a /dev/console pointing to it.
+                if !host_tty_dev.is_null() && *host_tty_dev != 0 {
+                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(cstr(host_tty_dev)));
+                    let dest_console = strconcat(Some(dest), Some(c"/console"));
+
+                    if create_file(&dest_console, 0o444, None) != 0 {
+                        die_with_error(&format!(
+                            "creating {}/console",
+                            cstr((*op).dest).to_string_lossy()
+                        ));
+                    }
+
+                    setup_op_bind_mount(BIND_DEVICES, src_tty_dev.as_ptr(), dest_console.as_ptr());
+                }
+            }
+
+            SETUP_MOUNT_TMPFS => {
+                let dest = dest.as_ref().unwrap();
+                assert!((*op).perms >= 0);
+                assert!((*op).perms <= 0o7777);
+
+                if ensure_dir(dest, 0o755) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                setup_op_tmpfs_mount((*op).perms as u32, (*op).size, dest.as_ptr());
+            }
+
+            SETUP_MOUNT_MQUEUE => {
+                let dest = dest.as_ref().unwrap();
+                if ensure_dir(dest, 0o755) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if libc::mount(
+                    c"mqueue".as_ptr(),
+                    dest.as_ptr(),
+                    c"mqueue".as_ptr(),
+                    0,
+                    ptr::null(),
+                ) != 0
+                {
+                    die_with_mount_error(&format!(
+                        "Can't mount mqueue on {}",
+                        dest.to_string_lossy()
+                    ));
+                }
+            }
+
+            SETUP_MAKE_DIR => {
+                let dest = dest.as_ref().unwrap();
+                assert!((*op).perms >= 0);
+                assert!((*op).perms <= 0o7777);
+
+                if ensure_dir(dest, (*op).perms as libc::mode_t) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+            }
+
+            SETUP_CHMOD => {
+                assert!(!(*op).dest.is_null());
+                // We used NO_CREATE_DEST so we have to use get_newroot_path().
+                assert!(dest.is_none());
+                let d = get_newroot_path(cstr((*op).dest));
+                assert!((*op).perms >= 0);
+                assert!((*op).perms <= 0o7777);
+
+                if libc::chmod(d.as_ptr(), (*op).perms as libc::mode_t) != 0 {
+                    die_with_error(&format!(
+                        "Can't chmod {:#o} {}",
+                        (*op).perms,
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+            }
+
+            SETUP_MAKE_FILE => {
+                let dest = dest.as_ref().unwrap();
+                assert!((*op).perms >= 0);
+                assert!((*op).perms <= 0o7777);
+
+                let dest_fd = libc::creat(dest.as_ptr(), (*op).perms as libc::mode_t);
+                if dest_fd == -1 {
+                    die_with_error(&format!(
+                        "Can't create file {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if copy_file_data((*op).fd, dest_fd) != 0 {
+                    die_with_error(&format!(
+                        "Can't write data to file {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                libc::close((*op).fd);
+                (*op).fd = -1;
+                libc::close(dest_fd);
+            }
+
+            SETUP_MAKE_BIND_FILE | SETUP_MAKE_RO_BIND_FILE => {
+                let dest = dest.as_ref().unwrap();
+                let mut tempfile = *b"/bindfileXXXXXX\0";
+
+                assert!((*op).perms >= 0);
+                assert!((*op).perms <= 0o7777);
+
+                let dest_fd = libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char);
+                if dest_fd == -1 {
+                    die_with_error(&format!(
+                        "Can't create tmpfile for {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if libc::fchmod(dest_fd, (*op).perms as libc::mode_t) != 0 {
+                    die_with_error(&format!(
+                        "Can't set mode {:#o} on file to be used for {}",
+                        (*op).perms,
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                if copy_file_data((*op).fd, dest_fd) != 0 {
+                    die_with_error(&format!(
+                        "Can't write data to file {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                libc::close((*op).fd);
+                (*op).fd = -1;
+                libc::close(dest_fd);
+
+                if ensure_file(dest, 0o444) != 0 {
+                    die_with_error(&format!(
+                        "Can't create file at {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+
+                setup_op_bind_mount(
+                    if (*op).typ == SETUP_MAKE_RO_BIND_FILE {
+                        BIND_READONLY
+                    } else {
+                        0
+                    },
+                    tempfile.as_ptr() as *const c_char,
+                    dest.as_ptr(),
+                );
+
+                // Remove the file so the app can't get to it in any other way.
+                libc::unlink(tempfile.as_ptr() as *const c_char);
+            }
+
+            SETUP_MAKE_SYMLINK => {
+                assert!(!(*op).source.is_null()); // guaranteed by the constructor
+                let dest = dest.as_ref().unwrap();
+                if libc::symlink((*op).source, dest.as_ptr()) != 0 {
+                    if errno() == libc::EEXIST {
+                        let existing = readlink_malloc(dest);
+                        let existing = match existing {
+                            None => {
+                                if errno() == libc::EINVAL {
+                                    die(&format!(
+                                        "Can't make symlink at {}: destination exists and is not a symlink",
+                                        cstr((*op).dest).to_string_lossy()
+                                    ));
+                                } else {
+                                    die_with_error(&format!(
+                                        "Can't make symlink at {}: destination exists, and cannot read symlink target",
+                                        cstr((*op).dest).to_string_lossy()
+                                    ));
+                                }
+                            }
+                            Some(e) => e,
+                        };
+
+                        if existing.as_bytes() == cstr((*op).source).to_bytes() {
+                            op = (*op).next;
+                            continue;
+                        }
+
+                        die(&format!(
+                            "Can't make symlink at {}: existing destination is {}",
+                            cstr((*op).dest).to_string_lossy(),
+                            existing.to_string_lossy()
+                        ));
+                    }
+                    die_with_error(&format!(
+                        "Can't make symlink at {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+            }
+
+            SETUP_SET_HOSTNAME => {
+                assert!(!(*op).dest.is_null()); // guaranteed by the constructor
+                if (*op).dest.is_null() {
+                    die("Hostname argument is NULL");
+                }
+                if libc::sethostname((*op).dest, libc::strlen((*op).dest)) != 0 {
+                    die_with_error(&format!(
+                        "Can't set hostname to {}",
+                        cstr((*op).dest).to_string_lossy()
+                    ));
+                }
+            }
+
+            SETUP_OVERLAY_SRC => {
+                // handled by SETUP_OVERLAY_MOUNT
+                die(&format!("Unexpected type {}", (*op).typ as c_int));
+            }
+        }
+
+        op = (*op).next;
+    }
+}
+
+// Do not leak file descriptors already used by setup_newroot()
+// [spec:bubblewrap:def:bubblewrap.close-ops-fd-fn]
+// [spec:bubblewrap:sem:bubblewrap.close-ops-fd-fn]
+unsafe fn close_ops_fd() {
+    let mut op = ops;
+    while !op.is_null() {
+        if (*op).fd != -1 {
+            libc::close((*op).fd);
+            (*op).fd = -1;
+        }
+        op = (*op).next;
+    }
+}
+
+// We need to resolve relative symlinks in the sandbox before we chroot.
+// [spec:bubblewrap:def:bubblewrap.resolve-symlinks-in-ops-fn]
+// [spec:bubblewrap:sem:bubblewrap.resolve-symlinks-in-ops-fn]
+unsafe fn resolve_symlinks_in_ops() {
+    let mut op = ops;
+    while !op.is_null() {
+        match (*op).typ {
+            SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT | SETUP_OVERLAY_SRC
+            | SETUP_OVERLAY_MOUNT => {
+                let old_source = (*op).source;
+                (*op).source = libc::realpath(old_source, ptr::null_mut());
+                if (*op).source.is_null() {
+                    if (*op).flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                        (*op).source = old_source;
+                    } else {
+                        die_with_error(&format!(
+                            "Can't find source path {}",
+                            cstr(old_source).to_string_lossy()
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        op = (*op).next;
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.print-version-and-exit-fn]
+// [spec:bubblewrap:sem:bubblewrap.print-version-and-exit-fn]
+fn print_version_and_exit() -> ! {
+    println!("{PACKAGE_STRING}");
+    process::exit(0);
+}
+
+// [spec:bubblewrap:def:bubblewrap.is-modifier-option-fn]
+// [spec:bubblewrap:sem:bubblewrap.is-modifier-option-fn]
+unsafe fn is_modifier_option(option: *const c_char) -> c_int {
+    (cstr(option) == c"--perms" || cstr(option) == c"--size") as c_int
+}
+
+// [spec:bubblewrap:def:bubblewrap.warn-only-last-option-fn]
+// [spec:bubblewrap:sem:bubblewrap.warn-only-last-option-fn]
+fn warn_only_last_option(name: &str) {
+    warn(&format!("Only the last {name} option will take effect"));
+}
+
+// [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
+// [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
+unsafe fn make_setup_overlay_src_ops(argv: *mut *const c_char) {
+    // SETUP_OVERLAY_SRC ops hold data for SETUP_{,TMP_,RO_}OVERLAY_MOUNT ops.
+    let mut i = 1;
+    while i <= next_overlay_src_count {
+        let op = setup_op_new(SETUP_OVERLAY_SRC);
+        (*op).source = *argv.offset((1 - 2 * i) as isize);
+        i += 1;
+    }
+    next_overlay_src_count = 0;
+}
+
+// Parse an fd/number argument like the C helper pattern; returns None if the
+// string is empty or not fully consumed.
+unsafe fn strtol_full(s: *const c_char, base: c_int) -> (libc::c_long, bool) {
+    let mut endptr: *mut c_char = ptr::null_mut();
+    let v = libc::strtol(s, &mut endptr, base);
+    let valid = *s != 0 && *endptr == 0;
+    (v, valid)
+}
+
+// [spec:bubblewrap:def:bubblewrap.parse-args-recurse-fn]
+// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn]
+unsafe fn parse_args_recurse(
+    argcp: *mut c_int,
+    argvp: *mut *mut *const c_char,
+    in_file: bool,
+    total_parsed_argc_p: *mut c_int,
+) {
+    let mut argc = *argcp;
+    let mut argv = *argvp;
+    // I can't imagine a case where someone wants more than this.
+    const MAX_ARGS: i32 = 9000;
+
+    if *total_parsed_argc_p > MAX_ARGS {
+        die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
+    }
+
+    while argc > 0 {
+        let arg = *argv;
+        let a = cstr(arg);
+
+        if a == c"--help" {
+            usage(EXIT_SUCCESS, true);
+        } else if a == c"--version" {
+            print_version_and_exit();
+        } else if a == c"--args" {
+            if in_file {
+                die("--args not supported in arguments file");
+            }
+
+            if argc < 2 {
+                die("--args takes an argument");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            // opt_args_data is a recursive argv array we must keep allocated
+            // until exit time.
+            let data = load_file_data(the_fd);
+            let data = match data {
+                Some(d) => d,
+                None => die_with_error("Can't read --args data"),
+            };
+            let data_len = data.len() - 1;
+            let leaked: &'static mut [u8] = Vec::leak(data);
+            opt_args_data = leaked.as_mut_ptr() as *mut c_char;
+            libc::close(the_fd);
+
+            let data_start = opt_args_data;
+            let data_end = data_start.add(data_len);
+            let mut data_argc = 0;
+
+            let mut p = data_start;
+            while !p.is_null() && p < data_end {
+                data_argc += 1;
+                *total_parsed_argc_p += 1;
+                if *total_parsed_argc_p > MAX_ARGS {
+                    die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
+                }
+                let rem = data_end.offset_from(p) as usize;
+                let found = libc::memchr(p as *const c_void, 0, rem);
+                p = if found.is_null() {
+                    ptr::null_mut()
+                } else {
+                    (found as *mut c_char).add(1)
+                };
+            }
+
+            let mut data_argv: Vec<*const c_char> = vec![ptr::null(); (data_argc + 1) as usize];
+
+            let mut i = 0usize;
+            let mut p = data_start;
+            while !p.is_null() && p < data_end {
+                // load_file_data always adds a nul terminator.
+                data_argv[i] = p;
+                i += 1;
+                let rem = data_end.offset_from(p) as usize;
+                let found = libc::memchr(p as *const c_void, 0, rem);
+                p = if found.is_null() {
+                    ptr::null_mut()
+                } else {
+                    (found as *mut c_char).add(1)
+                };
+            }
+
+            let mut data_argv_copy = data_argv.as_ptr() as *mut *const c_char;
+            let mut data_argc_mut = data_argc;
+            parse_args_recurse(
+                &mut data_argc_mut,
+                &mut data_argv_copy,
+                true,
+                total_parsed_argc_p,
+            );
+            drop(data_argv);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--argv0" {
+            if argc < 2 {
+                die("--argv0 takes one argument");
+            }
+
+            if !opt_argv0.is_null() {
+                die("--argv0 used multiple times");
+            }
+
+            opt_argv0 = *argv.offset(1);
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--level-prefix" {
+            BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
+        } else if a == c"--unshare-all" {
+            // Keep in order with the older (legacy) --unshare arguments; use the
+            // --try variants of user and cgroup.
+            opt_unshare_user_try = true;
+            opt_unshare_ipc = true;
+            opt_unshare_pid = true;
+            opt_unshare_uts = true;
+            opt_unshare_cgroup_try = true;
+            opt_unshare_net = true;
+        } else if a == c"--unshare-user" {
+            opt_unshare_user = true;
+        } else if a == c"--unshare-user-try" {
+            opt_unshare_user_try = true;
+        } else if a == c"--unshare-ipc" {
+            opt_unshare_ipc = true;
+        } else if a == c"--unshare-pid" {
+            opt_unshare_pid = true;
+        } else if a == c"--unshare-net" {
+            opt_unshare_net = true;
+        } else if a == c"--unshare-uts" {
+            opt_unshare_uts = true;
+        } else if a == c"--unshare-cgroup" {
+            opt_unshare_cgroup = true;
+        } else if a == c"--unshare-cgroup-try" {
+            opt_unshare_cgroup_try = true;
+        } else if a == c"--share-net" {
+            opt_unshare_net = false;
+        } else if a == c"--chdir" {
+            if argc < 2 {
+                die("--chdir takes one argument");
+            }
+
+            if !opt_chdir_path.is_null() {
+                warn_only_last_option("--chdir");
+            }
+
+            opt_chdir_path = *argv.offset(1);
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--disable-userns" {
+            opt_disable_userns = true;
+        } else if a == c"--assert-userns-disabled" {
+            opt_assert_userns_disabled = true;
+        } else if a == c"--remount-ro" {
+            if argc < 2 {
+                die("--remount-ro takes one argument");
+            }
+
+            let op = setup_op_new(SETUP_REMOUNT_RO_NO_RECURSIVE);
+            (*op).dest = *argv.offset(1);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--bind" || a == c"--bind-try" {
+            if argc < 3 {
+                die(&format!("{} takes two arguments", a.to_string_lossy()));
+            }
+
+            let op = setup_op_new(SETUP_BIND_MOUNT);
+            (*op).source = *argv.offset(1);
+            (*op).dest = *argv.offset(2);
+            if a == c"--bind-try" {
+                (*op).flags = ALLOW_NOTEXIST;
+            }
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--ro-bind" || a == c"--ro-bind-try" {
+            if argc < 3 {
+                die(&format!("{} takes two arguments", a.to_string_lossy()));
+            }
+
+            let op = setup_op_new(SETUP_RO_BIND_MOUNT);
+            (*op).source = *argv.offset(1);
+            (*op).dest = *argv.offset(2);
+            if a == c"--ro-bind-try" {
+                (*op).flags = ALLOW_NOTEXIST;
+            }
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--dev-bind" || a == c"--dev-bind-try" {
+            if argc < 3 {
+                die(&format!("{} takes two arguments", a.to_string_lossy()));
+            }
+
+            let op = setup_op_new(SETUP_DEV_BIND_MOUNT);
+            (*op).source = *argv.offset(1);
+            (*op).dest = *argv.offset(2);
+            if a == c"--dev-bind-try" {
+                (*op).flags = ALLOW_NOTEXIST;
+            }
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--bind-fd" || a == c"--ro-bind-fd" {
+            if argc < 3 {
+                die("--bind-fd takes two arguments");
+            }
+
+            let (src_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let src_fd = src_fd_l as c_int;
+            if !ok || src_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            let op = if a == c"--ro-bind-fd" {
+                setup_op_new(SETUP_RO_BIND_MOUNT)
+            } else {
+                setup_op_new(SETUP_BIND_MOUNT)
+            };
+            (*op).source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
+            (*op).fd = src_fd;
+            (*op).dest = *argv.offset(2);
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--overlay-src" {
+            next_overlay_src_count += 1;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--overlay" {
+            if argc < 4 {
+                die("--overlay takes three arguments");
+            }
+
+            if next_overlay_src_count < 1 {
+                die("--overlay requires at least one --overlay-src");
+            }
+
+            let op = setup_op_new(SETUP_OVERLAY_MOUNT);
+            (*op).source = *argv.offset(1);
+            let workdir_op = setup_op_new(SETUP_OVERLAY_SRC);
+            (*workdir_op).source = *argv.offset(2);
+            (*op).dest = *argv.offset(3);
+            make_setup_overlay_src_ops(argv);
+
+            argv = argv.add(3);
+            argc -= 3;
+        } else if a == c"--tmp-overlay" {
+            if argc < 2 {
+                die("--tmp-overlay takes an argument");
+            }
+
+            if next_overlay_src_count < 1 {
+                die("--tmp-overlay requires at least one --overlay-src");
+            }
+
+            let op = setup_op_new(SETUP_TMP_OVERLAY_MOUNT);
+            (*op).dest = *argv.offset(1);
+            make_setup_overlay_src_ops(argv);
+            opt_tmp_overlay_count += 1;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--ro-overlay" {
+            if argc < 2 {
+                die("--ro-overlay takes an argument");
+            }
+
+            if next_overlay_src_count < 2 {
+                die("--ro-overlay requires at least two --overlay-src");
+            }
+
+            let op = setup_op_new(SETUP_RO_OVERLAY_MOUNT);
+            (*op).dest = *argv.offset(1);
+            make_setup_overlay_src_ops(argv);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--proc" {
+            if argc < 2 {
+                die("--proc takes an argument");
+            }
+
+            let op = setup_op_new(SETUP_MOUNT_PROC);
+            (*op).dest = *argv.offset(1);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--exec-label" {
+            if argc < 2 {
+                die("--exec-label takes an argument");
+            }
+
+            if !opt_exec_label.is_null() {
+                warn_only_last_option("--exec-label");
+            }
+
+            opt_exec_label = *argv.offset(1);
+            utils::die_unless_label_valid(cstr(opt_exec_label));
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--file-label" {
+            if argc < 2 {
+                die("--file-label takes an argument");
+            }
+
+            if !opt_file_label.is_null() {
+                warn_only_last_option("--file-label");
+            }
+
+            opt_file_label = *argv.offset(1);
+            utils::die_unless_label_valid(cstr(opt_file_label));
+            if utils::label_create_file(Some(cstr(opt_file_label))) != 0 {
+                die_with_error("--file-label setup failed");
+            }
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--dev" {
+            if argc < 2 {
+                die("--dev takes an argument");
+            }
+
+            let op = setup_op_new(SETUP_MOUNT_DEV);
+            (*op).dest = *argv.offset(1);
+            opt_needs_devpts = true;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--tmpfs" {
+            if argc < 2 {
+                die("--tmpfs takes an argument");
+            }
+
+            let op = setup_op_new(SETUP_MOUNT_TMPFS);
+            (*op).dest = *argv.offset(1);
+
+            // We historically hard-coded the mode of a tmpfs as 0755.
+            if next_perms >= 0 {
+                (*op).perms = next_perms;
+            } else {
+                (*op).perms = 0o755;
+            }
+
+            next_perms = -1;
+
+            // If unset, next_size_arg is zero, which yields the default size.
+            (*op).size = next_size_arg;
+
+            next_size_arg = 0;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--mqueue" {
+            if argc < 2 {
+                die("--mqueue takes an argument");
+            }
+
+            let op = setup_op_new(SETUP_MOUNT_MQUEUE);
+            (*op).dest = *argv.offset(1);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--dir" {
+            if argc < 2 {
+                die("--dir takes an argument");
+            }
+
+            let op = setup_op_new(SETUP_MAKE_DIR);
+            (*op).dest = *argv.offset(1);
+
+            // We historically hard-coded the mode of a --dir as 0755.
+            if next_perms >= 0 {
+                (*op).perms = next_perms;
+            } else {
+                (*op).perms = 0o755;
+            }
+
+            next_perms = -1;
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--file" {
+            if argc < 3 {
+                die("--file takes two arguments");
+            }
+
+            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let file_fd = file_fd_l as c_int;
+            if !ok || file_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            let op = setup_op_new(SETUP_MAKE_FILE);
+            (*op).fd = file_fd;
+            (*op).dest = *argv.offset(2);
+
+            // We historically hard-coded the mode of a --file as 0666.
+            if next_perms >= 0 {
+                (*op).perms = next_perms;
+            } else {
+                (*op).perms = 0o666;
+            }
+
+            next_perms = -1;
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--bind-data" {
+            if argc < 3 {
+                die("--bind-data takes two arguments");
+            }
+
+            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let file_fd = file_fd_l as c_int;
+            if !ok || file_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            let op = setup_op_new(SETUP_MAKE_BIND_FILE);
+            (*op).fd = file_fd;
+            (*op).dest = *argv.offset(2);
+
+            // Consistent with previous behaviour: mkstemp() gives 0600.
+            if next_perms >= 0 {
+                (*op).perms = next_perms;
+            } else {
+                (*op).perms = 0o600;
+            }
+
+            next_perms = -1;
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--ro-bind-data" {
+            if argc < 3 {
+                die("--ro-bind-data takes two arguments");
+            }
+
+            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let file_fd = file_fd_l as c_int;
+            if !ok || file_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            let op = setup_op_new(SETUP_MAKE_RO_BIND_FILE);
+            (*op).fd = file_fd;
+            (*op).dest = *argv.offset(2);
+
+            if next_perms >= 0 {
+                (*op).perms = next_perms;
+            } else {
+                (*op).perms = 0o600;
+            }
+
+            next_perms = -1;
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--symlink" {
+            if argc < 3 {
+                die("--symlink takes two arguments");
+            }
+
+            let op = setup_op_new(SETUP_MAKE_SYMLINK);
+            (*op).source = *argv.offset(1);
+            (*op).dest = *argv.offset(2);
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--lock-file" {
+            if argc < 2 {
+                die("--lock-file takes an argument");
+            }
+
+            lock_file_new(*argv.offset(1));
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--sync-fd" {
+            if argc < 2 {
+                die("--sync-fd takes an argument");
+            }
+
+            if opt_sync_fd != -1 {
+                warn_only_last_option("--sync-fd");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_sync_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--block-fd" {
+            if argc < 2 {
+                die("--block-fd takes an argument");
+            }
+
+            if opt_block_fd != -1 {
+                warn_only_last_option("--block-fd");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_block_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--userns-block-fd" {
+            if argc < 2 {
+                die("--userns-block-fd takes an argument");
+            }
+
+            if opt_userns_block_fd != -1 {
+                warn_only_last_option("--userns-block-fd");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_userns_block_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--info-fd" {
+            if argc < 2 {
+                die("--info-fd takes an argument");
+            }
+
+            if opt_info_fd != -1 {
+                warn_only_last_option("--info-fd");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_info_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--json-status-fd" {
+            if argc < 2 {
+                die("--json-status-fd takes an argument");
+            }
+
+            if opt_json_status_fd != -1 {
+                warn_only_last_option("--json-status-fd");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_json_status_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--seccomp" {
+            if argc < 2 {
+                die("--seccomp takes an argument");
+            }
+
+            if !seccomp_programs.is_null() {
+                die("--seccomp cannot be combined with --add-seccomp-fd");
+            }
+
+            if opt_seccomp_fd != -1 {
+                warn_only_last_option("--seccomp");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_seccomp_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--add-seccomp-fd" {
+            if argc < 2 {
+                die("--add-seccomp-fd takes an argument");
+            }
+
+            if opt_seccomp_fd != -1 {
+                die("--add-seccomp-fd cannot be combined with --seccomp");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let mut the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            // takes ownership of fd
+            seccomp_program_new(&mut the_fd);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--userns" {
+            if argc < 2 {
+                die("--userns takes an argument");
+            }
+
+            if opt_userns_fd != -1 {
+                warn_only_last_option("--userns");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_userns_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--userns2" {
+            if argc < 2 {
+                die("--userns2 takes an argument");
+            }
+
+            if opt_userns2_fd != -1 {
+                warn_only_last_option("--userns2");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_userns2_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--pidns" {
+            if argc < 2 {
+                die("--pidns takes an argument");
+            }
+
+            if opt_pidns_fd != -1 {
+                warn_only_last_option("--pidns");
+            }
+
+            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_fd = the_fd_l as c_int;
+            if !ok || the_fd < 0 {
+                die(&format!(
+                    "Invalid fd: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_pidns_fd = the_fd;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--clearenv" {
+            utils::xclearenv();
+        } else if a == c"--setenv" {
+            if argc < 3 {
+                die("--setenv takes two arguments");
+            }
+
+            utils::xsetenv(cstr(*argv.offset(1)), cstr(*argv.offset(2)), 1);
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--unsetenv" {
+            if argc < 2 {
+                die("--unsetenv takes an argument");
+            }
+
+            utils::xunsetenv(cstr(*argv.offset(1)));
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--uid" {
+            if argc < 2 {
+                die("--uid takes an argument");
+            }
+
+            if opt_sandbox_uid != libc::uid_t::MAX {
+                warn_only_last_option("--uid");
+            }
+
+            let (the_uid_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_uid = the_uid_l as c_int;
+            if !ok || the_uid < 0 {
+                die(&format!(
+                    "Invalid uid: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_sandbox_uid = the_uid as libc::uid_t;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--gid" {
+            if argc < 2 {
+                die("--gid takes an argument");
+            }
+
+            if opt_sandbox_gid != libc::gid_t::MAX {
+                warn_only_last_option("--gid");
+            }
+
+            let (the_gid_l, ok) = strtol_full(*argv.offset(1), 10);
+            let the_gid = the_gid_l as c_int;
+            if !ok || the_gid < 0 {
+                die(&format!(
+                    "Invalid gid: {}",
+                    cstr(*argv.offset(1)).to_string_lossy()
+                ));
+            }
+
+            opt_sandbox_gid = the_gid as libc::gid_t;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--hostname" {
+            if argc < 2 {
+                die("--hostname takes an argument");
+            }
+
+            if !opt_sandbox_hostname.is_null() {
+                warn_only_last_option("--hostname");
+            }
+
+            let op = setup_op_new(SETUP_SET_HOSTNAME);
+            (*op).dest = *argv.offset(1);
+            (*op).flags = NO_CREATE_DEST;
+
+            opt_sandbox_hostname = *argv.offset(1);
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--new-session" {
+            opt_new_session = true;
+        } else if a == c"--die-with-parent" {
+            opt_die_with_parent = true;
+        } else if a == c"--as-pid-1" {
+            opt_as_pid_1 = true;
+        } else if a == c"--cap-add" {
+            if argc < 2 {
+                die("--cap-add takes an argument");
+            }
+
+            opt_cap_add_or_drop_used = true;
+
+            if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
+                requested_caps[0] = 0xFFFFFFFF;
+                requested_caps[1] = 0xFFFFFFFF;
+            } else {
+                let mut cap: c_int = 0;
+                if cap_from_name(*argv.offset(1), &mut cap) < 0 {
+                    die(&format!(
+                        "unknown cap: {}",
+                        cstr(*argv.offset(1)).to_string_lossy()
+                    ));
+                }
+
+                if cap < 32 {
+                    requested_caps[0] |= cap_to_mask_0(cap as c_ulong);
+                } else {
+                    requested_caps[1] |= cap_to_mask_1(cap as c_ulong);
+                }
+            }
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--cap-drop" {
+            if argc < 2 {
+                die("--cap-drop takes an argument");
+            }
+
+            opt_cap_add_or_drop_used = true;
+
+            if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
+                requested_caps[0] = 0;
+                requested_caps[1] = 0;
+            } else {
+                let mut cap: c_int = 0;
+                if cap_from_name(*argv.offset(1), &mut cap) < 0 {
+                    die(&format!(
+                        "unknown cap: {}",
+                        cstr(*argv.offset(1)).to_string_lossy()
+                    ));
+                }
+
+                if cap < 32 {
+                    requested_caps[0] &= !cap_to_mask_0(cap as c_ulong);
+                } else {
+                    requested_caps[1] &= !cap_to_mask_1(cap as c_ulong);
+                }
+            }
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--perms" {
+            if argc < 2 {
+                die("--perms takes an argument");
+            }
+
+            if next_perms != -1 {
+                die("--perms given twice for the same action");
+            }
+
+            let mut endptr: *mut c_char = ptr::null_mut();
+            let perms = libc::strtoul(*argv.offset(1), &mut endptr, 8);
+
+            if *(*argv.offset(1)) == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+                die("--perms takes an octal argument <= 07777");
+            }
+
+            next_perms = perms as c_int;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--size" {
+            if argc < 2 {
+                die("--size takes an argument");
+            }
+
+            if next_size_arg != 0 {
+                die("--size given twice for the same action");
+            }
+
+            set_errno(0); // reset errno so we can detect ERANGE from strtoull
+
+            let mut endptr: *mut c_char = ptr::null_mut();
+            let size = libc::strtoull(*argv.offset(1), &mut endptr, 0);
+
+            // isdigit: also guards against negative numbers or preceding spaces.
+            if errno() != 0
+                || libc::isdigit(*(*argv.offset(1)) as c_int) == 0
+                || endptr.is_null()
+                || *endptr != 0
+                || size == 0
+            {
+                die("--size takes a non-zero number of bytes");
+            }
+
+            if size as usize > MAX_TMPFS_BYTES {
+                die(&format!(
+                    "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
+                ));
+            }
+
+            next_size_arg = size as libc::size_t;
+
+            argv = argv.add(1);
+            argc -= 1;
+        } else if a == c"--chmod" {
+            if argc < 3 {
+                die("--chmod takes two arguments");
+            }
+
+            let mut endptr: *mut c_char = ptr::null_mut();
+            let perms = libc::strtoul(*argv.offset(1), &mut endptr, 8);
+
+            if *(*argv.offset(1)) == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+                die("--chmod takes an octal argument <= 07777");
+            }
+
+            let op = setup_op_new(SETUP_CHMOD);
+            (*op).flags = NO_CREATE_DEST;
+            (*op).perms = perms as c_int;
+            (*op).dest = *argv.offset(2);
+
+            argv = argv.add(2);
+            argc -= 2;
+        } else if a == c"--not-a-security-boundary" {
+            opt_not_a_security_boundary = true;
+        } else if a == c"--" {
+            argv = argv.add(1);
+            argc -= 1;
+            break;
+        } else if *arg == b'-' as c_char {
+            die(&format!("Unknown option {}", a.to_string_lossy()));
+        } else {
+            break;
+        }
+
+        // If --perms was set but the current action didn't consume it, --perms
+        // wasn't suitable for this action.
+        if is_modifier_option(arg) == 0 && next_perms >= 0 {
+            die("--perms must be followed by an option that creates a file");
+        }
+
+        // Similarly for --size.
+        if is_modifier_option(arg) == 0 && next_size_arg != 0 {
+            die("--size must be followed by --tmpfs");
+        }
+
+        // Similarly for --overlay-src.
+        if cstr(arg) != c"--overlay-src" && next_overlay_src_count > 0 {
+            die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
+        }
+
+        argv = argv.add(1);
+        argc -= 1;
+    }
+
+    *argcp = argc;
+    *argvp = argv;
+}
+
+// [spec:bubblewrap:def:bubblewrap.parse-args-fn]
+// [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
+unsafe fn parse_args(argcp: *mut c_int, argvp: *mut *mut *const c_char) {
+    let mut total_parsed_argc = *argcp;
+
+    parse_args_recurse(argcp, argvp, false, &mut total_parsed_argc);
+
+    if next_overlay_src_count > 0 {
+        die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]
+// [spec:bubblewrap:sem:bubblewrap.read-overflowids-fn]
+unsafe fn read_overflowids() {
+    let uid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowuid");
+    let uid_data = match uid_data {
+        Some(d) => d,
+        None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
+    };
+
+    overflow_uid =
+        libc::strtol(uid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::uid_t;
+    if overflow_uid == 0 {
+        die("Can't parse /proc/sys/kernel/overflowuid");
+    }
+
+    let gid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowgid");
+    let gid_data = match gid_data {
+        Some(d) => d,
+        None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
+    };
+
+    overflow_gid =
+        libc::strtol(gid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::gid_t;
+    if overflow_gid == 0 {
+        die("Can't parse /proc/sys/kernel/overflowgid");
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.namespace-ids-read-fn]
+// [spec:bubblewrap:sem:bubblewrap.namespace-ids-read-fn]
+unsafe fn namespace_ids_read(pid: libc::pid_t) {
+    let dir = xasprintf(&format!("{pid}/ns"));
+    let ns_fd = tfr_int(|| libc::openat(proc_fd, dir.as_ptr(), libc::O_PATH));
+
+    if ns_fd < 0 {
+        die_with_error(&format!("open /proc/{}/ns failed", dir.to_string_lossy()));
+    }
+
+    for info in ns_infos.iter_mut() {
+        let do_unshare = info.do_unshare;
+
+        // if we don't unshare this ns, ignore it
+        if !do_unshare.is_null() && !*do_unshare {
+            continue;
+        }
+
+        let mut st: libc::stat = mem::zeroed();
+        let r = libc::fstatat(ns_fd, info.name.as_ptr(), &mut st, 0);
+
+        // if we can't get the information, ignore it
+        if r != 0 {
+            continue;
+        }
+
+        info.id = st.st_ino;
+    }
+
+    libc::close(ns_fd);
+}
+
+// [spec:bubblewrap:def:bubblewrap.namespace-ids-write-fn]
+// [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
+unsafe fn namespace_ids_write(fd: c_int, in_json: bool) {
+    for info in ns_infos.iter() {
+        let nsid = info.id as u64;
+
+        // if we don't have the information, we don't write it
+        if nsid == 0 {
+            continue;
+        }
+
+        let indent = if in_json { " " } else { "\n    " };
+        let output = xasprintf(&format!(
+            ",{}\"{}-namespace\": {}",
+            indent,
+            info.name.to_string_lossy(),
+            nsid
+        ));
+
+        dump_info(fd, &output, true);
+    }
+}
+
+// [spec:bubblewrap:def:bubblewrap.main-fn]
+// [spec:bubblewrap:sem:bubblewrap.main-fn]
+unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
+    let old_umask: libc::mode_t;
+    let base_path: *const c_char;
+    let mut clone_flags: c_int;
+    let old_cwd: *mut c_char;
+    let pid;
+    let mut event_fd: c_int = -1;
+    let child_wait_fd: c_int;
+    let mut setup_finished_pipe: [c_int; 2] = [-1, -1];
+    let mut new_cwd: *const c_char;
+    let mut ns_uid: libc::uid_t;
+    let mut ns_gid: libc::gid_t;
+    let mut sbuf: libc::stat = mem::zeroed();
+    let mut intermediate_pids_sockets: [c_int; 2] = [-1, -1];
+    let exec_path: *const c_char;
+    let mut i: c_int;
+
+    init_ns_infos();
+
+    // Handle --version early, before touching privileges.
+    if argc == 2 && cstr(*argv.offset(1)) == c"--version" {
+        print_version_and_exit();
+    }
+
+    // Reset SIGCHLD to SIG_DFL so signalfd works properly even if the parent
+    // process had set SIGCHLD to SIG_IGN.
+    let mut sa: libc::sigaction = mem::zeroed();
+    libc::sigemptyset(&mut sa.sa_mask);
+    sa.sa_sigaction = libc::SIG_DFL;
+    libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
+
+    real_uid = libc::getuid();
+    real_gid = libc::getgid();
+
+    // Get the (optional) privileges we need
+    acquire_privs();
+
+    // Never gain any more privs during exec
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+        die_with_error("prctl(PR_SET_NO_NEW_PRIVS) failed");
+    }
+
+    // The initial code runs with high permissions, so take lots of care.
+    read_overflowids();
+
+    argv0 = *argv;
+
+    if libc::isatty(1) != 0 {
+        host_tty_dev = libc::ttyname(1);
+    }
+
+    argv = argv.add(1);
+    argc -= 1;
+
+    if argc <= 0 {
+        usage(EXIT_FAILURE, false);
+    }
+
+    parse_args(&mut argc, &mut argv);
+
+    // suck the args into a variable to control their lifecycle (leaked already)
+    opt_args_data = ptr::null_mut();
+
+    if opt_userns_block_fd != -1 && !opt_unshare_user {
+        die("--userns-block-fd requires --unshare-user");
+    }
+
+    if opt_userns_block_fd != -1 && opt_info_fd == -1 {
+        die("--userns-block-fd requires --info-fd");
+    }
+
+    if opt_userns_fd != -1 && opt_unshare_user {
+        die("--userns is not compatible with --unshare-user");
+    }
+
+    if opt_userns_fd != -1 && opt_unshare_user_try {
+        die("--userns is not compatible with --unshare-user-try");
+    }
+
+    if opt_disable_userns && !opt_unshare_user {
+        die("--disable-userns requires --unshare-user");
+    }
+
+    if opt_disable_userns && opt_userns_block_fd != -1 {
+        die("--disable-userns is not compatible with --userns-block-fd");
+    }
+
+    // We have to do this if we're not root, so let's just DWIM
+    if libc::getuid() != 0 && opt_userns_fd == -1 {
+        opt_unshare_user = true;
+    }
+
+    if opt_unshare_user_try && libc::stat(c"/proc/self/ns/user".as_ptr(), &mut sbuf) == 0 {
+        let mut disabled = false;
+
+        // RHEL7 has a kernel module parameter that lets you enable user ns
+        if libc::stat(
+            c"/sys/module/user_namespace/parameters/enable".as_ptr(),
+            &mut sbuf,
+        ) == 0
+        {
+            let enable = load_file_at(
+                libc::AT_FDCWD,
+                c"/sys/module/user_namespace/parameters/enable",
+            );
+            if let Some(enable) = enable {
+                if enable.first() == Some(&b'N') {
+                    disabled = true;
+                }
+            }
+        }
+
+        // Check for max_user_namespaces
+        if libc::stat(c"/proc/sys/user/max_user_namespaces".as_ptr(), &mut sbuf) == 0 {
+            let max_user_ns = load_file_at(libc::AT_FDCWD, c"/proc/sys/user/max_user_namespaces");
+            if let Some(max_user_ns) = max_user_ns {
+                // C compares the NUL-terminated string to "0\n".
+                if CStr::from_bytes_until_nul(&max_user_ns)
+                    .map(|c| c == c"0\n")
+                    .unwrap_or(false)
+                {
+                    disabled = true;
+                }
+            }
+        }
+
+        if !disabled {
+            opt_unshare_user = true;
+        }
+    }
+
+    if argc <= 0 {
+        usage(EXIT_FAILURE, false);
+    }
+
+    if opt_sandbox_uid == libc::uid_t::MAX {
+        opt_sandbox_uid = real_uid;
+    }
+    if opt_sandbox_gid == libc::gid_t::MAX {
+        opt_sandbox_gid = real_gid;
+    }
+
+    if !opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_uid != real_uid {
+        die("Specifying --uid requires --unshare-user or --userns");
+    }
+
+    if !opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_gid != real_gid {
+        die("Specifying --gid requires --unshare-user or --userns");
+    }
+
+    if !opt_unshare_uts && !opt_sandbox_hostname.is_null() {
+        die("Specifying --hostname requires --unshare-uts");
+    }
+
+    if opt_as_pid_1 && !opt_unshare_pid {
+        die("Specifying --as-pid-1 requires --unshare-pid");
+    }
+
+    if opt_as_pid_1 && !lock_files.is_null() {
+        die("Specifying --as-pid-1 and --lock-file is not permitted");
+    }
+
+    // Keep an fd to /proc open for the pivot_root dance, etc.
+    proc_fd = tfr_int(|| libc::open(c"/proc".as_ptr(), libc::O_PATH));
+    if proc_fd == -1 {
+        die_with_error("Can't open /proc");
+    }
+
+    // We need *some* mountpoint where we can mount the root tmpfs.
+    base_path = c"/tmp".as_ptr();
+
+    if opt_unshare_pid && !opt_as_pid_1 {
+        event_fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+        if event_fd == -1 {
+            die_with_error("eventfd()");
+        }
+    }
+
+    // We block sigchild here so that we can use signalfd in the monitor.
+    block_sigchild();
+
+    clone_flags = (libc::SIGCHLD | libc::CLONE_NEWNS) as c_int;
+    if opt_unshare_user {
+        clone_flags |= libc::CLONE_NEWUSER;
+    }
+    if opt_unshare_pid && opt_pidns_fd == -1 {
+        clone_flags |= libc::CLONE_NEWPID;
+    }
+    if opt_unshare_net {
+        clone_flags |= libc::CLONE_NEWNET;
+    }
+    if opt_unshare_ipc {
+        clone_flags |= libc::CLONE_NEWIPC;
+    }
+    if opt_unshare_uts {
+        clone_flags |= libc::CLONE_NEWUTS;
+    }
+    if opt_unshare_cgroup {
+        if libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) != 0 {
+            if errno() == libc::ENOENT {
+                die("Cannot create new cgroup namespace because the kernel does not support it");
+            } else {
+                die_with_error("stat on /proc/self/ns/cgroup failed");
+            }
+        }
+        clone_flags |= libc::CLONE_NEWCGROUP;
+    }
+    if opt_unshare_cgroup_try {
+        opt_unshare_cgroup = libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) == 0;
+        if opt_unshare_cgroup {
+            clone_flags |= libc::CLONE_NEWCGROUP;
+        }
+    }
+
+    child_wait_fd = libc::eventfd(0, libc::EFD_CLOEXEC);
+    if child_wait_fd == -1 {
+        die_with_error("eventfd()");
+    }
+
+    // Track whether pre-exec setup finished if we're reporting process exit
+    if opt_json_status_fd != -1 {
+        let ret = libc::pipe2(setup_finished_pipe.as_mut_ptr(), libc::O_CLOEXEC);
+        if ret == -1 {
+            die_with_error("pipe2()");
+        }
+    }
+
+    // Switch to the custom user ns before the clone.
+    if opt_userns_fd != -1 && libc::setns(opt_userns_fd, libc::CLONE_NEWUSER) != 0 {
+        if errno() == libc::EINVAL {
+            die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
+        }
+        die_with_error("Joining specified user namespace failed");
+    }
+
+    // Set up code to pass the real pid down through intermediate pids.
+    if opt_pidns_fd != -1 {
+        // Mark us as a subreaper, so we can get exit status from grandchildren.
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        create_pid_socketpair(&mut intermediate_pids_sockets);
+    }
+
+    let pid_raw = raw_clone(clone_flags as libc::c_ulong, ptr::null_mut());
+    if pid_raw == -1 {
+        if opt_unshare_user {
+            if errno() == libc::EINVAL {
+                die("Creating new namespace failed, likely because the kernel does not support user namespaces.");
+            } else if errno() == libc::EPERM {
+                die("No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'.");
+            }
+        }
+
+        if errno() == libc::ENOSPC {
+            die("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)");
+        }
+
+        die_with_error("Creating new namespace failed");
+    }
+    pid = pid_raw;
+
+    ns_uid = opt_sandbox_uid;
+    ns_gid = opt_sandbox_gid;
+
+    if pid != 0 {
+        // Parent, outside sandbox, privileged (initially)
+        let mut pid = pid;
+
+        if intermediate_pids_sockets[0] != -1 {
+            libc::close(intermediate_pids_sockets[1]);
+            pid = read_pid_from_socket(intermediate_pids_sockets[0]);
+            libc::close(intermediate_pids_sockets[0]);
+        }
+
+        // Discover namespace ids before we drop privileges
+        namespace_ids_read(pid);
+
+        if opt_userns2_fd != -1 && libc::setns(opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
+            die_with_error("Setting userns2 failed");
+        }
+
+        // We don't need any privileges in the launcher, drop them immediately.
+        drop_privs(false);
+
+        // Optionally bind our lifecycle to that of the parent
+        handle_die_with_parent();
+
+        if opt_info_fd != -1 {
+            let output = xasprintf(&format!("{{\n    \"child-pid\": {pid}"));
+            dump_info(opt_info_fd, &output, true);
+            namespace_ids_write(opt_info_fd, false);
+            dump_info(opt_info_fd, c"\n}\n", true);
+            libc::close(opt_info_fd);
+        }
+        if opt_json_status_fd != -1 {
+            let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
+            dump_info(opt_json_status_fd, &output, true);
+            namespace_ids_write(opt_json_status_fd, true);
+            dump_info(opt_json_status_fd, c" }\n", true);
+        }
+
+        if opt_userns_block_fd != -1 {
+            let mut b = [0u8; 1];
+            let _ = tfr_ssize(|| libc::read(opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            libc::close(opt_userns_block_fd);
+        }
+
+        // Let child run now that the uid maps are set up
+        let val: u64 = 1;
+        let _res =
+            tfr_int(|| libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int);
+        libc::close(child_wait_fd);
+
+        return monitor_child(event_fd, pid, setup_finished_pipe[0]);
+    }
+
+    if opt_pidns_fd != -1 {
+        if libc::setns(opt_pidns_fd, libc::CLONE_NEWPID) != 0 {
+            die_with_error("Setting pidns failed");
+        }
+
+        // fork to get the passed in pid ns
+        fork_intermediate_child();
+
+        // We might both have --pidns *and* --unshare-pid.
+        if opt_unshare_pid {
+            if libc::unshare(libc::CLONE_NEWPID) != 0 {
+                die_with_error("unshare pid ns");
+            }
+
+            // fork to get the new pid ns
+            fork_intermediate_child();
+        }
+
+        // Message the actual pid to the monitor.
+        libc::close(intermediate_pids_sockets[0]);
+        send_pid_on_socket(intermediate_pids_sockets[1]);
+        libc::close(intermediate_pids_sockets[1]);
+    }
+
+    // Child, in sandbox, privileged in the parent or in the user namespace.
+
+    if opt_info_fd != -1 {
+        libc::close(opt_info_fd);
+    }
+
+    if opt_json_status_fd != -1 {
+        libc::close(opt_json_status_fd);
+    }
+
+    // Wait for the parent to init uid/gid maps and drop caps
+    let mut wval: u64 = 0;
+    let _res = libc::read(child_wait_fd, &mut wval as *mut u64 as *mut c_void, 8);
+    libc::close(child_wait_fd);
+
+    // At this point we can completely drop root uid, but retain the required
+    // permitted caps. This allows full setup as the user uid (e.g. fuse).
+    switch_to_user_with_privs();
+
+    if opt_unshare_net {
+        loopback_setup(); // Will exit if unsuccessful
+    }
+
+    ns_uid = opt_sandbox_uid;
+    ns_gid = opt_sandbox_gid;
+    if opt_unshare_user && opt_userns_block_fd == -1 {
+        // In the unprivileged case we have to write the uid/gid maps in the
+        // child, because we have no caps in the parent.
+        if opt_needs_devpts {
+            // We need to first map the real uid/gid to 0, otherwise we can't
+            // mount the devpts filesystem because root is not mapped.
+            ns_uid = 0;
+            ns_gid = 0;
+        }
+
+        write_uid_gid_map(ns_uid, real_uid, ns_gid, real_gid, -1, true, false);
+    }
+
+    old_umask = libc::umask(0);
+
+    // Need to do this before the chroot, but after we're the real uid
+    resolve_symlinks_in_ops();
+
+    // Mark everything as slave, so that we still receive mounts from the real
+    // root, but don't propagate mounts to the real root.
+    if libc::mount(
+        ptr::null(),
+        c"/".as_ptr(),
+        ptr::null(),
+        libc::MS_SILENT | libc::MS_SLAVE | libc::MS_REC,
+        ptr::null(),
+    ) < 0
+    {
+        die_with_mount_error("Failed to make / slave");
+    }
+
+    // Create a tmpfs which we will use as / in the namespace
+    if libc::mount(
+        c"tmpfs".as_ptr(),
+        base_path,
+        c"tmpfs".as_ptr(),
+        libc::MS_NODEV | libc::MS_NOSUID,
+        ptr::null(),
+    ) != 0
+    {
+        die_with_mount_error("Failed to mount tmpfs");
+    }
+
+    old_cwd = get_current_dir_name();
+
+    // Chdir to the new root tmpfs mount.
+    if libc::chdir(base_path) != 0 {
+        die_with_error("chdir base_path");
+    }
+
+    // Create $base_path/newroot and $base_path/oldroot.
+    if libc::mkdir(c"newroot".as_ptr(), 0o755) != 0 {
+        die_with_error("Creating newroot failed");
+    }
+
+    if libc::mount(
+        c"newroot".as_ptr(),
+        c"newroot".as_ptr(),
+        ptr::null(),
+        libc::MS_SILENT | libc::MS_MGC_VAL | libc::MS_BIND | libc::MS_REC,
+        ptr::null(),
+    ) < 0
+    {
+        die_with_mount_error("setting up newroot bind");
+    }
+
+    if libc::mkdir(c"oldroot".as_ptr(), 0o755) != 0 {
+        die_with_error("Creating oldroot failed");
+    }
+
+    i = 0;
+    while i < opt_tmp_overlay_count {
+        let dirname = xasprintf(&format!("tmp-overlay-upper-{i}"));
+        if libc::mkdir(dirname.as_ptr(), 0o755) != 0 {
+            die_with_error("Creating --tmp-overlay upperdir failed");
+        }
+        let dirname = xasprintf(&format!("tmp-overlay-work-{i}"));
+        if libc::mkdir(dirname.as_ptr(), 0o755) != 0 {
+            die_with_error("Creating --tmp-overlay workdir failed");
+        }
+        i += 1;
+    }
+
+    if pivot_root(cstr(base_path), c"oldroot") != 0 {
+        die_with_error("pivot_root");
+    }
+
+    if libc::chdir(c"/".as_ptr()) != 0 {
+        die_with_error("chdir / (base path)");
+    }
+
+    setup_newroot(opt_unshare_pid);
+
+    close_ops_fd();
+
+    // The old root better be rprivate or we send unmount events to the parent.
+    if libc::mount(
+        c"oldroot".as_ptr(),
+        c"oldroot".as_ptr(),
+        ptr::null(),
+        libc::MS_SILENT | libc::MS_REC | libc::MS_PRIVATE,
+        ptr::null(),
+    ) != 0
+    {
+        die_with_mount_error("Failed to make old root rprivate");
+    }
+
+    if libc::umount2(c"oldroot".as_ptr(), libc::MNT_DETACH) != 0 {
+        die_with_error("unmount old root");
+    }
+
+    // Second pivot: make /newroot the real root and get rid of /oldroot.
+    {
+        let oldrootfd = tfr_int(|| libc::open(c"/".as_ptr(), libc::O_DIRECTORY | libc::O_RDONLY));
+        if oldrootfd < 0 {
+            die_with_error("can't open /");
+        }
+        if libc::chdir(c"/newroot".as_ptr()) != 0 {
+            die_with_error("chdir /newroot");
+        }
+        // put_old may be the same directory as new_root; the kernel only checks
+        // that old_root is accessible from new_root.
+        if pivot_root(c".", c".") != 0 {
+            die_with_error("pivot_root(/newroot)");
+        }
+        if libc::fchdir(oldrootfd) < 0 {
+            die_with_error("fchdir to oldroot");
+        }
+        if libc::umount2(c".".as_ptr(), libc::MNT_DETACH) < 0 {
+            die_with_error("umount old root");
+        }
+        if libc::chdir(c"/".as_ptr()) != 0 {
+            die_with_error("chdir /");
+        }
+        libc::close(oldrootfd);
+    }
+
+    if opt_userns2_fd != -1 && libc::setns(opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
+        die_with_error("Setting userns2 failed");
+    }
+
+    if opt_unshare_user
+        && opt_userns_block_fd == -1
+        && (ns_uid != opt_sandbox_uid || ns_gid != opt_sandbox_gid || opt_disable_userns)
+    {
+        // Here we create a second level userns inside the first one.
+        if opt_disable_userns {
+            let sysctl_fd = tfr_int(|| {
+                libc::openat(
+                    proc_fd,
+                    c"sys/user/max_user_namespaces".as_ptr(),
+                    libc::O_WRONLY,
+                )
+            });
+
+            if sysctl_fd < 0 {
+                die_with_error("cannot open /proc/sys/user/max_user_namespaces");
+            }
+
+            if write_to_fd(sysctl_fd, b"1") < 0 {
+                die_with_error("sysctl user.max_user_namespaces = 1");
+            }
+            libc::close(sysctl_fd);
+        }
+
+        if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+            die_with_error("unshare user ns");
+        }
+
+        // We're in a new user namespace, we got back the bounding set, clear it.
+        drop_cap_bounding_set(false);
+
+        write_uid_gid_map(
+            opt_sandbox_uid,
+            ns_uid,
+            opt_sandbox_gid,
+            ns_gid,
+            -1,
+            false,
+            false,
+        );
+    }
+
+    if opt_disable_userns || opt_assert_userns_disabled {
+        // Verify that we can't make a new userns again
+        let res = libc::unshare(libc::CLONE_NEWUSER);
+
+        if res == 0 {
+            die("creation of new user namespaces was not disabled as requested");
+        }
+    }
+
+    // All privileged ops are done now, so drop caps we don't need
+    drop_privs(true);
+
+    if opt_block_fd != -1 {
+        let mut b = [0u8; 1];
+        let _ = tfr_ssize(|| libc::read(opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+        libc::close(opt_block_fd);
+    }
+
+    if opt_seccomp_fd != -1 {
+        assert!(seccomp_programs.is_null());
+        // takes ownership of fd
+        seccomp_program_new(&mut opt_seccomp_fd);
+    }
+
+    libc::umask(old_umask);
+
+    new_cwd = c"/".as_ptr();
+    if !opt_chdir_path.is_null() {
+        if libc::chdir(opt_chdir_path) != 0 {
+            die_with_error(&format!(
+                "Can't chdir to {}",
+                cstr(opt_chdir_path).to_string_lossy()
+            ));
+        }
+        new_cwd = opt_chdir_path;
+    } else if libc::chdir(old_cwd) == 0 {
+        // If the old cwd is mapped in the sandbox, go there
+        new_cwd = old_cwd;
+    } else {
+        // If the old cwd is not mapped, go to home
+        let home = libc::getenv(c"HOME".as_ptr());
+        if !home.is_null() && libc::chdir(home) == 0 {
+            new_cwd = home;
+        }
+    }
+    utils::xsetenv(c"PWD", cstr(new_cwd), 1);
+    if !old_cwd.is_null() {
+        libc::free(old_cwd as *mut c_void);
+    }
+
+    if opt_new_session && libc::setsid() == -1 {
+        die_with_error("setsid");
+    }
+
+    if utils::label_exec(opt_exec_label_opt()) == -1 {
+        die_with_error(&format!("label_exec {}", cstr(*argv).to_string_lossy()));
+    }
+
+    if !opt_as_pid_1 && (opt_unshare_pid || !lock_files.is_null() || opt_sync_fd != -1) {
+        // We have to have a pid 1 in the pid namespace to reap zombies, or
+        // to own sync_fd / lock_files.
+        let pid1 = libc::fork();
+        if pid1 == -1 {
+            die_with_error("Can't fork for pid 1");
+        }
+
+        if pid1 != 0 {
+            drop_all_caps(false);
+
+            // Close fds in pid 1, except stdio and optionally event_fd and
+            // opt_sync_fd.
+            let mut dont_close: [c_int; 3] = [-1, -1, -1];
+            let mut j = 0;
+            if event_fd != -1 {
+                dont_close[j] = event_fd;
+                j += 1;
+            }
+            if opt_sync_fd != -1 {
+                dont_close[j] = opt_sync_fd;
+                j += 1;
+            }
+            dont_close[j] = -1;
+            let mut cb = |fd: c_int| -> c_int {
+                close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd)
+            };
+            utils::fdwalk(proc_fd, &mut cb);
+
+            return do_init(event_fd, pid1);
+        }
+    }
+
+    if proc_fd != -1 {
+        libc::close(proc_fd);
+    }
+
+    // If we are using --as-pid-1 leak the sync fd into the sandbox.
+    if !opt_as_pid_1 && opt_sync_fd != -1 {
+        libc::close(opt_sync_fd);
+    }
+
+    // We want sigchild in the child
+    unblock_sigchild();
+
+    // Optionally bind our lifecycle
+    handle_die_with_parent();
+
+    set_ambient_capabilities();
+
+    // Should be the last thing before execve() so filters don't need to handle
+    // anything above.
+    seccomp_programs_apply();
+
+    if setup_finished_pipe[1] != -1 {
+        let data: u8 = 0;
+        let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
+    }
+
+    exec_path = *argv;
+    if !opt_argv0.is_null() {
+        *argv = opt_argv0;
+    }
+
+    if libc::execvp(exec_path, argv as *const *const c_char) == -1 {
+        if setup_finished_pipe[1] != -1 {
+            let saved_errno = errno();
+            let data: u8 = 0;
+            let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
+            set_errno(saved_errno);
+        }
+        die_with_error(&format!("execvp {}", cstr(exec_path).to_string_lossy()));
+    }
+
+    0
+}
+
+fn main() {
+    // Build a C-style argv (leaked so the pointers stay valid for the process
+    // lifetime, mirroring the way argv is handed to a C main()).
+    let args: Vec<CString> = std::env::args_os()
+        .map(|a| CString::new(a.as_bytes()).unwrap())
+        .collect();
+    let mut ptrs: Vec<*const c_char> = args.iter().map(|c| c.as_ptr()).collect();
+    ptrs.push(ptr::null());
+    let argc = args.len() as c_int;
+    let argv = ptrs.as_mut_ptr();
+    mem::forget(args);
+    mem::forget(ptrs);
+
+    let code = unsafe { bwrap_main(argc, argv) };
+    process::exit(code);
+}
