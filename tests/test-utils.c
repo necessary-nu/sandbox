@@ -26,6 +26,8 @@
 /* A small implementation of TAP */
 static unsigned int test_number = 0;
 
+// [spec:bubblewrap:def:test-utils.ok-fn]
+// [spec:bubblewrap:sem:test-utils.ok-fn]
 __attribute__((format(printf, 1, 2)))
 static void
 ok (const char *format, ...)
@@ -103,6 +105,8 @@ ok (const char *format, ...)
       not_ok ("expected %s to be non-null", #expr); \
   } while (0)
 
+// [spec:bubblewrap:def:test-utils.strcmp0-fn]
+// [spec:bubblewrap:sem:test-utils.strcmp0-fn]
 static int
 strcmp0 (const char *left,
          const char *right)
@@ -119,6 +123,8 @@ strcmp0 (const char *left,
   return strcmp (left, right);
 }
 
+// [spec:bubblewrap:def:test-utils.test-n-elements-fn]
+// [spec:bubblewrap:sem:test-utils.test-n-elements-fn]
 static void
 test_n_elements (void)
 {
@@ -126,6 +132,8 @@ test_n_elements (void)
   g_assert_cmpuint (N_ELEMENTS (three), ==, 3);
 }
 
+// [spec:bubblewrap:def:test-utils.test-strconcat-fn]
+// [spec:bubblewrap:sem:test-utils.test-strconcat-fn]
 static void
 test_strconcat (void)
 {
@@ -136,6 +144,8 @@ test_strconcat (void)
   free (ab);
 }
 
+// [spec:bubblewrap:def:test-utils.test-strconcat3-fn]
+// [spec:bubblewrap:sem:test-utils.test-strconcat3-fn]
 static void
 test_strconcat3 (void)
 {
@@ -147,6 +157,8 @@ test_strconcat3 (void)
   free (abc);
 }
 
+// [spec:bubblewrap:def:test-utils.test-has-prefix-fn]
+// [spec:bubblewrap:sem:test-utils.test-has-prefix-fn]
 static void
 test_has_prefix (void)
 {
@@ -160,6 +172,8 @@ test_has_prefix (void)
   g_assert_false (has_prefix ("yes", "no"));
 }
 
+// [spec:bubblewrap:def:test-utils.test-has-path-prefix-fn]
+// [spec:bubblewrap:sem:test-utils.test-has-path-prefix-fn]
 static void
 test_has_path_prefix (void)
 {
@@ -200,6 +214,8 @@ test_has_path_prefix (void)
     }
 }
 
+// [spec:bubblewrap:def:test-utils.test-string-builder-fn]
+// [spec:bubblewrap:sem:test-utils.test-string-builder-fn]
 static void
 test_string_builder (void)
 {
@@ -231,6 +247,8 @@ test_string_builder (void)
   free (sb.str);
 }
 
+// [spec:bubblewrap:def:test-utils.main-fn]
+// [spec:bubblewrap:sem:test-utils.main-fn]
 int
 main (int argc UNUSED,
       char **argv UNUSED)

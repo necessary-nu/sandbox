@@ -1,0 +1,59 @@
+generated_at 2026-07-23T18:22:23.151621569Z
+
+seal 0312d08b6edf42c9
+
+files (
+    {path CODE-OF-CONDUCT.md, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path NEWS.md, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path README.md, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path SECURITY.md, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path bind-mount.c, code_loc 458, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path bind-mount.h, code_loc 31, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path bubblewrap.c, code_loc 2352, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path bwrap.xml, code_loc 671, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path ci/builddeps.sh, code_loc 83, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path ci/enable-userns.sh, code_loc 3, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path completions/bash/meson.build, code_loc 31, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path completions/meson.build, code_loc 6, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path completions/zsh/meson.build, code_loc 5, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path demos/bubblewrap-shell.sh, code_loc 24, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path demos/flatpak-run.sh, code_loc 57, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path demos/userns-block-fd.py, code_loc 27, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path meson.build, code_loc 141, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path meson_options.txt, code_loc 67, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path network.c, code_loc 144, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path network.h, code_loc 2, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path packaging/bubblewrap.spec, code_loc 38, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path plan/main.styx, code_loc 6, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path release-checklist.md, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/libtest-core.sh, code_loc 129, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/libtest.sh, code_loc 74, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/meson.build, code_loc 66, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/test-run.sh, code_loc 585, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/test-seccomp.py, code_loc 527, function_count 9, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/test-specifying-pidns.sh, code_loc 18, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/test-specifying-userns.sh, code_loc 17, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/test-utils.c, code_loc 198, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/try-syscall.c, code_loc 132, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/use-as-subproject/assert-correct-rpath.py, code_loc 18, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/use-as-subproject/config.h, code_loc 1, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/use-as-subproject/dummy-config.h.in, code_loc 0, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path tests/use-as-subproject/meson.build, code_loc 18, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path uncrustify.cfg, code_loc 117, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path uncrustify.sh, code_loc 1, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path utils.c, code_loc 814, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+    {path utils.h, code_loc 167, function_count 0, max_cyclomatic 0, duplicate_memberships 0, trivial_function_count 0}
+)
+
+directories (
+    {path "", test_ratio_milli 0}
+    {path ci, test_ratio_milli 0}
+    {path completions, test_ratio_milli 0}
+    {path completions/bash, test_ratio_milli 0}
+    {path completions/zsh, test_ratio_milli 0}
+    {path demos, test_ratio_milli 0}
+    {path packaging, test_ratio_milli 0}
+    {path plan, test_ratio_milli 0}
+    {path tests, test_ratio_milli 432}
+    {path tests/use-as-subproject, test_ratio_milli 947}
+)

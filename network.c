@@ -29,6 +29,8 @@
 #include "utils.h"
 #include "network.h"
 
+// [spec:bubblewrap:def:network.add-rta-fn]
+// [spec:bubblewrap:sem:network.add-rta-fn]
 static void *
 add_rta (struct nlmsghdr *header,
          int              type,
@@ -46,6 +48,8 @@ add_rta (struct nlmsghdr *header,
   return RTA_DATA (rta);
 }
 
+// [spec:bubblewrap:def:network.rtnl-send-request-fn]
+// [spec:bubblewrap:sem:network.rtnl-send-request-fn]
 static int
 rtnl_send_request (int              rtnl_fd,
                    struct nlmsghdr *header)
@@ -61,6 +65,8 @@ rtnl_send_request (int              rtnl_fd,
   return 0;
 }
 
+// [spec:bubblewrap:def:network.rtnl-read-reply-fn]
+// [spec:bubblewrap:sem:network.rtnl-read-reply-fn]
 static int
 rtnl_read_reply (int          rtnl_fd,
                  unsigned int seq_nr)
@@ -98,6 +104,8 @@ rtnl_read_reply (int          rtnl_fd,
     }
 }
 
+// [spec:bubblewrap:def:network.rtnl-do-request-fn]
+// [spec:bubblewrap:sem:network.rtnl-do-request-fn]
 static int
 rtnl_do_request (int              rtnl_fd,
                  struct nlmsghdr *header)
@@ -111,6 +119,8 @@ rtnl_do_request (int              rtnl_fd,
   return 0;
 }
 
+// [spec:bubblewrap:def:network.rtnl-setup-request-fn]
+// [spec:bubblewrap:sem:network.rtnl-setup-request-fn]
 static struct nlmsghdr *
 rtnl_setup_request (char  *buffer,
                     int    type,
@@ -133,6 +143,8 @@ rtnl_setup_request (char  *buffer,
   return header;
 }
 
+// [spec:bubblewrap:def:network.loopback-setup-fn]
+// [spec:bubblewrap:sem:network.loopback-setup-fn]
 void
 loopback_setup (void)
 {

@@ -101,6 +101,7 @@ static bool opt_not_a_security_boundary = false;
 
 typedef struct _NsInfo NsInfo;
 
+// [spec:bubblewrap:def:bubblewrap.ns-info]
 struct _NsInfo {
   const char *name;
   bool       *do_unshare;
@@ -120,6 +121,7 @@ static NsInfo ns_infos[] = {
   {NULL,     NULL,                0}
 };
 
+// [spec:bubblewrap:def:bubblewrap.setup-op-type]
 typedef enum {
   SETUP_BIND_MOUNT,
   SETUP_RO_BIND_MOUNT,
@@ -142,6 +144,7 @@ typedef enum {
   SETUP_CHMOD,
 } SetupOpType;
 
+// [spec:bubblewrap:def:bubblewrap.setup-op-flag]
 typedef enum {
   NO_CREATE_DEST = (1 << 0),
   ALLOW_NOTEXIST = (1 << 1),
@@ -149,6 +152,7 @@ typedef enum {
 
 typedef struct _SetupOp SetupOp;
 
+// [spec:bubblewrap:def:bubblewrap.setup-op]
 struct _SetupOp
 {
   SetupOpType type;
@@ -163,6 +167,7 @@ struct _SetupOp
 
 typedef struct _LockFile LockFile;
 
+// [spec:bubblewrap:def:bubblewrap.lock-file]
 struct _LockFile
 {
   const char *path;
@@ -202,6 +207,8 @@ _ ## name ## _append_new (void) \
 
 DEFINE_LINKED_LIST (SetupOp, op)
 
+// [spec:bubblewrap:def:bubblewrap.setup-op-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-new-fn]
 static SetupOp *
 setup_op_new (SetupOpType type)
 {
@@ -215,6 +222,8 @@ setup_op_new (SetupOpType type)
 
 DEFINE_LINKED_LIST (LockFile, lock_file)
 
+// [spec:bubblewrap:def:bubblewrap.lock-file-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.lock-file-new-fn]
 static LockFile *
 lock_file_new (const char *path)
 {
@@ -226,6 +235,7 @@ lock_file_new (const char *path)
 
 typedef struct _SeccompProgram SeccompProgram;
 
+// [spec:bubblewrap:def:bubblewrap.seccomp-program]
 struct _SeccompProgram
 {
   struct sock_fprog  program;
@@ -234,6 +244,8 @@ struct _SeccompProgram
 
 DEFINE_LINKED_LIST (SeccompProgram, seccomp_program)
 
+// [spec:bubblewrap:def:bubblewrap.seccomp-program-new-fn]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn]
 static SeccompProgram *
 seccomp_program_new (int *fd)
 {
@@ -257,6 +269,8 @@ seccomp_program_new (int *fd)
   return self;
 }
 
+// [spec:bubblewrap:def:bubblewrap.seccomp-programs-apply-fn]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn]
 static void
 seccomp_programs_apply (void)
 {
@@ -277,6 +291,8 @@ seccomp_programs_apply (void)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.usage-fn]
+// [spec:bubblewrap:sem:bubblewrap.usage-fn]
 static void
 usage (int ecode, FILE *out)
 {
@@ -360,6 +376,8 @@ usage (int ecode, FILE *out)
 /* If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL
  * is sent to the current process when our parent dies.
  */
+// [spec:bubblewrap:def:bubblewrap.handle-die-with-parent-fn]
+// [spec:bubblewrap:sem:bubblewrap.handle-die-with-parent-fn]
 static void
 handle_die_with_parent (void)
 {
@@ -367,6 +385,8 @@ handle_die_with_parent (void)
     die_with_error ("prctl");
 }
 
+// [spec:bubblewrap:def:bubblewrap.block-sigchild-fn]
+// [spec:bubblewrap:sem:bubblewrap.block-sigchild-fn]
 static void
 block_sigchild (void)
 {
@@ -384,6 +404,8 @@ block_sigchild (void)
     ;
 }
 
+// [spec:bubblewrap:def:bubblewrap.unblock-sigchild-fn]
+// [spec:bubblewrap:sem:bubblewrap.unblock-sigchild-fn]
 static void
 unblock_sigchild (void)
 {
@@ -397,6 +419,8 @@ unblock_sigchild (void)
 }
 
 /* Closes all fd:s except 0,1,2 and the passed in array of extra fds */
+// [spec:bubblewrap:def:bubblewrap.close-extra-fds-fn]
+// [spec:bubblewrap:sem:bubblewrap.close-extra-fds-fn]
 static int
 close_extra_fds (void *data, int fd)
 {
@@ -414,6 +438,8 @@ close_extra_fds (void *data, int fd)
   return 0;
 }
 
+// [spec:bubblewrap:def:bubblewrap.propagate-exit-status-fn]
+// [spec:bubblewrap:sem:bubblewrap.propagate-exit-status-fn]
 static int
 propagate_exit_status (int status)
 {
@@ -433,6 +459,8 @@ propagate_exit_status (int status)
   return 255;
 }
 
+// [spec:bubblewrap:def:bubblewrap.dump-info-fn]
+// [spec:bubblewrap:sem:bubblewrap.dump-info-fn]
 static void
 dump_info (int fd, const char *output, bool exit_on_error)
 {
@@ -444,6 +472,8 @@ dump_info (int fd, const char *output, bool exit_on_error)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.report-child-exit-status-fn]
+// [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn]
 static void
 report_child_exit_status (int exitc, int setup_finished_fd)
 {
@@ -472,6 +502,8 @@ report_child_exit_status (int exitc, int setup_finished_fd)
  * the exit status via a eventfd. We also track the exit of the sandbox
  * pid 1 via a signalfd for SIGCHLD, and exit with an error in this case.
  * This is to catch e.g. problems during setup. */
+// [spec:bubblewrap:def:bubblewrap.monitor-child-fn]
+// [spec:bubblewrap:sem:bubblewrap.monitor-child-fn]
 static int
 monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
 {
@@ -574,6 +606,8 @@ monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)
  *
  * When there are no other processes in the sandbox the wait will return
  * ECHILD, and we then exit pid 1 to clean up the sandbox. */
+// [spec:bubblewrap:def:bubblewrap.do-init-fn]
+// [spec:bubblewrap:sem:bubblewrap.do-init-fn]
 static int
 do_init (int event_fd, pid_t initial_pid)
 {
@@ -662,6 +696,8 @@ static uint32_t requested_caps[2] = {0, 0};
 /* high 32bit caps needed */
 #define REQUIRED_CAPS_1 0
 
+// [spec:bubblewrap:def:bubblewrap.drop-all-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-all-caps-fn]
 static void
 drop_all_caps (bool keep_requested_caps)
 {
@@ -699,6 +735,8 @@ drop_all_caps (bool keep_requested_caps)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.has-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.has-caps-fn]
 static bool
 has_caps (void)
 {
@@ -715,6 +753,8 @@ has_caps (void)
  * and drop caps from the bounding set.  Handle both cases here and add
  * drop_cap_bounding_set/set_ambient_capabilities wrappers to facilitate its usage.
  */
+// [spec:bubblewrap:def:bubblewrap.prctl-caps-fn]
+// [spec:bubblewrap:sem:bubblewrap.prctl-caps-fn]
 static void
 prctl_caps (uint32_t *caps, bool do_cap_bounding, bool do_set_ambient)
 {
@@ -763,6 +803,8 @@ prctl_caps (uint32_t *caps, bool do_cap_bounding, bool do_set_ambient)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.drop-cap-bounding-set-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-cap-bounding-set-fn]
 static void
 drop_cap_bounding_set (bool drop_all)
 {
@@ -775,12 +817,16 @@ drop_cap_bounding_set (bool drop_all)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.set-ambient-capabilities-fn]
+// [spec:bubblewrap:sem:bubblewrap.set-ambient-capabilities-fn]
 static void
 set_ambient_capabilities (void)
 {
   prctl_caps (requested_caps, false, true);
 }
 
+// [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
 static void
 acquire_privs (void)
 {
@@ -821,6 +867,8 @@ acquire_privs (void)
 }
 
 /* This is called once we're inside the namespace */
+// [spec:bubblewrap:def:bubblewrap.switch-to-user-with-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.switch-to-user-with-privs-fn]
 static void
 switch_to_user_with_privs (void)
 {
@@ -840,6 +888,8 @@ switch_to_user_with_privs (void)
 }
 
 /* Call setuid() and use capset() to adjust capabilities */
+// [spec:bubblewrap:def:bubblewrap.drop-privs-fn]
+// [spec:bubblewrap:sem:bubblewrap.drop-privs-fn]
 static void
 drop_privs (bool keep_requested_caps)
 {
@@ -850,6 +900,8 @@ drop_privs (bool keep_requested_caps)
     die_with_error ("can't set dumpable");
 }
 
+// [spec:bubblewrap:def:bubblewrap.write-uid-gid-map-fn]
+// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn]
 static void
 write_uid_gid_map (uid_t sandbox_uid,
                    uid_t parent_uid,
@@ -904,6 +956,8 @@ write_uid_gid_map (uid_t sandbox_uid,
     die_with_error ("setting up gid map");
 }
 
+// [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
 static void
 setup_op_bind_mount (bind_option_t options,
                      const char *src,
@@ -923,6 +977,8 @@ setup_op_bind_mount (bind_option_t options,
   assert (failing_path == NULL);    /* otherwise we would have died */
 }
 
+// [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
 static void
 setup_op_tmpfs_mount (uint32_t    perms,
                       size_t      size,
@@ -945,6 +1001,8 @@ setup_op_tmpfs_mount (uint32_t    perms,
     die_with_mount_error ("Can't mount tmpfs on %s", dest);
 }
 
+// [spec:bubblewrap:def:bubblewrap.setup-newroot-fn]
+// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn]
 static void
 setup_newroot (bool unshare_pid)
 {
@@ -1363,6 +1421,8 @@ setup_newroot (bool unshare_pid)
 }
 
 /* Do not leak file descriptors already used by setup_newroot () */
+// [spec:bubblewrap:def:bubblewrap.close-ops-fd-fn]
+// [spec:bubblewrap:sem:bubblewrap.close-ops-fd-fn]
 static void
 close_ops_fd (void)
 {
@@ -1382,6 +1442,8 @@ close_ops_fd (void)
    chroot so that absolute symlinks are handled correctly. We also
    need to do this after we've switched to the real uid so that
    e.g. paths on fuse mounts work */
+// [spec:bubblewrap:def:bubblewrap.resolve-symlinks-in-ops-fn]
+// [spec:bubblewrap:sem:bubblewrap.resolve-symlinks-in-ops-fn]
 static void
 resolve_symlinks_in_ops (void)
 {
@@ -1429,6 +1491,8 @@ resolve_symlinks_in_ops (void)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.print-version-and-exit-fn]
+// [spec:bubblewrap:sem:bubblewrap.print-version-and-exit-fn]
 static void __attribute__ ((noreturn))
 print_version_and_exit (void)
 {
@@ -1436,6 +1500,8 @@ print_version_and_exit (void)
   exit (0);
 }
 
+// [spec:bubblewrap:def:bubblewrap.is-modifier-option-fn]
+// [spec:bubblewrap:sem:bubblewrap.is-modifier-option-fn]
 static int
 is_modifier_option (const char *option)
 {
@@ -1443,12 +1509,16 @@ is_modifier_option (const char *option)
          || strcmp(option, "--size") == 0;
 }
 
+// [spec:bubblewrap:def:bubblewrap.warn-only-last-option-fn]
+// [spec:bubblewrap:sem:bubblewrap.warn-only-last-option-fn]
 static void
 warn_only_last_option (const char *name)
 {
   warn ("Only the last %s option will take effect", name);
 }
 
+// [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
+// [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
 static void
 make_setup_overlay_src_ops (const char *const *const argv)
 {
@@ -1475,6 +1545,8 @@ make_setup_overlay_src_ops (const char *const *const argv)
   next_overlay_src_count = 0;
 }
 
+// [spec:bubblewrap:def:bubblewrap.parse-args-recurse-fn]
+// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn]
 static void
 parse_args_recurse (int          *argcp,
                     const char ***argvp,
@@ -2480,6 +2552,8 @@ parse_args_recurse (int          *argcp,
   *argvp = argv;
 }
 
+// [spec:bubblewrap:def:bubblewrap.parse-args-fn]
+// [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
 static void
 parse_args (int          *argcp,
             const char ***argvp)
@@ -2492,6 +2566,8 @@ parse_args (int          *argcp,
     die ("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
 }
 
+// [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]
+// [spec:bubblewrap:sem:bubblewrap.read-overflowids-fn]
 static void
 read_overflowids (void)
 {
@@ -2515,6 +2591,8 @@ read_overflowids (void)
     die ("Can't parse /proc/sys/kernel/overflowgid");
 }
 
+// [spec:bubblewrap:def:bubblewrap.namespace-ids-read-fn]
+// [spec:bubblewrap:sem:bubblewrap.namespace-ids-read-fn]
 static void
 namespace_ids_read (pid_t  pid)
 {
@@ -2548,6 +2626,8 @@ namespace_ids_read (pid_t  pid)
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.namespace-ids-write-fn]
+// [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
 static void
 namespace_ids_write (int    fd,
                      bool   in_json)
@@ -2574,6 +2654,8 @@ namespace_ids_write (int    fd,
     }
 }
 
+// [spec:bubblewrap:def:bubblewrap.main-fn]
+// [spec:bubblewrap:sem:bubblewrap.main-fn]
 int
 main (int    argc,
       char **argv)

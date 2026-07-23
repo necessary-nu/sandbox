@@ -75,6 +75,8 @@
 #define PR_GET_CHILD_SUBREAPER 37
 #endif
 
+// [spec:bubblewrap:def:try-syscall.main-fn]
+// [spec:bubblewrap:sem:try-syscall.main-fn]
 int
 main (int argc, char **argv)
 {

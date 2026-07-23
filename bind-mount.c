@@ -24,6 +24,8 @@
 #include "utils.h"
 #include "bind-mount.h"
 
+// [spec:bubblewrap:def:bind-mount.skip-token-fn]
+// [spec:bubblewrap:sem:bind-mount.skip-token-fn]
 static char *
 skip_token (char *line, bool eat_whitespace)
 {
@@ -36,6 +38,8 @@ skip_token (char *line, bool eat_whitespace)
   return line;
 }
 
+// [spec:bubblewrap:def:bind-mount.unescape-inline-fn]
+// [spec:bubblewrap:sem:bind-mount.unescape-inline-fn]
 static char *
 unescape_inline (char *escaped)
 {
@@ -65,6 +69,8 @@ unescape_inline (char *escaped)
   return res;
 }
 
+// [spec:bubblewrap:def:bind-mount.match-token-fn]
+// [spec:bubblewrap:sem:bind-mount.match-token-fn]
 static bool
 match_token (const char *token, const char *token_end, const char *str)
 {
@@ -79,6 +85,8 @@ match_token (const char *token, const char *token_end, const char *str)
   return false;
 }
 
+// [spec:bubblewrap:def:bind-mount.decode-mountoptions-fn]
+// [spec:bubblewrap:sem:bind-mount.decode-mountoptions-fn]
 static unsigned long
 decode_mountoptions (const char *options)
 {
@@ -126,13 +134,17 @@ decode_mountoptions (const char *options)
 }
 
 typedef struct MountInfo MountInfo;
+// [spec:bubblewrap:def:bind-mount.mount-info]
 struct MountInfo {
   char *mountpoint;
   unsigned long options;
 };
 
+// [spec:bubblewrap:def:bind-mount.mount-tab]
 typedef MountInfo *MountTab;
 
+// [spec:bubblewrap:def:bind-mount.mount-tab-free-fn]
+// [spec:bubblewrap:sem:bind-mount.mount-tab-free-fn]
 static void
 mount_tab_free (MountTab tab)
 {
@@ -143,6 +155,8 @@ mount_tab_free (MountTab tab)
   free (tab);
 }
 
+// [spec:bubblewrap:def:bind-mount.cleanup-mount-tabp-fn]
+// [spec:bubblewrap:sem:bind-mount.cleanup-mount-tabp-fn]
 static inline void
 cleanup_mount_tabp (void *p)
 {
@@ -155,6 +169,7 @@ cleanup_mount_tabp (void *p)
 #define cleanup_mount_tab __attribute__((cleanup (cleanup_mount_tabp)))
 
 typedef struct MountInfoLine MountInfoLine;
+// [spec:bubblewrap:def:bind-mount.mount-info-line]
 struct MountInfoLine {
   const char *mountpoint;
   const char *options;
@@ -165,6 +180,8 @@ struct MountInfoLine {
   MountInfoLine *next_sibling;
 };
 
+// [spec:bubblewrap:def:bind-mount.count-lines-fn]
+// [spec:bubblewrap:sem:bind-mount.count-lines-fn]
 static unsigned int
 count_lines (const char *data)
 {
@@ -185,6 +202,8 @@ count_lines (const char *data)
   return count;
 }
 
+// [spec:bubblewrap:def:bind-mount.count-mounts-fn]
+// [spec:bubblewrap:sem:bind-mount.count-mounts-fn]
 static int
 count_mounts (MountInfoLine *line)
 {
@@ -204,6 +223,8 @@ count_mounts (MountInfoLine *line)
   return res;
 }
 
+// [spec:bubblewrap:def:bind-mount.collect-mounts-fn]
+// [spec:bubblewrap:sem:bind-mount.collect-mounts-fn]
 static MountInfo *
 collect_mounts (MountInfo *info, MountInfoLine *line)
 {
@@ -226,6 +247,8 @@ collect_mounts (MountInfo *info, MountInfoLine *line)
   return info;
 }
 
+// [spec:bubblewrap:def:bind-mount.parse-mountinfo-fn]
+// [spec:bubblewrap:sem:bind-mount.parse-mountinfo-fn]
 static MountTab
 parse_mountinfo (int  proc_fd,
                  const char *root_mount)
@@ -374,6 +397,8 @@ parse_mountinfo (int  proc_fd,
   return steal_pointer (&mount_tab);
 }
 
+// [spec:bubblewrap:def:bind-mount.bind-mount-fn]
+// [spec:bubblewrap:sem:bind-mount.bind-mount-fn]
 bind_mount_result
 bind_mount (int           proc_fd,
             const char   *src,
@@ -502,6 +527,8 @@ bind_mount (int           proc_fd,
  * If want_errno_p is non-NULL, *want_errno_p is used to indicate whether
  * it would make sense to print strerror(saved_errno).
  */
+// [spec:bubblewrap:def:bind-mount.bind-mount-result-to-string-fn]
+// [spec:bubblewrap:sem:bind-mount.bind-mount-result-to-string-fn]
 static char *
 bind_mount_result_to_string (bind_mount_result res,
                              const char *failing_path,
@@ -558,6 +585,8 @@ bind_mount_result_to_string (bind_mount_result res,
   return string;
 }
 
+// [spec:bubblewrap:def:bind-mount.die-with-bind-result-fn]
+// [spec:bubblewrap:sem:bind-mount.die-with-bind-result-fn]
 void
 die_with_bind_result (bind_mount_result res,
                       int               saved_errno,

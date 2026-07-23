@@ -1,0 +1,565 @@
+generated_at 2026-07-23T18:22:33.06557388Z
+
+source_lang c
+
+symbols (
+    {id bind-mount.skip-token-fn, kind @function, name skip_token, qualified skip-token, signature "static char * skip_token (char *line, bool eat_whitespace)", file bind-mount.c, line_start 27, line_end 37, rules (
+        {verb def, id bind-mount.skip-token-fn}
+        {verb sem, id bind-mount.skip-token-fn}
+    )}
+    {id bind-mount.unescape-inline-fn, kind @function, name unescape_inline, qualified unescape-inline, signature "static char * unescape_inline (char *escaped)", file bind-mount.c, line_start 39, line_end 66, rules (
+        {verb def, id bind-mount.unescape-inline-fn}
+        {verb sem, id bind-mount.unescape-inline-fn}
+    )}
+    {id bind-mount.match-token-fn, kind @function, name match_token, qualified match-token, signature "static bool match_token (const char *token, const char *token_end, const char *str)", file bind-mount.c, line_start 68, line_end 80, rules (
+        {verb def, id bind-mount.match-token-fn}
+        {verb sem, id bind-mount.match-token-fn}
+    )}
+    {id bind-mount.decode-mountoptions-fn, kind @function, name decode_mountoptions, qualified decode-mountoptions, signature "static unsigned long decode_mountoptions (const char *options)", file bind-mount.c, line_start 82, line_end 126, rules (
+        {verb def, id bind-mount.decode-mountoptions-fn}
+        {verb sem, id bind-mount.decode-mountoptions-fn}
+    )}
+    {id bind-mount.mount-info, kind @struct, name MountInfo, qualified mount-info, signature "struct MountInfo", members (
+        "char *mountpoint"
+        "unsigned long options"
+    ), file bind-mount.c, line_start 129, line_end 132, rules (
+        {verb def, id bind-mount.mount-info}
+    )}
+    {id bind-mount.mount-tab, kind @typedef, name *MountTab, qualified mount-tab, signature "typedef MountInfo *MountTab", file bind-mount.c, line_start 134, line_end 134, rules (
+        {verb def, id bind-mount.mount-tab}
+    )}
+    {id bind-mount.mount-tab-free-fn, kind @function, name mount_tab_free, qualified mount-tab-free, signature "static void mount_tab_free (MountTab tab)", file bind-mount.c, line_start 136, line_end 144, rules (
+        {verb def, id bind-mount.mount-tab-free-fn}
+        {verb sem, id bind-mount.mount-tab-free-fn}
+    )}
+    {id bind-mount.cleanup-mount-tabp-fn, kind @function, name cleanup_mount_tabp, qualified cleanup-mount-tabp, signature "static inline void cleanup_mount_tabp (void *p)", file bind-mount.c, line_start 146, line_end 153, rules (
+        {verb def, id bind-mount.cleanup-mount-tabp-fn}
+        {verb sem, id bind-mount.cleanup-mount-tabp-fn}
+    )}
+    {id bind-mount.mount-info-line, kind @struct, name MountInfoLine, qualified mount-info-line, signature "struct MountInfoLine", members (
+        "const char *mountpoint"
+        "const char *options"
+        "bool covered"
+        "int id"
+        "int parent_id"
+        "MountInfoLine *first_child"
+        "MountInfoLine *next_sibling"
+    ), file bind-mount.c, line_start 158, line_end 166, rules (
+        {verb def, id bind-mount.mount-info-line}
+    )}
+    {id bind-mount.count-lines-fn, kind @function, name count_lines, qualified count-lines, signature "static unsigned int count_lines (const char *data)", file bind-mount.c, line_start 168, line_end 186, rules (
+        {verb def, id bind-mount.count-lines-fn}
+        {verb sem, id bind-mount.count-lines-fn}
+    )}
+    {id bind-mount.count-mounts-fn, kind @function, name count_mounts, qualified count-mounts, signature "static int count_mounts (MountInfoLine *line)", file bind-mount.c, line_start 188, line_end 205, rules (
+        {verb def, id bind-mount.count-mounts-fn}
+        {verb sem, id bind-mount.count-mounts-fn}
+    )}
+    {id bind-mount.collect-mounts-fn, kind @function, name collect_mounts, qualified collect-mounts, signature "static MountInfo * collect_mounts (MountInfo *info, MountInfoLine *line)", file bind-mount.c, line_start 207, line_end 227, rules (
+        {verb def, id bind-mount.collect-mounts-fn}
+        {verb sem, id bind-mount.collect-mounts-fn}
+    )}
+    {id bind-mount.parse-mountinfo-fn, kind @function, name parse_mountinfo, qualified parse-mountinfo, signature "static MountTab parse_mountinfo (int proc_fd, const char *root_mount)", file bind-mount.c, line_start 229, line_end 375, rules (
+        {verb def, id bind-mount.parse-mountinfo-fn}
+        {verb sem, id bind-mount.parse-mountinfo-fn}
+    )}
+    {id bind-mount.bind-mount-fn, kind @function, name bind_mount, qualified bind-mount, signature "bind_mount_result bind_mount (int proc_fd, const char *src, const char *dest, bind_option_t options, char **failing_path)", file bind-mount.c, line_start 377, line_end 498, rules (
+        {verb def, id bind-mount.bind-mount-fn}
+        {verb sem, id bind-mount.bind-mount-fn}
+    )}
+    {id bind-mount.bind-mount-result-to-string-fn, kind @function, name bind_mount_result_to_string, qualified bind-mount-result-to-string, signature "static char * bind_mount_result_to_string (bind_mount_result res, const char *failing_path, bool *want_errno_p)", file bind-mount.c, line_start 505, line_end 559, rules (
+        {verb def, id bind-mount.bind-mount-result-to-string-fn}
+        {verb sem, id bind-mount.bind-mount-result-to-string-fn}
+    )}
+    {id bind-mount.die-with-bind-result-fn, kind @function, name die_with_bind_result, qualified die-with-bind-result, signature "void die_with_bind_result (bind_mount_result res, int saved_errno, const char *failing_path, const char *format, ...)", file bind-mount.c, line_start 561, line_end 607, rules (
+        {verb def, id bind-mount.die-with-bind-result-fn}
+        {verb sem, id bind-mount.die-with-bind-result-fn}
+    )}
+    {id bind-mount.bind-option-t, kind @typedef, name bind_option_t, qualified bind-option-t, signature "typedef enum", file bind-mount.h, line_start 24, line_end 29, rules (
+        {verb def, id bind-mount.bind-option-t}
+    )}
+    {id bind-mount.bind-mount-result, kind @typedef, name bind_mount_result, qualified bind-mount-result, signature "typedef enum", file bind-mount.h, line_start 31, line_end 41, rules (
+        {verb def, id bind-mount.bind-mount-result}
+    )}
+    {id bubblewrap.ns-info, kind @struct, name _NsInfo, qualified ns-info, signature "struct _NsInfo", members (
+        "const char *name"
+        "bool *do_unshare"
+        "ino_t id"
+    ), file bubblewrap.c, line_start 104, line_end 108, rules (
+        {verb def, id bubblewrap.ns-info}
+    )}
+    {id bubblewrap.setup-op-type, kind @typedef, name SetupOpType, qualified setup-op-type, signature "typedef enum", file bubblewrap.c, line_start 123, line_end 143, rules (
+        {verb def, id bubblewrap.setup-op-type}
+    )}
+    {id bubblewrap.setup-op-flag, kind @typedef, name SetupOpFlag, qualified setup-op-flag, signature "typedef enum", file bubblewrap.c, line_start 145, line_end 148, rules (
+        {verb def, id bubblewrap.setup-op-flag}
+    )}
+    {id bubblewrap.setup-op, kind @struct, name _SetupOp, qualified setup-op, signature "struct _SetupOp", members (
+        "SetupOpType type"
+        "const char *source"
+        "const char *dest"
+        "int fd"
+        "SetupOpFlag flags"
+        "int perms"
+        "size_t size"
+        "SetupOp *next"
+    ), file bubblewrap.c, line_start 152, line_end 162, rules (
+        {verb def, id bubblewrap.setup-op}
+    )}
+    {id bubblewrap.lock-file, kind @struct, name _LockFile, qualified lock-file, signature "struct _LockFile", members (
+        "const char *path"
+        "int fd"
+        "LockFile *next"
+    ), file bubblewrap.c, line_start 166, line_end 171, rules (
+        {verb def, id bubblewrap.lock-file}
+    )}
+    {id bubblewrap.setup-op-new-fn, kind @function, name setup_op_new, qualified setup-op-new, signature "static SetupOp * setup_op_new (SetupOpType type)", file bubblewrap.c, line_start 205, line_end 214, rules (
+        {verb def, id bubblewrap.setup-op-new-fn}
+        {verb sem, id bubblewrap.setup-op-new-fn}
+    )}
+    {id bubblewrap.lock-file-new-fn, kind @function, name lock_file_new, qualified lock-file-new, signature "static LockFile * lock_file_new (const char *path)", file bubblewrap.c, line_start 218, line_end 225, rules (
+        {verb def, id bubblewrap.lock-file-new-fn}
+        {verb sem, id bubblewrap.lock-file-new-fn}
+    )}
+    {id bubblewrap.seccomp-program, kind @struct, name _SeccompProgram, qualified seccomp-program, signature "struct _SeccompProgram", members (
+        "struct sock_fprog program"
+        "SeccompProgram *next"
+    ), file bubblewrap.c, line_start 229, line_end 233, rules (
+        {verb def, id bubblewrap.seccomp-program}
+    )}
+    {id bubblewrap.seccomp-program-new-fn, kind @function, name seccomp_program_new, qualified seccomp-program-new, signature "static SeccompProgram * seccomp_program_new (int *fd)", file bubblewrap.c, line_start 237, line_end 258, rules (
+        {verb def, id bubblewrap.seccomp-program-new-fn}
+        {verb sem, id bubblewrap.seccomp-program-new-fn}
+    )}
+    {id bubblewrap.seccomp-programs-apply-fn, kind @function, name seccomp_programs_apply, qualified seccomp-programs-apply, signature "static void seccomp_programs_apply (void)", file bubblewrap.c, line_start 260, line_end 278, rules (
+        {verb def, id bubblewrap.seccomp-programs-apply-fn}
+        {verb sem, id bubblewrap.seccomp-programs-apply-fn}
+    )}
+    {id bubblewrap.usage-fn, kind @function, name usage, qualified usage, signature "static void usage (int ecode, FILE *out)", file bubblewrap.c, line_start 280, line_end 358, rules (
+        {verb def, id bubblewrap.usage-fn}
+        {verb sem, id bubblewrap.usage-fn}
+    )}
+    {id bubblewrap.handle-die-with-parent-fn, kind @function, name handle_die_with_parent, qualified handle-die-with-parent, signature "static void handle_die_with_parent (void)", file bubblewrap.c, line_start 363, line_end 368, rules (
+        {verb def, id bubblewrap.handle-die-with-parent-fn}
+        {verb sem, id bubblewrap.handle-die-with-parent-fn}
+    )}
+    {id bubblewrap.block-sigchild-fn, kind @function, name block_sigchild, qualified block-sigchild, signature "static void block_sigchild (void)", file bubblewrap.c, line_start 370, line_end 385, rules (
+        {verb def, id bubblewrap.block-sigchild-fn}
+        {verb sem, id bubblewrap.block-sigchild-fn}
+    )}
+    {id bubblewrap.unblock-sigchild-fn, kind @function, name unblock_sigchild, qualified unblock-sigchild, signature "static void unblock_sigchild (void)", file bubblewrap.c, line_start 387, line_end 397, rules (
+        {verb def, id bubblewrap.unblock-sigchild-fn}
+        {verb sem, id bubblewrap.unblock-sigchild-fn}
+    )}
+    {id bubblewrap.close-extra-fds-fn, kind @function, name close_extra_fds, qualified close-extra-fds, signature "static int close_extra_fds (void *data, int fd)", file bubblewrap.c, line_start 400, line_end 415, rules (
+        {verb def, id bubblewrap.close-extra-fds-fn}
+        {verb sem, id bubblewrap.close-extra-fds-fn}
+    )}
+    {id bubblewrap.propagate-exit-status-fn, kind @function, name propagate_exit_status, qualified propagate-exit-status, signature "static int propagate_exit_status (int status)", file bubblewrap.c, line_start 417, line_end 434, rules (
+        {verb def, id bubblewrap.propagate-exit-status-fn}
+        {verb sem, id bubblewrap.propagate-exit-status-fn}
+    )}
+    {id bubblewrap.dump-info-fn, kind @function, name dump_info, qualified dump-info, signature "static void dump_info (int fd, const char *output, bool exit_on_error)", file bubblewrap.c, line_start 436, line_end 445, rules (
+        {verb def, id bubblewrap.dump-info-fn}
+        {verb sem, id bubblewrap.dump-info-fn}
+    )}
+    {id bubblewrap.report-child-exit-status-fn, kind @function, name report_child_exit_status, qualified report-child-exit-status, signature "static void report_child_exit_status (int exitc, int setup_finished_fd)", file bubblewrap.c, line_start 447, line_end 467, rules (
+        {verb def, id bubblewrap.report-child-exit-status-fn}
+        {verb sem, id bubblewrap.report-child-exit-status-fn}
+    )}
+    {id bubblewrap.monitor-child-fn, kind @function, name monitor_child, qualified monitor-child, signature "static int monitor_child (int event_fd, pid_t child_pid, int setup_finished_fd)", file bubblewrap.c, line_start 475, line_end 568, rules (
+        {verb def, id bubblewrap.monitor-child-fn}
+        {verb sem, id bubblewrap.monitor-child-fn}
+    )}
+    {id bubblewrap.do-init-fn, kind @function, name do_init, qualified do-init, signature "static int do_init (int event_fd, pid_t initial_pid)", file bubblewrap.c, line_start 577, line_end 649, rules (
+        {verb def, id bubblewrap.do-init-fn}
+        {verb sem, id bubblewrap.do-init-fn}
+    )}
+    {id bubblewrap.drop-all-caps-fn, kind @function, name drop_all_caps, qualified drop-all-caps, signature "static void drop_all_caps (bool keep_requested_caps)", file bubblewrap.c, line_start 665, line_end 700, rules (
+        {verb def, id bubblewrap.drop-all-caps-fn}
+        {verb sem, id bubblewrap.drop-all-caps-fn}
+    )}
+    {id bubblewrap.has-caps-fn, kind @function, name has_caps, qualified has-caps, signature "static bool has_caps (void)", file bubblewrap.c, line_start 702, line_end 712, rules (
+        {verb def, id bubblewrap.has-caps-fn}
+        {verb sem, id bubblewrap.has-caps-fn}
+    )}
+    {id bubblewrap.prctl-caps-fn, kind @function, name prctl_caps, qualified prctl-caps, signature "static void prctl_caps (uint32_t *caps, bool do_cap_bounding, bool do_set_ambient)", file bubblewrap.c, line_start 718, line_end 764, rules (
+        {verb def, id bubblewrap.prctl-caps-fn}
+        {verb sem, id bubblewrap.prctl-caps-fn}
+    )}
+    {id bubblewrap.drop-cap-bounding-set-fn, kind @function, name drop_cap_bounding_set, qualified drop-cap-bounding-set, signature "static void drop_cap_bounding_set (bool drop_all)", file bubblewrap.c, line_start 766, line_end 776, rules (
+        {verb def, id bubblewrap.drop-cap-bounding-set-fn}
+        {verb sem, id bubblewrap.drop-cap-bounding-set-fn}
+    )}
+    {id bubblewrap.set-ambient-capabilities-fn, kind @function, name set_ambient_capabilities, qualified set-ambient-capabilities, signature "static void set_ambient_capabilities (void)", file bubblewrap.c, line_start 778, line_end 782, rules (
+        {verb def, id bubblewrap.set-ambient-capabilities-fn}
+        {verb sem, id bubblewrap.set-ambient-capabilities-fn}
+    )}
+    {id bubblewrap.acquire-privs-fn, kind @function, name acquire_privs, qualified acquire-privs, signature "static void acquire_privs (void)", file bubblewrap.c, line_start 784, line_end 821, rules (
+        {verb def, id bubblewrap.acquire-privs-fn}
+        {verb sem, id bubblewrap.acquire-privs-fn}
+    )}
+    {id bubblewrap.switch-to-user-with-privs-fn, kind @function, name switch_to_user_with_privs, qualified switch-to-user-with-privs, signature "static void switch_to_user_with_privs (void)", file bubblewrap.c, line_start 824, line_end 840, rules (
+        {verb def, id bubblewrap.switch-to-user-with-privs-fn}
+        {verb sem, id bubblewrap.switch-to-user-with-privs-fn}
+    )}
+    {id bubblewrap.drop-privs-fn, kind @function, name drop_privs, qualified drop-privs, signature "static void drop_privs (bool keep_requested_caps)", file bubblewrap.c, line_start 843, line_end 851, rules (
+        {verb def, id bubblewrap.drop-privs-fn}
+        {verb sem, id bubblewrap.drop-privs-fn}
+    )}
+    {id bubblewrap.write-uid-gid-map-fn, kind @function, name write_uid_gid_map, qualified write-uid-gid-map, signature "static void write_uid_gid_map (uid_t sandbox_uid, uid_t parent_uid, uid_t sandbox_gid, uid_t parent_gid, pid_t pid, bool deny_groups, bool map_root)", file bubblewrap.c, line_start 853, line_end 905, rules (
+        {verb def, id bubblewrap.write-uid-gid-map-fn}
+        {verb sem, id bubblewrap.write-uid-gid-map-fn}
+    )}
+    {id bubblewrap.setup-op-bind-mount-fn, kind @function, name setup_op_bind_mount, qualified setup-op-bind-mount, signature "static void setup_op_bind_mount (bind_option_t options, const char *src, const char *dest)", file bubblewrap.c, line_start 907, line_end 924, rules (
+        {verb def, id bubblewrap.setup-op-bind-mount-fn}
+        {verb sem, id bubblewrap.setup-op-bind-mount-fn}
+    )}
+    {id bubblewrap.setup-op-tmpfs-mount-fn, kind @function, name setup_op_tmpfs_mount, qualified setup-op-tmpfs-mount, signature "static void setup_op_tmpfs_mount (uint32_t perms, size_t size, const char *dest)", file bubblewrap.c, line_start 926, line_end 946, rules (
+        {verb def, id bubblewrap.setup-op-tmpfs-mount-fn}
+        {verb sem, id bubblewrap.setup-op-tmpfs-mount-fn}
+    )}
+    {id bubblewrap.setup-newroot-fn, kind @function, name setup_newroot, qualified setup-newroot, signature "static void setup_newroot (bool unshare_pid)", file bubblewrap.c, line_start 948, line_end 1363, rules (
+        {verb def, id bubblewrap.setup-newroot-fn}
+        {verb sem, id bubblewrap.setup-newroot-fn}
+    )}
+    {id bubblewrap.close-ops-fd-fn, kind @function, name close_ops_fd, qualified close-ops-fd, signature "static void close_ops_fd (void)", file bubblewrap.c, line_start 1366, line_end 1379, rules (
+        {verb def, id bubblewrap.close-ops-fd-fn}
+        {verb sem, id bubblewrap.close-ops-fd-fn}
+    )}
+    {id bubblewrap.resolve-symlinks-in-ops-fn, kind @function, name resolve_symlinks_in_ops, qualified resolve-symlinks-in-ops, signature "static void resolve_symlinks_in_ops (void)", file bubblewrap.c, line_start 1385, line_end 1430, rules (
+        {verb def, id bubblewrap.resolve-symlinks-in-ops-fn}
+        {verb sem, id bubblewrap.resolve-symlinks-in-ops-fn}
+    )}
+    {id bubblewrap.print-version-and-exit-fn, kind @function, name print_version_and_exit, qualified print-version-and-exit, signature "static void __attribute__ ((noreturn)) print_version_and_exit (void)", file bubblewrap.c, line_start 1432, line_end 1437, rules (
+        {verb def, id bubblewrap.print-version-and-exit-fn}
+        {verb sem, id bubblewrap.print-version-and-exit-fn}
+    )}
+    {id bubblewrap.is-modifier-option-fn, kind @function, name is_modifier_option, qualified is-modifier-option, signature "static int is_modifier_option (const char *option)", file bubblewrap.c, line_start 1439, line_end 1444, rules (
+        {verb def, id bubblewrap.is-modifier-option-fn}
+        {verb sem, id bubblewrap.is-modifier-option-fn}
+    )}
+    {id bubblewrap.warn-only-last-option-fn, kind @function, name warn_only_last_option, qualified warn-only-last-option, signature "static void warn_only_last_option (const char *name)", file bubblewrap.c, line_start 1446, line_end 1450, rules (
+        {verb def, id bubblewrap.warn-only-last-option-fn}
+        {verb sem, id bubblewrap.warn-only-last-option-fn}
+    )}
+    {id bubblewrap.make-setup-overlay-src-ops-fn, kind @function, name make_setup_overlay_src_ops, qualified make-setup-overlay-src-ops, signature "static void make_setup_overlay_src_ops (const char *const *const argv)", file bubblewrap.c, line_start 1452, line_end 1476, rules (
+        {verb def, id bubblewrap.make-setup-overlay-src-ops-fn}
+        {verb sem, id bubblewrap.make-setup-overlay-src-ops-fn}
+    )}
+    {id bubblewrap.parse-args-recurse-fn, kind @function, name parse_args_recurse, qualified parse-args-recurse, signature "static void parse_args_recurse (int *argcp, const char ***argvp, bool in_file, int *total_parsed_argc_p)", file bubblewrap.c, line_start 1478, line_end 2481, rules (
+        {verb def, id bubblewrap.parse-args-recurse-fn}
+        {verb sem, id bubblewrap.parse-args-recurse-fn}
+    )}
+    {id bubblewrap.parse-args-fn, kind @function, name parse_args, qualified parse-args, signature "static void parse_args (int *argcp, const char ***argvp)", file bubblewrap.c, line_start 2483, line_end 2493, rules (
+        {verb def, id bubblewrap.parse-args-fn}
+        {verb sem, id bubblewrap.parse-args-fn}
+    )}
+    {id bubblewrap.read-overflowids-fn, kind @function, name read_overflowids, qualified read-overflowids, signature "static void read_overflowids (void)", file bubblewrap.c, line_start 2495, line_end 2516, rules (
+        {verb def, id bubblewrap.read-overflowids-fn}
+        {verb sem, id bubblewrap.read-overflowids-fn}
+    )}
+    {id bubblewrap.namespace-ids-read-fn, kind @function, name namespace_ids_read, qualified namespace-ids-read, signature "static void namespace_ids_read (pid_t pid)", file bubblewrap.c, line_start 2518, line_end 2549, rules (
+        {verb def, id bubblewrap.namespace-ids-read-fn}
+        {verb sem, id bubblewrap.namespace-ids-read-fn}
+    )}
+    {id bubblewrap.namespace-ids-write-fn, kind @function, name namespace_ids_write, qualified namespace-ids-write, signature "static void namespace_ids_write (int fd, bool in_json)", file bubblewrap.c, line_start 2551, line_end 2575, rules (
+        {verb def, id bubblewrap.namespace-ids-write-fn}
+        {verb sem, id bubblewrap.namespace-ids-write-fn}
+    )}
+    {id bubblewrap.main-fn, kind @function, name main, qualified main, signature "int main (int argc, char **argv)", file bubblewrap.c, line_start 2577, line_end 3255, rules (
+        {verb def, id bubblewrap.main-fn}
+        {verb sem, id bubblewrap.main-fn}
+    )}
+    {id network.add-rta-fn, kind @function, name add_rta, qualified add-rta, signature "static void * add_rta (struct nlmsghdr *header, int type, size_t size)", file network.c, line_start 32, line_end 47, rules (
+        {verb def, id network.add-rta-fn}
+        {verb sem, id network.add-rta-fn}
+    )}
+    {id network.rtnl-send-request-fn, kind @function, name rtnl_send_request, qualified rtnl-send-request, signature "static int rtnl_send_request (int rtnl_fd, struct nlmsghdr *header)", file network.c, line_start 49, line_end 62, rules (
+        {verb def, id network.rtnl-send-request-fn}
+        {verb sem, id network.rtnl-send-request-fn}
+    )}
+    {id network.rtnl-read-reply-fn, kind @function, name rtnl_read_reply, qualified rtnl-read-reply, signature "static int rtnl_read_reply (int rtnl_fd, unsigned int seq_nr)", file network.c, line_start 64, line_end 99, rules (
+        {verb def, id network.rtnl-read-reply-fn}
+        {verb sem, id network.rtnl-read-reply-fn}
+    )}
+    {id network.rtnl-do-request-fn, kind @function, name rtnl_do_request, qualified rtnl-do-request, signature "static int rtnl_do_request (int rtnl_fd, struct nlmsghdr *header)", file network.c, line_start 101, line_end 112, rules (
+        {verb def, id network.rtnl-do-request-fn}
+        {verb sem, id network.rtnl-do-request-fn}
+    )}
+    {id network.rtnl-setup-request-fn, kind @function, name rtnl_setup_request, qualified rtnl-setup-request, signature "static struct nlmsghdr * rtnl_setup_request (char *buffer, int type, int flags, size_t size)", file network.c, line_start 114, line_end 134, rules (
+        {verb def, id network.rtnl-setup-request-fn}
+        {verb sem, id network.rtnl-setup-request-fn}
+    )}
+    {id network.loopback-setup-fn, kind @function, name loopback_setup, qualified loopback-setup, signature "void loopback_setup (void)", file network.c, line_start 136, line_end 199, rules (
+        {verb def, id network.loopback-setup-fn}
+        {verb sem, id network.loopback-setup-fn}
+    )}
+    {id test-utils.ok-fn, kind @function, name ok, qualified ok, signature "__attribute__((format(printf, 1, 2))) static void ok (const char *format, ...)", file tests/test-utils.c, line_start 29, line_end 40, rules (
+        {verb def, id test-utils.ok-fn}
+        {verb sem, id test-utils.ok-fn}
+    )}
+    {id test-utils.strcmp0-fn, kind @function, name strcmp0, qualified strcmp0, signature "static int strcmp0 (const char *left, const char *right)", file tests/test-utils.c, line_start 106, line_end 120, rules (
+        {verb def, id test-utils.strcmp0-fn}
+        {verb sem, id test-utils.strcmp0-fn}
+    )}
+    {id test-utils.test-n-elements-fn, kind @function, name test_n_elements, qualified test-n-elements, signature "static void test_n_elements (void)", file tests/test-utils.c, line_start 122, line_end 127, rules (
+        {verb def, id test-utils.test-n-elements-fn}
+        {verb sem, id test-utils.test-n-elements-fn}
+    )}
+    {id test-utils.test-strconcat-fn, kind @function, name test_strconcat, qualified test-strconcat, signature "static void test_strconcat (void)", file tests/test-utils.c, line_start 129, line_end 137, rules (
+        {verb def, id test-utils.test-strconcat-fn}
+        {verb sem, id test-utils.test-strconcat-fn}
+    )}
+    {id test-utils.test-strconcat3-fn, kind @function, name test_strconcat3, qualified test-strconcat3, signature "static void test_strconcat3 (void)", file tests/test-utils.c, line_start 139, line_end 148, rules (
+        {verb def, id test-utils.test-strconcat3-fn}
+        {verb sem, id test-utils.test-strconcat3-fn}
+    )}
+    {id test-utils.test-has-prefix-fn, kind @function, name test_has_prefix, qualified test-has-prefix, signature "static void test_has_prefix (void)", file tests/test-utils.c, line_start 150, line_end 161, rules (
+        {verb def, id test-utils.test-has-prefix-fn}
+        {verb sem, id test-utils.test-has-prefix-fn}
+    )}
+    {id test-utils.test-has-path-prefix-fn, kind @function, name test_has_path_prefix, qualified test-has-path-prefix, signature "static void test_has_path_prefix (void)", file tests/test-utils.c, line_start 163, line_end 201, rules (
+        {verb def, id test-utils.test-has-path-prefix-fn}
+        {verb sem, id test-utils.test-has-path-prefix-fn}
+    )}
+    {id test-utils.test-string-builder-fn, kind @function, name test_string_builder, qualified test-string-builder, signature "static void test_string_builder (void)", file tests/test-utils.c, line_start 203, line_end 232, rules (
+        {verb def, id test-utils.test-string-builder-fn}
+        {verb sem, id test-utils.test-string-builder-fn}
+    )}
+    {id test-utils.main-fn, kind @function, name main, qualified main, signature "int main (int argc UNUSED, char **argv UNUSED)", file tests/test-utils.c, line_start 234, line_end 247, rules (
+        {verb def, id test-utils.main-fn}
+        {verb sem, id test-utils.main-fn}
+    )}
+    {id try-syscall.main-fn, kind @function, name main, qualified main, signature "int main (int argc, char **argv)", file tests/try-syscall.c, line_start 78, line_end 180, rules (
+        {verb def, id try-syscall.main-fn}
+        {verb sem, id try-syscall.main-fn}
+    )}
+    {id utils.bwrap-logv-fn, kind @function, name bwrap_logv, qualified bwrap-logv, signature "__attribute__((format(printf, 2, 0))) static void bwrap_logv (int severity, const char *format, va_list args, const char *detail)", file utils.c, line_start 40, line_end 56, rules (
+        {verb def, id utils.bwrap-logv-fn}
+        {verb sem, id utils.bwrap-logv-fn}
+    )}
+    {id utils.bwrap-log-fn, kind @function, name bwrap_log, qualified bwrap-log, signature "void bwrap_log (int severity, const char *format, ...)", file utils.c, line_start 58, line_end 67, rules (
+        {verb def, id utils.bwrap-log-fn}
+        {verb sem, id utils.bwrap-log-fn}
+    )}
+    {id utils.die-with-error-fn, kind @function, name die_with_error, qualified die-with-error, signature "void die_with_error (const char *format, ...)", file utils.c, line_start 69, line_end 82, rules (
+        {verb def, id utils.die-with-error-fn}
+        {verb sem, id utils.die-with-error-fn}
+    )}
+    {id utils.die-with-mount-error-fn, kind @function, name die_with_mount_error, qualified die-with-mount-error, signature "void die_with_mount_error (const char *format, ...)", file utils.c, line_start 84, line_end 97, rules (
+        {verb def, id utils.die-with-mount-error-fn}
+        {verb sem, id utils.die-with-mount-error-fn}
+    )}
+    {id utils.die-fn, kind @function, name die, qualified die, signature "void die (const char *format, ...)", file utils.c, line_start 99, line_end 109, rules (
+        {verb def, id utils.die-fn}
+        {verb sem, id utils.die-fn}
+    )}
+    {id utils.die-unless-label-valid-fn, kind @function, name die_unless_label_valid, qualified die-unless-label-valid, signature "void die_unless_label_valid (UNUSED const char *label)", file utils.c, line_start 111, line_end 123, rules (
+        {verb def, id utils.die-unless-label-valid-fn}
+        {verb sem, id utils.die-unless-label-valid-fn}
+    )}
+    {id utils.die-oom-fn, kind @function, name die_oom, qualified die-oom, signature "void die_oom (void)", file utils.c, line_start 125, line_end 130, rules (
+        {verb def, id utils.die-oom-fn}
+        {verb sem, id utils.die-oom-fn}
+    )}
+    {id utils.fork-intermediate-child-fn, kind @function, name fork_intermediate_child, qualified fork-intermediate-child, signature "void fork_intermediate_child (void)", file utils.c, line_start 133, line_end 143, rules (
+        {verb def, id utils.fork-intermediate-child-fn}
+        {verb sem, id utils.fork-intermediate-child-fn}
+    )}
+    {id utils.xmalloc-fn, kind @function, name xmalloc, qualified xmalloc, signature "void * xmalloc (size_t size)", file utils.c, line_start 145, line_end 153, rules (
+        {verb def, id utils.xmalloc-fn}
+        {verb sem, id utils.xmalloc-fn}
+    )}
+    {id utils.xcalloc-fn, kind @function, name xcalloc, qualified xcalloc, signature "void * xcalloc (size_t nmemb, size_t size)", file utils.c, line_start 155, line_end 163, rules (
+        {verb def, id utils.xcalloc-fn}
+        {verb sem, id utils.xcalloc-fn}
+    )}
+    {id utils.xrealloc-fn, kind @function, name xrealloc, qualified xrealloc, signature "void * xrealloc (void *ptr, size_t size)", file utils.c, line_start 165, line_end 177, rules (
+        {verb def, id utils.xrealloc-fn}
+        {verb sem, id utils.xrealloc-fn}
+    )}
+    {id utils.xstrdup-fn, kind @function, name xstrdup, qualified xstrdup, signature "char * xstrdup (const char *str)", file utils.c, line_start 179, line_end 191, rules (
+        {verb def, id utils.xstrdup-fn}
+        {verb sem, id utils.xstrdup-fn}
+    )}
+    {id utils.strfreev-fn, kind @function, name strfreev, qualified strfreev, signature "void strfreev (char **str_array)", file utils.c, line_start 193, line_end 205, rules (
+        {verb def, id utils.strfreev-fn}
+        {verb sem, id utils.strfreev-fn}
+    )}
+    {id utils.has-path-prefix-fn, kind @function, name has_path_prefix, qualified has-path-prefix, signature "bool has_path_prefix (const char *str, const char *prefix)", file utils.c, line_start 213, line_end 244, rules (
+        {verb def, id utils.has-path-prefix-fn}
+        {verb sem, id utils.has-path-prefix-fn}
+    )}
+    {id utils.path-equal-fn, kind @function, name path_equal, qualified path-equal, signature "bool path_equal (const char *path1, const char *path2)", file utils.c, line_start 246, line_end 276, rules (
+        {verb def, id utils.path-equal-fn}
+        {verb sem, id utils.path-equal-fn}
+    )}
+    {id utils.has-prefix-fn, kind @function, name has_prefix, qualified has-prefix, signature "bool has_prefix (const char *str, const char *prefix)", file utils.c, line_start 279, line_end 284, rules (
+        {verb def, id utils.has-prefix-fn}
+        {verb sem, id utils.has-prefix-fn}
+    )}
+    {id utils.xclearenv-fn, kind @function, name xclearenv, qualified xclearenv, signature "void xclearenv (void)", file utils.c, line_start 286, line_end 291, rules (
+        {verb def, id utils.xclearenv-fn}
+        {verb sem, id utils.xclearenv-fn}
+    )}
+    {id utils.xsetenv-fn, kind @function, name xsetenv, qualified xsetenv, signature "void xsetenv (const char *name, const char *value, int overwrite)", file utils.c, line_start 293, line_end 298, rules (
+        {verb def, id utils.xsetenv-fn}
+        {verb sem, id utils.xsetenv-fn}
+    )}
+    {id utils.xunsetenv-fn, kind @function, name xunsetenv, qualified xunsetenv, signature "void xunsetenv (const char *name)", file utils.c, line_start 300, line_end 305, rules (
+        {verb def, id utils.xunsetenv-fn}
+        {verb sem, id utils.xunsetenv-fn}
+    )}
+    {id utils.strconcat-fn, kind @function, name strconcat, qualified strconcat, signature "char * strconcat (const char *s1, const char *s2)", file utils.c, line_start 307, line_end 327, rules (
+        {verb def, id utils.strconcat-fn}
+        {verb sem, id utils.strconcat-fn}
+    )}
+    {id utils.strconcat3-fn, kind @function, name strconcat3, qualified strconcat3, signature "char * strconcat3 (const char *s1, const char *s2, const char *s3)", file utils.c, line_start 329, line_end 354, rules (
+        {verb def, id utils.strconcat3-fn}
+        {verb sem, id utils.strconcat3-fn}
+    )}
+    {id utils.xasprintf-fn, kind @function, name xasprintf, qualified xasprintf, signature "char * xasprintf (const char *format, ...)", file utils.c, line_start 356, line_end 369, rules (
+        {verb def, id utils.xasprintf-fn}
+        {verb sem, id utils.xasprintf-fn}
+    )}
+    {id utils.fdwalk-fn, kind @function, name fdwalk, qualified fdwalk, signature "int fdwalk (int proc_fd, int (*cb)(void *data, int fd), void *data)", file utils.c, line_start 371, line_end 425, rules (
+        {verb def, id utils.fdwalk-fn}
+        {verb sem, id utils.fdwalk-fn}
+    )}
+    {id utils.write-to-fd-fn, kind @function, name write_to_fd, qualified write-to-fd, signature "int write_to_fd (int fd, const char *content, ssize_t len)", file utils.c, line_start 428, line_end 451, rules (
+        {verb def, id utils.write-to-fd-fn}
+        {verb sem, id utils.write-to-fd-fn}
+    )}
+    {id utils.write-file-at-fn, kind @function, name write_file_at, qualified write-file-at, signature "int write_file_at (int dfd, const char *path, const char *content)", file utils.c, line_start 454, line_end 476, rules (
+        {verb def, id utils.write-file-at-fn}
+        {verb sem, id utils.write-file-at-fn}
+    )}
+    {id utils.create-file-fn, kind @function, name create_file, qualified create-file, signature "int create_file (const char *path, mode_t mode, const char *content)", file utils.c, line_start 479, line_end 501, rules (
+        {verb def, id utils.create-file-fn}
+        {verb sem, id utils.create-file-fn}
+    )}
+    {id utils.ensure-file-fn, kind @function, name ensure_file, qualified ensure-file, signature "int ensure_file (const char *path, mode_t mode)", file utils.c, line_start 503, line_end 529, rules (
+        {verb def, id utils.ensure-file-fn}
+        {verb sem, id utils.ensure-file-fn}
+    )}
+    {id utils.copy-file-data-fn, kind @function, name copy_file_data, qualified copy-file-data, signature "int copy_file_data (int sfd, int dfd)", file utils.c, line_start 534, line_end 560, rules (
+        {verb def, id utils.copy-file-data-fn}
+        {verb sem, id utils.copy-file-data-fn}
+    )}
+    {id utils.copy-file-fn, kind @function, name copy_file, qualified copy-file, signature "int copy_file (const char *src_path, const char *dst_path, mode_t mode)", file utils.c, line_start 563, line_end 594, rules (
+        {verb def, id utils.copy-file-fn}
+        {verb sem, id utils.copy-file-fn}
+    )}
+    {id utils.load-file-data-fn, kind @function, name load_file_data, qualified load-file-data, signature "char * load_file_data (int fd, size_t *size)", file utils.c, line_start 598, line_end 642, rules (
+        {verb def, id utils.load-file-data-fn}
+        {verb sem, id utils.load-file-data-fn}
+    )}
+    {id utils.load-file-at-fn, kind @function, name load_file_at, qualified load-file-at, signature "char * load_file_at (int dfd, const char *path)", file utils.c, line_start 646, line_end 665, rules (
+        {verb def, id utils.load-file-at-fn}
+        {verb sem, id utils.load-file-at-fn}
+    )}
+    {id utils.get-file-mode-fn, kind @function, name get_file_mode, qualified get-file-mode, signature "int get_file_mode (const char *pathname)", file utils.c, line_start 668, line_end 677, rules (
+        {verb def, id utils.get-file-mode-fn}
+        {verb sem, id utils.get-file-mode-fn}
+    )}
+    {id utils.ensure-dir-fn, kind @function, name ensure_dir, qualified ensure-dir, signature "int ensure_dir (const char *path, mode_t mode)", file utils.c, line_start 679, line_end 705, rules (
+        {verb def, id utils.ensure-dir-fn}
+        {verb sem, id utils.ensure-dir-fn}
+    )}
+    {id utils.mkdir-with-parents-fn, kind @function, name mkdir_with_parents, qualified mkdir-with-parents, signature "int mkdir_with_parents (const char *pathname, mode_t mode, bool create_last)", file utils.c, line_start 709, line_end 755, rules (
+        {verb def, id utils.mkdir-with-parents-fn}
+        {verb sem, id utils.mkdir-with-parents-fn}
+    )}
+    {id utils.send-pid-on-socket-fn, kind @function, name send_pid_on_socket, qualified send-pid-on-socket, signature "void send_pid_on_socket (int sockfd)", file utils.c, line_start 760, line_end 788, rules (
+        {verb def, id utils.send-pid-on-socket-fn}
+        {verb sem, id utils.send-pid-on-socket-fn}
+    )}
+    {id utils.create-pid-socketpair-fn, kind @function, name create_pid_socketpair, qualified create-pid-socketpair, signature "void create_pid_socketpair (int sockets[2])", file utils.c, line_start 790, line_end 800, rules (
+        {verb def, id utils.create-pid-socketpair-fn}
+        {verb sem, id utils.create-pid-socketpair-fn}
+    )}
+    {id utils.read-pid-from-socket-fn, kind @function, name read_pid_from_socket, qualified read-pid-from-socket, signature "int read_pid_from_socket (int sockfd)", file utils.c, line_start 802, line_end 837, rules (
+        {verb def, id utils.read-pid-from-socket-fn}
+        {verb sem, id utils.read-pid-from-socket-fn}
+    )}
+    {id utils.readlink-malloc-fn, kind @function, name readlink_malloc, qualified readlink-malloc, signature "char * readlink_malloc (const char *pathname)", file utils.c, line_start 841, line_end 862, rules (
+        {verb def, id utils.readlink-malloc-fn}
+        {verb sem, id utils.readlink-malloc-fn}
+    )}
+    {id utils.get-oldroot-path-fn, kind @function, name get_oldroot_path, qualified get-oldroot-path, signature "char * get_oldroot_path (const char *path)", file utils.c, line_start 864, line_end 870, rules (
+        {verb def, id utils.get-oldroot-path-fn}
+        {verb sem, id utils.get-oldroot-path-fn}
+    )}
+    {id utils.get-newroot-path-fn, kind @function, name get_newroot_path, qualified get-newroot-path, signature "char * get_newroot_path (const char *path)", file utils.c, line_start 872, line_end 878, rules (
+        {verb def, id utils.get-newroot-path-fn}
+        {verb sem, id utils.get-newroot-path-fn}
+    )}
+    {id utils.raw-clone-fn, kind @function, name raw_clone, qualified raw-clone, signature "int raw_clone (unsigned long flags, void *child_stack)", file utils.c, line_start 880, line_end 891, rules (
+        {verb def, id utils.raw-clone-fn}
+        {verb sem, id utils.raw-clone-fn}
+    )}
+    {id utils.pivot-root-fn, kind @function, name pivot_root, qualified pivot-root, signature "int pivot_root (const char * new_root, const char * put_old)", file utils.c, line_start 893, line_end 902, rules (
+        {verb def, id utils.pivot-root-fn}
+        {verb sem, id utils.pivot-root-fn}
+    )}
+    {id utils.label-mount-fn, kind @function, name label_mount, qualified label-mount, signature "char * label_mount (const char *opt, UNUSED const char *mount_label)", file utils.c, line_start 904, line_end 919, rules (
+        {verb def, id utils.label-mount-fn}
+        {verb sem, id utils.label-mount-fn}
+    )}
+    {id utils.label-create-file-fn, kind @function, name label_create_file, qualified label-create-file, signature "int label_create_file (UNUSED const char *file_label)", file utils.c, line_start 921, line_end 929, rules (
+        {verb def, id utils.label-create-file-fn}
+        {verb sem, id utils.label-create-file-fn}
+    )}
+    {id utils.label-exec-fn, kind @function, name label_exec, qualified label-exec, signature "int label_exec (UNUSED const char *exec_label)", file utils.c, line_start 931, line_end 939, rules (
+        {verb def, id utils.label-exec-fn}
+        {verb sem, id utils.label-exec-fn}
+    )}
+    {id utils.mount-strerror-fn, kind @function, name mount_strerror, qualified mount-strerror, signature "const char * mount_strerror (int errsv)", file utils.c, line_start 944, line_end 960, rules (
+        {verb def, id utils.mount-strerror-fn}
+        {verb sem, id utils.mount-strerror-fn}
+    )}
+    {id utils.xadd-fn, kind @function, name xadd, qualified xadd, signature "static size_t xadd (size_t a, size_t b)", file utils.c, line_start 966, line_end 980, rules (
+        {verb def, id utils.xadd-fn}
+        {verb sem, id utils.xadd-fn}
+    )}
+    {id utils.xmul-fn, kind @function, name xmul, qualified xmul, signature "static size_t xmul (size_t a, size_t b)", file utils.c, line_start 986, line_end 1000, rules (
+        {verb def, id utils.xmul-fn}
+        {verb sem, id utils.xmul-fn}
+    )}
+    {id utils.strappend-fn, kind @function, name strappend, qualified strappend, signature "void strappend (StringBuilder *dest, const char *src)", file utils.c, line_start 1002, line_end 1019, rules (
+        {verb def, id utils.strappend-fn}
+        {verb sem, id utils.strappend-fn}
+    )}
+    {id utils.strappendf-fn, kind @function, name strappendf, qualified strappendf, signature "__attribute__((format (printf, 2, 3))) void strappendf (StringBuilder *dest, const char *fmt, ...)", file utils.c, line_start 1021, line_end 1047, rules (
+        {verb def, id utils.strappendf-fn}
+        {verb sem, id utils.strappendf-fn}
+    )}
+    {id utils.strappend-escape-for-mount-options-fn, kind @function, name strappend_escape_for_mount_options, qualified strappend-escape-for-mount-options, signature "void strappend_escape_for_mount_options (StringBuilder *dest, const char *src)", file utils.c, line_start 1049, line_end 1085, rules (
+        {verb def, id utils.strappend-escape-for-mount-options-fn}
+        {verb sem, id utils.strappend-escape-for-mount-options-fn}
+    )}
+    {id utils.cleanup-freep-fn, kind @function, name cleanup_freep, qualified cleanup-freep, signature "static inline void cleanup_freep (void *p)", file utils.h, line_start 153, line_end 160, rules (
+        {verb def, id utils.cleanup-freep-fn}
+        {verb sem, id utils.cleanup-freep-fn}
+    )}
+    {id utils.cleanup-strvp-fn, kind @function, name cleanup_strvp, qualified cleanup-strvp, signature "static inline void cleanup_strvp (void *p)", file utils.h, line_start 162, line_end 168, rules (
+        {verb def, id utils.cleanup-strvp-fn}
+        {verb sem, id utils.cleanup-strvp-fn}
+    )}
+    {id utils.cleanup-fdp-fn, kind @function, name cleanup_fdp, qualified cleanup-fdp, signature "static inline void cleanup_fdp (int *fdp)", file utils.h, line_start 170, line_end 180, rules (
+        {verb def, id utils.cleanup-fdp-fn}
+        {verb sem, id utils.cleanup-fdp-fn}
+    )}
+    {id utils.steal-pointer-fn, kind @function, name steal_pointer, qualified steal-pointer, signature "static inline void * steal_pointer (void *pp)", file utils.h, line_start 186, line_end 196, rules (
+        {verb def, id utils.steal-pointer-fn}
+        {verb sem, id utils.steal-pointer-fn}
+    )}
+    {id utils.string-builder, kind @struct, name _StringBuilder, qualified string-builder, signature "struct _StringBuilder", members (
+        "char * str"
+        "size_t size"
+        "size_t offset"
+    ), file utils.h, line_start 204, line_end 209, rules (
+        {verb def, id utils.string-builder}
+    )}
+)

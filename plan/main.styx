@@ -1,0 +1,7 @@
+name bubblewrap
+source {
+    url "git@github.com:necessary-nu/bubblewrap.git"
+    ref main
+}
+
+children ()

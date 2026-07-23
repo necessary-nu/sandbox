@@ -1,0 +1,13 @@
+// Porting config — two impl blocks: source-impl (the original C,
+// impl-only) and target-impl (the Rust port, impl + tests). Each rule
+// is annotated at its source-impl site and, once ported, at its
+// target-impl site plus a /test facet. Narrow the include globs to the
+// real source/target roots as needed.
+specs ({
+    name bubblewrap,
+    include (docs/spec/**/*.md),
+    impls (
+        {name source-impl, languages (@c), include (**/*.c **/*.h), mode @impl-only}
+        {name target-impl, languages (@rust), include (src/**/*.rs crates/**/*.rs), exclude (target/**), mode @both}
+    )
+})

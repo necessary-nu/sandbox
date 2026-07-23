@@ -21,6 +21,7 @@
 
 #include "utils.h"
 
+// [spec:bubblewrap:def:bind-mount.bind-option-t]
 typedef enum {
   BIND_READONLY = (1 << 0),
   BIND_DEVICES = (1 << 2),
@@ -28,6 +29,7 @@ typedef enum {
   BIND_FAIL_OPEN = (1 << 4),
 } bind_option_t;
 
+// [spec:bubblewrap:def:bind-mount.bind-mount-result]
 typedef enum
 {
   BIND_MOUNT_SUCCESS = 0,

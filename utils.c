@@ -37,6 +37,8 @@
 
 bool bwrap_level_prefix = false;
 
+// [spec:bubblewrap:def:utils.bwrap-logv-fn]
+// [spec:bubblewrap:sem:utils.bwrap-logv-fn]
 __attribute__((format(printf, 2, 0))) static void
 bwrap_logv (int severity,
             const char *format,
@@ -55,6 +57,8 @@ bwrap_logv (int severity,
   fprintf (stderr, "\n");
 }
 
+// [spec:bubblewrap:def:utils.bwrap-log-fn]
+// [spec:bubblewrap:sem:utils.bwrap-log-fn]
 void
 bwrap_log (int severity,
            const char *format, ...)
@@ -66,6 +70,8 @@ bwrap_log (int severity,
   va_end (args);
 }
 
+// [spec:bubblewrap:def:utils.die-with-error-fn]
+// [spec:bubblewrap:sem:utils.die-with-error-fn]
 void
 die_with_error (const char *format, ...)
 {
@@ -81,6 +87,8 @@ die_with_error (const char *format, ...)
   exit (1);
 }
 
+// [spec:bubblewrap:def:utils.die-with-mount-error-fn]
+// [spec:bubblewrap:sem:utils.die-with-mount-error-fn]
 void
 die_with_mount_error (const char *format, ...)
 {
@@ -96,6 +104,8 @@ die_with_mount_error (const char *format, ...)
   exit (1);
 }
 
+// [spec:bubblewrap:def:utils.die-fn]
+// [spec:bubblewrap:sem:utils.die-fn]
 void
 die (const char *format, ...)
 {
@@ -108,6 +118,8 @@ die (const char *format, ...)
   exit (1);
 }
 
+// [spec:bubblewrap:def:utils.die-unless-label-valid-fn]
+// [spec:bubblewrap:sem:utils.die-unless-label-valid-fn]
 void
 die_unless_label_valid (UNUSED const char *label)
 {
@@ -122,6 +134,8 @@ die_unless_label_valid (UNUSED const char *label)
   die ("labeling not supported on this system");
 }
 
+// [spec:bubblewrap:def:utils.die-oom-fn]
+// [spec:bubblewrap:sem:utils.die-oom-fn]
 void
 die_oom (void)
 {
@@ -130,6 +144,8 @@ die_oom (void)
 }
 
 /* Fork, return in child, exiting the previous parent */
+// [spec:bubblewrap:def:utils.fork-intermediate-child-fn]
+// [spec:bubblewrap:sem:utils.fork-intermediate-child-fn]
 void
 fork_intermediate_child (void)
 {
@@ -142,6 +158,8 @@ fork_intermediate_child (void)
     exit (0);
 }
 
+// [spec:bubblewrap:def:utils.xmalloc-fn]
+// [spec:bubblewrap:sem:utils.xmalloc-fn]
 void *
 xmalloc (size_t size)
 {
@@ -152,6 +170,8 @@ xmalloc (size_t size)
   return res;
 }
 
+// [spec:bubblewrap:def:utils.xcalloc-fn]
+// [spec:bubblewrap:sem:utils.xcalloc-fn]
 void *
 xcalloc (size_t nmemb, size_t size)
 {
@@ -162,6 +182,8 @@ xcalloc (size_t nmemb, size_t size)
   return res;
 }
 
+// [spec:bubblewrap:def:utils.xrealloc-fn]
+// [spec:bubblewrap:sem:utils.xrealloc-fn]
 void *
 xrealloc (void *ptr, size_t size)
 {
@@ -176,6 +198,8 @@ xrealloc (void *ptr, size_t size)
   return res;
 }
 
+// [spec:bubblewrap:def:utils.xstrdup-fn]
+// [spec:bubblewrap:sem:utils.xstrdup-fn]
 char *
 xstrdup (const char *str)
 {
@@ -190,6 +214,8 @@ xstrdup (const char *str)
   return res;
 }
 
+// [spec:bubblewrap:def:utils.strfreev-fn]
+// [spec:bubblewrap:sem:utils.strfreev-fn]
 void
 strfreev (char **str_array)
 {
@@ -210,6 +236,8 @@ strfreev (char **str_array)
    secondly, if a prefix is matched that has to be en entire
    path element. For instance /a/prefix matches /a/prefix/foo/bar,
    but not /a/prefixfoo/bar. */
+// [spec:bubblewrap:def:utils.has-path-prefix-fn]
+// [spec:bubblewrap:sem:utils.has-path-prefix-fn]
 bool
 has_path_prefix (const char *str,
                  const char *prefix)
@@ -243,6 +271,8 @@ has_path_prefix (const char *str,
     }
 }
 
+// [spec:bubblewrap:def:utils.path-equal-fn]
+// [spec:bubblewrap:sem:utils.path-equal-fn]
 bool
 path_equal (const char *path1,
             const char *path2)
@@ -276,6 +306,8 @@ path_equal (const char *path1,
 }
 
 
+// [spec:bubblewrap:def:utils.has-prefix-fn]
+// [spec:bubblewrap:sem:utils.has-prefix-fn]
 bool
 has_prefix (const char *str,
             const char *prefix)
@@ -283,6 +315,8 @@ has_prefix (const char *str,
   return strncmp (str, prefix, strlen (prefix)) == 0;
 }
 
+// [spec:bubblewrap:def:utils.xclearenv-fn]
+// [spec:bubblewrap:sem:utils.xclearenv-fn]
 void
 xclearenv (void)
 {
@@ -290,6 +324,8 @@ xclearenv (void)
     die_with_error ("clearenv failed");
 }
 
+// [spec:bubblewrap:def:utils.xsetenv-fn]
+// [spec:bubblewrap:sem:utils.xsetenv-fn]
 void
 xsetenv (const char *name, const char *value, int overwrite)
 {
@@ -297,6 +333,8 @@ xsetenv (const char *name, const char *value, int overwrite)
     die ("setenv failed");
 }
 
+// [spec:bubblewrap:def:utils.xunsetenv-fn]
+// [spec:bubblewrap:sem:utils.xunsetenv-fn]
 void
 xunsetenv (const char *name)
 {
@@ -304,6 +342,8 @@ xunsetenv (const char *name)
     die ("unsetenv failed");
 }
 
+// [spec:bubblewrap:def:utils.strconcat-fn]
+// [spec:bubblewrap:sem:utils.strconcat-fn]
 char *
 strconcat (const char *s1,
            const char *s2)
@@ -326,6 +366,8 @@ strconcat (const char *s1,
   return res;
 }
 
+// [spec:bubblewrap:def:utils.strconcat3-fn]
+// [spec:bubblewrap:sem:utils.strconcat3-fn]
 char *
 strconcat3 (const char *s1,
             const char *s2,
@@ -353,6 +395,8 @@ strconcat3 (const char *s1,
   return res;
 }
 
+// [spec:bubblewrap:def:utils.xasprintf-fn]
+// [spec:bubblewrap:sem:utils.xasprintf-fn]
 char *
 xasprintf (const char *format,
            ...)
@@ -368,6 +412,8 @@ xasprintf (const char *format,
   return buffer;
 }
 
+// [spec:bubblewrap:def:utils.fdwalk-fn]
+// [spec:bubblewrap:sem:utils.fdwalk-fn]
 int
 fdwalk (int proc_fd, int (*cb)(void *data,
                                int   fd), void *data)
@@ -425,6 +471,8 @@ fdwalk (int proc_fd, int (*cb)(void *data,
 }
 
 /* Sets errno on error (!= 0), ENOSPC on short write */
+// [spec:bubblewrap:def:utils.write-to-fd-fn]
+// [spec:bubblewrap:sem:utils.write-to-fd-fn]
 int
 write_to_fd (int         fd,
              const char *content,
@@ -451,6 +499,8 @@ write_to_fd (int         fd,
 }
 
 /* Sets errno on error (!= 0), ENOSPC on short write */
+// [spec:bubblewrap:def:utils.write-file-at-fn]
+// [spec:bubblewrap:sem:utils.write-file-at-fn]
 int
 write_file_at (int         dfd,
                const char *path,
@@ -476,6 +526,8 @@ write_file_at (int         dfd,
 }
 
 /* Sets errno on error (!= 0), ENOSPC on short write */
+// [spec:bubblewrap:def:utils.create-file-fn]
+// [spec:bubblewrap:sem:utils.create-file-fn]
 int
 create_file (const char *path,
              mode_t      mode,
@@ -500,6 +552,8 @@ create_file (const char *path,
   return res;
 }
 
+// [spec:bubblewrap:def:utils.ensure-file-fn]
+// [spec:bubblewrap:sem:utils.ensure-file-fn]
 int
 ensure_file (const char *path,
              mode_t      mode)
@@ -531,6 +585,8 @@ ensure_file (const char *path,
 
 #define BUFSIZE 8192
 /* Sets errno on error (!= 0), ENOSPC on short write */
+// [spec:bubblewrap:def:utils.copy-file-data-fn]
+// [spec:bubblewrap:sem:utils.copy-file-data-fn]
 int
 copy_file_data (int sfd,
                 int dfd)
@@ -560,6 +616,8 @@ copy_file_data (int sfd,
 }
 
 /* Sets errno on error (!= 0), ENOSPC on short write */
+// [spec:bubblewrap:def:utils.copy-file-fn]
+// [spec:bubblewrap:sem:utils.copy-file-fn]
 int
 copy_file (const char *src_path,
            const char *dst_path,
@@ -595,6 +653,8 @@ copy_file (const char *src_path,
 
 /* Sets errno on error (== NULL),
  * Always ensures terminating zero */
+// [spec:bubblewrap:def:utils.load-file-data-fn]
+// [spec:bubblewrap:sem:utils.load-file-data-fn]
 char *
 load_file_data (int     fd,
                 size_t *size)
@@ -643,6 +703,8 @@ load_file_data (int     fd,
 
 /* Sets errno on error (== NULL),
  * Always ensures terminating zero */
+// [spec:bubblewrap:def:utils.load-file-at-fn]
+// [spec:bubblewrap:sem:utils.load-file-at-fn]
 char *
 load_file_at (int         dfd,
               const char *path)
@@ -665,6 +727,8 @@ load_file_at (int         dfd,
 }
 
 /* Sets errno on error (< 0) */
+// [spec:bubblewrap:def:utils.get-file-mode-fn]
+// [spec:bubblewrap:sem:utils.get-file-mode-fn]
 int
 get_file_mode (const char *pathname)
 {
@@ -676,6 +740,8 @@ get_file_mode (const char *pathname)
   return buf.st_mode & S_IFMT;
 }
 
+// [spec:bubblewrap:def:utils.ensure-dir-fn]
+// [spec:bubblewrap:sem:utils.ensure-dir-fn]
 int
 ensure_dir (const char *path,
             mode_t      mode)
@@ -706,6 +772,8 @@ ensure_dir (const char *path,
 
 
 /* Sets errno on error (!= 0) */
+// [spec:bubblewrap:def:utils.mkdir-with-parents-fn]
+// [spec:bubblewrap:sem:utils.mkdir-with-parents-fn]
 int
 mkdir_with_parents (const char *pathname,
                     mode_t      mode,
@@ -757,6 +825,8 @@ mkdir_with_parents (const char *pathname,
 /* Send an ucred with current pid/uid/gid over a socket, it can be
    read back with read_pid_from_socket(), and then the kernel has
    translated it between namespaces as needed. */
+// [spec:bubblewrap:def:utils.send-pid-on-socket-fn]
+// [spec:bubblewrap:sem:utils.send-pid-on-socket-fn]
 void
 send_pid_on_socket (int sockfd)
 {
@@ -787,6 +857,8 @@ send_pid_on_socket (int sockfd)
     die_with_error ("Can't send pid");
 }
 
+// [spec:bubblewrap:def:utils.create-pid-socketpair-fn]
+// [spec:bubblewrap:sem:utils.create-pid-socketpair-fn]
 void
 create_pid_socketpair (int sockets[2])
 {
@@ -799,6 +871,8 @@ create_pid_socketpair (int sockets[2])
     die_with_error ("Can't set SO_PASSCRED");
 }
 
+// [spec:bubblewrap:def:utils.read-pid-from-socket-fn]
+// [spec:bubblewrap:sem:utils.read-pid-from-socket-fn]
 int
 read_pid_from_socket (int sockfd)
 {
@@ -838,6 +912,8 @@ read_pid_from_socket (int sockfd)
 
 /* Sets errno on error (== NULL),
  * Always ensures terminating zero */
+// [spec:bubblewrap:def:utils.readlink-malloc-fn]
+// [spec:bubblewrap:sem:utils.readlink-malloc-fn]
 char *
 readlink_malloc (const char *pathname)
 {
@@ -861,6 +937,8 @@ readlink_malloc (const char *pathname)
   return steal_pointer (&value);
 }
 
+// [spec:bubblewrap:def:utils.get-oldroot-path-fn]
+// [spec:bubblewrap:sem:utils.get-oldroot-path-fn]
 char *
 get_oldroot_path (const char *path)
 {
@@ -869,6 +947,8 @@ get_oldroot_path (const char *path)
   return strconcat ("/oldroot/", path);
 }
 
+// [spec:bubblewrap:def:utils.get-newroot-path-fn]
+// [spec:bubblewrap:sem:utils.get-newroot-path-fn]
 char *
 get_newroot_path (const char *path)
 {
@@ -877,6 +957,8 @@ get_newroot_path (const char *path)
   return strconcat ("/newroot/", path);
 }
 
+// [spec:bubblewrap:def:utils.raw-clone-fn]
+// [spec:bubblewrap:sem:utils.raw-clone-fn]
 int
 raw_clone (unsigned long flags,
            void         *child_stack)
@@ -890,6 +972,8 @@ raw_clone (unsigned long flags,
 #endif
 }
 
+// [spec:bubblewrap:def:utils.pivot-root-fn]
+// [spec:bubblewrap:sem:utils.pivot-root-fn]
 int
 pivot_root (const char * new_root, const char * put_old)
 {
@@ -901,6 +985,8 @@ pivot_root (const char * new_root, const char * put_old)
 #endif
 }
 
+// [spec:bubblewrap:def:utils.label-mount-fn]
+// [spec:bubblewrap:sem:utils.label-mount-fn]
 char *
 label_mount (const char *opt, UNUSED const char *mount_label)
 {
@@ -918,6 +1004,8 @@ label_mount (const char *opt, UNUSED const char *mount_label)
   return NULL;
 }
 
+// [spec:bubblewrap:def:utils.label-create-file-fn]
+// [spec:bubblewrap:sem:utils.label-create-file-fn]
 int
 label_create_file (UNUSED const char *file_label)
 {
@@ -928,6 +1016,8 @@ label_create_file (UNUSED const char *file_label)
   return 0;
 }
 
+// [spec:bubblewrap:def:utils.label-exec-fn]
+// [spec:bubblewrap:sem:utils.label-exec-fn]
 int
 label_exec (UNUSED const char *exec_label)
 {
@@ -941,6 +1031,8 @@ label_exec (UNUSED const char *exec_label)
 /*
  * Like strerror(), but specialized for a failed mount(2) call.
  */
+// [spec:bubblewrap:def:utils.mount-strerror-fn]
+// [spec:bubblewrap:sem:utils.mount-strerror-fn]
 const char *
 mount_strerror (int errsv)
 {
@@ -963,6 +1055,8 @@ mount_strerror (int errsv)
  * Return a + b if it would not overflow.
  * Die with an "out of memory" error if it would.
  */
+// [spec:bubblewrap:def:utils.xadd-fn]
+// [spec:bubblewrap:sem:utils.xadd-fn]
 static size_t
 xadd (size_t a, size_t b)
 {
@@ -983,6 +1077,8 @@ xadd (size_t a, size_t b)
  * Return a * b if it would not overflow.
  * Die with an "out of memory" error if it would.
  */
+// [spec:bubblewrap:def:utils.xmul-fn]
+// [spec:bubblewrap:sem:utils.xmul-fn]
 static size_t
 xmul (size_t a, size_t b)
 {
@@ -999,6 +1095,8 @@ xmul (size_t a, size_t b)
 #endif
 }
 
+// [spec:bubblewrap:def:utils.strappend-fn]
+// [spec:bubblewrap:sem:utils.strappend-fn]
 void
 strappend (StringBuilder *dest, const char *src)
 {
@@ -1018,6 +1116,8 @@ strappend (StringBuilder *dest, const char *src)
   dest->offset = new_offset;
 }
 
+// [spec:bubblewrap:def:utils.strappendf-fn]
+// [spec:bubblewrap:sem:utils.strappendf-fn]
 __attribute__((format (printf, 2, 3)))
 void
 strappendf (StringBuilder *dest, const char *fmt, ...)
@@ -1046,6 +1146,8 @@ strappendf (StringBuilder *dest, const char *fmt, ...)
   dest->offset = new_offset;
 }
 
+// [spec:bubblewrap:def:utils.strappend-escape-for-mount-options-fn]
+// [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn]
 void
 strappend_escape_for_mount_options (StringBuilder *dest, const char *src)
 {
