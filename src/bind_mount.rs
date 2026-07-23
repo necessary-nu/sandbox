@@ -35,15 +35,17 @@ fn strerror(errsv: c_int) -> String {
 }
 
 // [spec:bubblewrap:def:bind-mount.bind-option-t]
-// C's `typedef enum` is used as a bitmask (callers OR the values together and
-// `bind_mount` tests individual bits), so it is ported as an integer type with
-// named bit constants rather than a Rust `enum`, which cannot hold combined
-// values.
-pub type bind_option_t = c_int;
-pub const BIND_READONLY: bind_option_t = 1 << 0;
-pub const BIND_DEVICES: bind_option_t = 1 << 2;
-pub const BIND_RECURSIVE: bind_option_t = 1 << 3;
-pub const BIND_FAIL_OPEN: bind_option_t = 1 << 4;
+bitflags::bitflags! {
+    /// Options controlling a bind mount. Callers combine flags; `bind_mount`
+    /// tests individual bits.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct BindOptions: c_int {
+        const READONLY = 1 << 0;
+        const DEVICES = 1 << 2;
+        const RECURSIVE = 1 << 3;
+        const FAIL_OPEN = 1 << 4;
+    }
+}
 
 // [spec:bubblewrap:def:bind-mount.bind-mount-result]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -551,12 +553,12 @@ pub fn bind_mount(
     proc_fd: c_int,
     src: Option<&CStr>,
     dest: &CStr,
-    options: bind_option_t,
+    options: BindOptions,
     mut failing_path: Option<&mut Option<CString>>,
 ) -> bind_mount_result {
-    let readonly = (options & BIND_READONLY) != 0;
-    let devices = (options & BIND_DEVICES) != 0;
-    let recursive = (options & BIND_RECURSIVE) != 0;
+    let readonly = options.contains(BindOptions::READONLY);
+    let devices = options.contains(BindOptions::DEVICES);
+    let recursive = options.contains(BindOptions::RECURSIVE);
 
     if let Some(src) = src {
         if unsafe {
@@ -684,7 +686,7 @@ pub fn bind_mount(
                     if saved != libc::EACCES {
                         // And if we don't need a security boundary, we can also
                         // ignore other remount errors for submounts.
-                        if (options & BIND_FAIL_OPEN) != 0 {
+                        if options.contains(BindOptions::FAIL_OPEN) {
                             warn(&format!(
                                 "Can't remount {} submount ({}), ignoring error",
                                 mp.to_string_lossy(),

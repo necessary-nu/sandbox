@@ -25,10 +25,7 @@
 use bubblewrap::{bind_mount, network, utils};
 
 use bind_mount::bind_mount_result::BIND_MOUNT_SUCCESS;
-use bind_mount::{
-    bind_mount, bind_option_t, die_with_bind_result, BIND_DEVICES, BIND_FAIL_OPEN, BIND_READONLY,
-    BIND_RECURSIVE,
-};
+use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
 use network::loopback_setup;
 use utils::{
     copy_file_data, create_file, create_pid_socketpair, die, die_with_error, die_with_mount_error,
@@ -1110,7 +1107,7 @@ unsafe fn write_uid_gid_map(
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
-unsafe fn setup_op_bind_mount(options: bind_option_t, src: *const c_char, dest: *const c_char) {
+unsafe fn setup_op_bind_mount(options: BindOptions, src: *const c_char, dest: *const c_char) {
     let mut failing_path: Option<CString> = None;
 
     // We always bind directories recursively, otherwise this would let us
@@ -1119,7 +1116,7 @@ unsafe fn setup_op_bind_mount(options: bind_option_t, src: *const c_char, dest: 
         proc_fd,
         Some(cstr(src)),
         cstr(dest),
-        BIND_RECURSIVE | options,
+        BindOptions::RECURSIVE | options,
         Some(&mut failing_path),
     );
 
@@ -1290,18 +1287,18 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     ));
                 }
 
-                let mut bind_flags: bind_option_t = 0;
+                let mut bind_flags = BindOptions::empty();
 
                 if opt_not_a_security_boundary {
-                    bind_flags |= BIND_FAIL_OPEN;
+                    bind_flags |= BindOptions::FAIL_OPEN;
                 }
 
                 if (*op).typ == SETUP_RO_BIND_MOUNT {
-                    bind_flags |= BIND_READONLY;
+                    bind_flags |= BindOptions::READONLY;
                 }
 
                 if (*op).typ == SETUP_DEV_BIND_MOUNT {
-                    bind_flags |= BIND_DEVICES;
+                    bind_flags |= BindOptions::DEVICES;
                 }
 
                 setup_op_bind_mount(bind_flags, source.as_ptr(), dest.as_ptr());
@@ -1402,8 +1399,13 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 let dest = dest.as_ref().unwrap();
                 let mut failing_path: Option<CString> = None;
 
-                let bind_result =
-                    bind_mount(proc_fd, None, dest, BIND_READONLY, Some(&mut failing_path));
+                let bind_result = bind_mount(
+                    proc_fd,
+                    None,
+                    dest,
+                    BindOptions::READONLY,
+                    Some(&mut failing_path),
+                );
 
                 if bind_result != BIND_MOUNT_SUCCESS {
                     die_with_bind_result(
@@ -1443,7 +1445,11 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     }
                 } else {
                     // Use system procfs, as we share pid namespace anyway
-                    setup_op_bind_mount(0, c"oldroot/proc".as_ptr(), dest.as_ptr());
+                    setup_op_bind_mount(
+                        BindOptions::empty(),
+                        c"oldroot/proc".as_ptr(),
+                        dest.as_ptr(),
+                    );
                 }
 
                 // Cover weird old subdirs of /proc that could be problematic.
@@ -1462,7 +1468,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                         die_with_error(&format!("Can't access {}", subdir.to_string_lossy()));
                     }
 
-                    setup_op_bind_mount(BIND_READONLY, subdir.as_ptr(), subdir.as_ptr());
+                    setup_op_bind_mount(BindOptions::READONLY, subdir.as_ptr(), subdir.as_ptr());
                 }
             }
 
@@ -1489,7 +1495,11 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                             node.to_string_lossy()
                         ));
                     }
-                    setup_op_bind_mount(BIND_DEVICES, node_src.as_ptr(), node_dest.as_ptr());
+                    setup_op_bind_mount(
+                        BindOptions::DEVICES,
+                        node_src.as_ptr(),
+                        node_dest.as_ptr(),
+                    );
                 }
 
                 let stdionodes: [&CStr; 3] = [c"stdin", c"stdout", c"stderr"];
@@ -1578,7 +1588,11 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                         ));
                     }
 
-                    setup_op_bind_mount(BIND_DEVICES, src_tty_dev.as_ptr(), dest_console.as_ptr());
+                    setup_op_bind_mount(
+                        BindOptions::DEVICES,
+                        src_tty_dev.as_ptr(),
+                        dest_console.as_ptr(),
+                    );
                 }
             }
 
@@ -1719,9 +1733,9 @@ unsafe fn setup_newroot(unshare_pid: bool) {
 
                 setup_op_bind_mount(
                     if (*op).typ == SETUP_MAKE_RO_BIND_FILE {
-                        BIND_READONLY
+                        BindOptions::READONLY
                     } else {
-                        0
+                        BindOptions::empty()
                     },
                     tempfile.as_ptr() as *const c_char,
                     dest.as_ptr(),

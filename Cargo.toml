@@ -10,4 +10,5 @@ name = "bwrap"
 path = "src/main.rs"
 
 [dependencies]
+bitflags = "2"
 libc = "0.2"
