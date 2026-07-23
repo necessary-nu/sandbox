@@ -1,0 +1,392 @@
+// Integration tests for bubblewrap's seccomp support, ported from
+// tests/test-seccomp.py.
+//
+// The Python original uses the `seccomp` (libseccomp) Python bindings to build
+// BPF programs, exports them to a temporary file, and passes the file
+// descriptor to `bwrap` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
+// runs the `try-syscall` helper inside the sandbox and asserts that each
+// syscall is either blocked (fails with a specific errno) or allowed (runs and
+// fails with its "natural" errno such as EFAULT/EBADF).
+//
+// We have no libseccomp dependency here, so instead we assemble the classic
+// BPF (`sock_filter`) programs by hand. This matches exactly what bwrap
+// consumes: bwrap reads the raw `struct sock_filter[]` bytes from the fd and
+// hands them to `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` verbatim
+// (see `seccomp_program_new` / `seccomp_programs_apply` in src/main.rs).
+//
+// These tests are only meaningful on x86_64 (the syscall numbers and audit
+// arch are hard-coded); on other architectures they are skipped.
+
+#![cfg(target_arch = "x86_64")]
+
+use std::io::Write as _;
+use std::os::unix::io::RawFd;
+use std::os::unix::process::ExitStatusExt as _;
+use std::process::Command;
+
+// --- Classic BPF opcodes (not exposed by the libc crate) -------------------
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+// --- seccomp return actions (not exposed by the libc crate) ----------------
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+
+// AUDIT_ARCH_X86_64 == EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE
+const AUDIT_ARCH_X86_64: u32 = 62 | 0x8000_0000 | 0x4000_0000;
+
+// Offsets into `struct seccomp_data`.
+const SECCOMP_DATA_NR_OFFSET: u32 = 0;
+const SECCOMP_DATA_ARCH_OFFSET: u32 = 4;
+
+// ECONNREFUSED is used as the "blocked" marker exactly as the Python test does:
+// no syscall we exercise legitimately fails with it, so seeing it proves the
+// seccomp filter fired.
+const ECONNREFUSED: u32 = libc::ECONNREFUSED as u32;
+
+fn stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
+
+/// Build a denylist BPF program: allow everything, except return
+/// `ERRNO(ECONNREFUSED)` for each syscall number in `blocked`.
+///
+/// Layout (for N blocked syscalls):
+///   [0]         load arch
+///   [1]         if arch != x86_64 -> ALLOW
+///   [2]         load nr
+///   [3..3+N]    for each blocked nr: if nr == X -> ERRNO
+///   [3+N]       ALLOW
+///   [3+N+1]     ERRNO(ECONNREFUSED)
+fn build_denylist(blocked: &[libc::c_long]) -> Vec<libc::sock_filter> {
+    let n = blocked.len() as u8;
+    let mut prog = Vec::new();
+
+    // Load arch, allow anything that is not our audit arch (mirrors the Python
+    // test allowing the secondary x86 arch to pass through untouched).
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_ARCH_OFFSET));
+    // If arch == x86_64 fall through to the nr checks, else jump to ALLOW.
+    // From here, ALLOW sits at index (3 + N); this jump is at index 1, so the
+    // relative jump-false distance is (3 + N) - (1 + 1) = 1 + N.
+    prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 0, 1 + n));
+
+    // Load the syscall number.
+    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, SECCOMP_DATA_NR_OFFSET));
+
+    // One equality test per blocked syscall. Each, on match, jumps forward to
+    // the ERRNO instruction which is the very last instruction.
+    for (i, &nr) in blocked.iter().enumerate() {
+        // This test is at index (3 + i). ERRNO is at index (3 + N + 1).
+        // Relative jump-true distance = (3 + N + 1) - (3 + i + 1) = N - i.
+        let jt = n - i as u8;
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, jt, 0));
+    }
+
+    prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+    prog.push(stmt(
+        BPF_RET | BPF_K,
+        SECCOMP_RET_ERRNO | (ECONNREFUSED & SECCOMP_RET_DATA),
+    ));
+
+    prog
+}
+
+/// Serialize a BPF program into the raw byte layout bwrap expects: a flat
+/// array of `struct sock_filter`, i.e. exactly what libseccomp's `export_bpf`
+/// writes.
+fn program_bytes(prog: &[libc::sock_filter]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(std::mem::size_of_val(prog));
+    for insn in prog {
+        bytes.extend_from_slice(&insn.code.to_ne_bytes());
+        bytes.push(insn.jt);
+        bytes.push(insn.jf);
+        bytes.extend_from_slice(&insn.k.to_ne_bytes());
+    }
+    bytes
+}
+
+/// A pipe whose read end is inheritable (no CLOEXEC) so it survives the exec of
+/// bwrap, holding the pre-written BPF bytes. Modeled on how the Python test
+/// passes a temp-file fd via `pass_fds=`.
+struct SeccompPipe {
+    read_fd: RawFd,
+}
+
+impl SeccompPipe {
+    /// Create a pipe, write `bytes` into it, and close the write end so the
+    /// reader (bwrap) sees EOF once it has consumed everything.
+    fn new(bytes: &[u8]) -> SeccompPipe {
+        let mut fds = [0 as RawFd; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        assert_eq!(rc, 0, "pipe2 failed: {}", std::io::Error::last_os_error());
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        assert!(
+            bytes.len() < 60 * 1024,
+            "BPF program too large to buffer in a single pipe without a writer thread",
+        );
+
+        // Write the whole (small) program, then close the write end.
+        let mut w =
+            unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(write_fd) };
+        w.write_all(bytes).expect("write BPF program to pipe");
+        drop(w); // closes write_fd -> reader gets EOF
+
+        // Clear CLOEXEC on the read end so it is inherited across bwrap's exec.
+        let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
+        assert!(flags >= 0, "fcntl F_GETFD failed");
+        let rc = unsafe { libc::fcntl(read_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+        assert_eq!(rc, 0, "fcntl F_SETFD failed");
+
+        SeccompPipe { read_fd }
+    }
+}
+
+impl Drop for SeccompPipe {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.read_fd) };
+    }
+}
+
+/// Run `try_syscall <syscall>` inside a bwrap sandbox that has `filters`
+/// applied, and return the exit code (0..255) of the helper.
+///
+/// `use_add_fd`: when false, use `--seccomp FD` (single program, exercises the
+/// `--seccomp` parse path); when true, use one `--add-seccomp-fd FD` per filter
+/// (exercises stacking and the multi-program apply loop).
+fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscall: &str) -> i32 {
+    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+    let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
+
+    // Keep the pipes alive (and their fds open) until after the child exits.
+    let pipes: Vec<SeccompPipe> = filters
+        .iter()
+        .map(|f| SeccompPipe::new(&program_bytes(f)))
+        .collect();
+
+    let mut cmd = Command::new(bwrap);
+    cmd.arg("--ro-bind").arg("/").arg("/");
+
+    if use_add_fd {
+        for p in &pipes {
+            cmd.arg("--add-seccomp-fd").arg(p.read_fd.to_string());
+        }
+    } else {
+        assert_eq!(pipes.len(), 1, "--seccomp takes exactly one program");
+        cmd.arg("--seccomp").arg(pipes[0].read_fd.to_string());
+    }
+
+    cmd.arg(try_syscall).arg(syscall);
+    cmd.stdin(std::process::Stdio::null());
+
+    let status = cmd.status().expect("failed to spawn bwrap");
+    drop(pipes);
+
+    if let Some(code) = status.code() {
+        code
+    } else {
+        // Killed by a signal (e.g. SIGSYS from a KILL filter): encode as
+        // 128 + signal, matching shell convention, so callers can detect it.
+        128 + status.signal().unwrap_or(0)
+    }
+}
+
+// x86_64 syscall numbers we rely on.
+const SYS_CHMOD: libc::c_long = libc::SYS_chmod;
+const SYS_LISTEN: libc::c_long = libc::SYS_listen;
+
+// Natural errnos when a syscall is *allowed* and runs with our bad arguments.
+const EFAULT: i32 = libc::EFAULT;
+const EBADF: i32 = libc::EBADF;
+const ECONNREFUSED_I: i32 = libc::ECONNREFUSED;
+
+/// Sanity guard: confirm bwrap can create a user namespace here at all. If it
+/// cannot, the seccomp assertions below would be meaningless. Returns true when
+/// the environment supports running bwrap.
+fn bwrap_usable() -> bool {
+    Command::new(env!("CARGO_BIN_EXE_bwrap"))
+        .args(["--ro-bind", "/", "/", "true"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+// Baseline: with no seccomp filter, the helper's syscalls run and fail with
+// their natural errnos. This does not exercise seccomp application, so it is
+// intentionally left unannotated.
+#[test]
+fn no_seccomp_baseline() {
+    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+
+    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+    let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
+
+    let code = |syscall: &str| -> i32 {
+        Command::new(bwrap)
+            .args(["--ro-bind", "/", "/", try_syscall, syscall])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("spawn bwrap")
+            .code()
+            .expect("try_syscall not killed by signal")
+    };
+
+    assert_eq!(code("chmod"), EFAULT, "chmod should fail with EFAULT");
+    assert_eq!(code("listen"), EBADF, "listen should fail with EBADF");
+    assert_eq!(
+        code("ioctl TIOCNOTTY"),
+        EBADF,
+        "ioctl should fail with EBADF"
+    );
+}
+
+// A single `--seccomp` program that denies chmod (-> ECONNREFUSED) and allows
+// everything else. Exercises the single-fd parse path plus reading the program
+// (seccomp_program_new) and applying it (seccomp_programs_apply).
+// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn/test]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn/test]
+#[test]
+fn seccomp_denylist_single() {
+    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+
+    let denylist = build_denylist(&[SYS_CHMOD]);
+
+    // chmod is on the denylist -> blocked with ECONNREFUSED.
+    assert_eq!(
+        run_with_seccomp(std::slice::from_ref(&denylist), false, "chmod"),
+        ECONNREFUSED_I,
+        "chmod must be blocked by the seccomp denylist",
+    );
+
+    // listen is not on the denylist -> allowed, fails naturally with EBADF.
+    assert_eq!(
+        run_with_seccomp(std::slice::from_ref(&denylist), false, "listen"),
+        EBADF,
+        "listen must be allowed through the seccomp denylist",
+    );
+
+    // ioctl TIOCNOTTY is not on the denylist -> allowed, EBADF.
+    assert_eq!(
+        run_with_seccomp(std::slice::from_ref(&denylist), false, "ioctl TIOCNOTTY"),
+        EBADF,
+        "ioctl must be allowed through the seccomp denylist",
+    );
+}
+
+// Two stacked programs added via `--add-seccomp-fd`: the first denies chmod,
+// the second denies listen; each allows everything else. The kernel runs both
+// filters and the more restrictive (ERRNO) action wins, so *both* syscalls end
+// up blocked. This exercises appending multiple programs and the apply loop
+// iterating over more than one program.
+// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn/test]
+// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn/test]
+#[test]
+fn seccomp_stacked_add_fd() {
+    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+
+    let deny_chmod = build_denylist(&[SYS_CHMOD]);
+    let deny_listen = build_denylist(&[SYS_LISTEN]);
+    let filters = [deny_chmod, deny_listen];
+
+    // chmod blocked by the first program.
+    assert_eq!(
+        run_with_seccomp(&filters, true, "chmod"),
+        ECONNREFUSED_I,
+        "chmod must be blocked by the first stacked program",
+    );
+
+    // listen blocked by the second program (more restrictive action wins).
+    assert_eq!(
+        run_with_seccomp(&filters, true, "listen"),
+        ECONNREFUSED_I,
+        "listen must be blocked by the second stacked program",
+    );
+
+    // ioctl TIOCNOTTY blocked by neither -> allowed, EBADF.
+    assert_eq!(
+        run_with_seccomp(&filters, true, "ioctl TIOCNOTTY"),
+        EBADF,
+        "ioctl must be allowed through both stacked programs",
+    );
+}
+
+// Argument-validation cases from the Python test's test_seccomp_invalid: these
+// exercise the arg parser, not seccomp application, so they are not annotated.
+#[test]
+fn seccomp_invalid_args() {
+    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+
+    // Negative fd.
+    let out = Command::new(bwrap)
+        .args(["--ro-bind", "/", "/", "--add-seccomp-fd", "-1", "true"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn bwrap");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Invalid fd: -1"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // Non-numeric fd.
+    let out = Command::new(bwrap)
+        .args(["--ro-bind", "/", "/", "--seccomp", "0a", "true"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn bwrap");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("Invalid fd: 0a"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    // --seccomp cannot be combined with --add-seccomp-fd. Use two real,
+    // inheritable fds so parsing reaches the mutual-exclusion check.
+    let empty = build_denylist(&[]);
+    let p_add = SeccompPipe::new(&program_bytes(&empty));
+    let p_sec = SeccompPipe::new(&program_bytes(&empty));
+    let out = Command::new(bwrap)
+        .args([
+            "--ro-bind",
+            "/",
+            "/",
+            "--add-seccomp-fd",
+            &p_add.read_fd.to_string(),
+            "--seccomp",
+            &p_sec.read_fd.to_string(),
+            "true",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn bwrap");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("--seccomp cannot be combined with --add-seccomp-fd"),
+        "stderr was: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    drop(p_add);
+    drop(p_sec);
+}

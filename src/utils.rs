@@ -1097,3 +1097,158 @@ pub fn strappend_escape_for_mount_options(dest: &mut StringBuilder, src: &CStr) 
         i += 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Helper to build a `&CStr` argument from a string literal.
+    fn cs(s: &str) -> CString {
+        CString::new(s).unwrap()
+    }
+
+    // Read the accumulated bytes of a StringBuilder (excluding the trailing
+    // NUL). In-file test module has access to the private fields.
+    fn content(sb: &StringBuilder) -> &[u8] {
+        &sb.str[..sb.offset]
+    }
+
+    // [spec:bubblewrap:sem:utils.strconcat-fn/test]
+    #[test]
+    fn test_strconcat() {
+        let a = cs("aaa");
+        let b = cs("bbb");
+        assert_eq!(strconcat(Some(&a), Some(&b)).to_bytes(), b"aaabbb");
+        assert_eq!(strconcat(Some(&a), None).to_bytes(), b"aaa");
+        assert_eq!(strconcat(None, Some(&b)).to_bytes(), b"bbb");
+        assert_eq!(strconcat(None, None).to_bytes(), b"");
+    }
+
+    // [spec:bubblewrap:sem:utils.strconcat3-fn/test]
+    #[test]
+    fn test_strconcat3() {
+        let a = cs("aaa");
+        let b = cs("bbb");
+        let c = cs("ccc");
+        assert_eq!(
+            strconcat3(Some(&a), Some(&b), Some(&c)).to_bytes(),
+            b"aaabbbccc"
+        );
+        assert_eq!(strconcat3(Some(&a), None, Some(&c)).to_bytes(), b"aaaccc");
+        assert_eq!(strconcat3(None, None, None).to_bytes(), b"");
+    }
+
+    // [spec:bubblewrap:sem:utils.has-prefix-fn/test]
+    #[test]
+    fn test_has_prefix() {
+        assert!(has_prefix(&cs("foo"), &cs("foo")));
+        assert!(has_prefix(&cs("foobar"), &cs("foo")));
+        assert!(!has_prefix(&cs("foobar"), &cs("fool")));
+        assert!(!has_prefix(&cs("foo"), &cs("fool")));
+        assert!(has_prefix(&cs("foo"), &cs("")));
+        assert!(has_prefix(&cs(""), &cs("")));
+        assert!(!has_prefix(&cs(""), &cs("no")));
+        assert!(!has_prefix(&cs("yes"), &cs("no")));
+    }
+
+    // [spec:bubblewrap:sem:utils.has-path-prefix-fn/test]
+    #[test]
+    fn test_has_path_prefix() {
+        let cases: &[(&str, &str, bool)] = &[
+            ("/run/host/usr", "/run/host", true),
+            ("/run/host/usr", "/run/host/", true),
+            ("/run/host", "/run/host", true),
+            ("////run///host////usr", "//run//host", true),
+            ("////run///host////usr", "//run//host////", true),
+            ("/run/hostage", "/run/host", false),
+            // Any number of leading slashes is ignored, even zero.
+            ("foo/bar", "/foo", true),
+            ("/foo/bar", "foo", true),
+        ];
+        for &(str, prefix, expected) in cases {
+            assert_eq!(
+                has_path_prefix(&cs(str), &cs(prefix)),
+                expected,
+                "has_path_prefix({str:?}, {prefix:?})"
+            );
+        }
+    }
+
+    // [spec:bubblewrap:sem:utils.path-equal-fn/test]
+    #[test]
+    fn test_path_equal() {
+        assert!(path_equal(&cs("/a/b"), &cs("/a/b")));
+        assert!(path_equal(&cs("/a/b"), &cs("/a//b")));
+        assert!(path_equal(&cs("///a///b///"), &cs("/a/b")));
+        assert!(path_equal(&cs("a/b"), &cs("a/b")));
+        assert!(!path_equal(&cs("/a/b"), &cs("/a/c")));
+        assert!(!path_equal(&cs("/a/b"), &cs("/a/b/c")));
+        assert!(!path_equal(&cs("/a/bc"), &cs("/a/b")));
+    }
+
+    // [spec:bubblewrap:sem:utils.mount-strerror-fn/test]
+    #[test]
+    fn test_mount_strerror() {
+        // ENOSPC gets the special "limit exceeded" wording.
+        let enospc = mount_strerror(libc::ENOSPC);
+        assert!(enospc.contains("Limit exceeded (ENOSPC)"));
+        assert!(enospc.contains("mount-max"));
+        // Any other errno falls through to strerror.
+        assert_eq!(mount_strerror(libc::EINVAL), strerror(libc::EINVAL));
+    }
+
+    // [spec:bubblewrap:sem:utils.xadd-fn/test]
+    #[test]
+    fn test_xadd() {
+        assert_eq!(xadd(0, 0), 0);
+        assert_eq!(xadd(2, 3), 5);
+        assert_eq!(xadd(usize::MAX - 1, 1), usize::MAX);
+    }
+
+    // [spec:bubblewrap:sem:utils.xmul-fn/test]
+    #[test]
+    fn test_xmul() {
+        assert_eq!(xmul(0, 5), 0);
+        assert_eq!(xmul(6, 7), 42);
+        assert_eq!(xmul(usize::MAX, 1), usize::MAX);
+    }
+
+    // [spec:bubblewrap:sem:utils.strappend-fn/test]
+    // [spec:bubblewrap:sem:utils.strappendf-fn/test]
+    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
+    #[test]
+    fn test_string_builder() {
+        let mut sb = StringBuilder::default();
+
+        strappend(&mut sb, &cs("aaa"));
+        assert_eq!(content(&sb), b"aaa");
+        strappend(&mut sb, &cs("bbb"));
+        assert_eq!(content(&sb), b"aaabbb");
+        // C test uses strappendf(&sb, "c%dc%s", 9, "x"); callers pre-format.
+        strappendf(&mut sb, &format!("c{}c{}", 9, "x"));
+        assert_eq!(content(&sb), b"aaabbbc9cx");
+        strappend_escape_for_mount_options(&mut sb, &cs("/path :,\\"));
+        assert_eq!(content(&sb), b"aaabbbc9cx/path \\:\\,\\\\");
+        strappend(&mut sb, &cs("zzz"));
+        assert_eq!(content(&sb), b"aaabbbc9cx/path \\:\\,\\\\zzz");
+    }
+
+    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
+    #[test]
+    fn test_string_builder_escape_plain() {
+        // Nothing to escape: content is passed through unchanged.
+        let mut sb = StringBuilder::default();
+        strappend_escape_for_mount_options(&mut sb, &cs("aaa"));
+        assert_eq!(content(&sb), b"aaa");
+    }
+
+    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
+    #[test]
+    fn test_string_builder_escape_growth() {
+        // A 64-byte input exercises buffer growth in the escape path.
+        let mut sb = StringBuilder::default();
+        let input = "a".repeat(64);
+        strappend_escape_for_mount_options(&mut sb, &cs(&input));
+        assert_eq!(content(&sb), input.as_bytes());
+    }
+}

@@ -276,3 +276,62 @@ pub fn loopback_setup() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    // [spec:bubblewrap:sem:network.add-rta-fn/test]
+    #[test]
+    fn test_add_rta() {
+        // 4-byte-aligned backing storage for the netlink message.
+        let mut buf = [0u32; 64];
+        let header = buf.as_mut_ptr() as *mut libc::nlmsghdr;
+
+        unsafe {
+            // Start with just the (aligned) netlink header present.
+            (*header).nlmsg_len = NLMSG_HDRLEN as u32;
+
+            let size1 = size_of::<libc::in_addr>();
+            let data1 = add_rta(header, libc::IFA_LOCAL as c_int, size1);
+
+            // The first attribute sits right after the aligned header.
+            let rta1 = (header as *mut u8).add(NLMSG_HDRLEN) as *mut libc::rtattr;
+            assert_eq!((*rta1).rta_type, libc::IFA_LOCAL as c_ushort);
+            // rta_len records the un-padded attribute length.
+            assert_eq!((*rta1).rta_len as usize, rta_length(size1));
+
+            // nlmsg_len advanced by the (aligned) attribute size.
+            assert_eq!(
+                (*header).nlmsg_len as usize,
+                NLMSG_HDRLEN + rta_length(size1)
+            );
+
+            // The returned pointer is the attribute payload, just past the
+            // aligned rtattr header.
+            assert_eq!(
+                data1 as *mut u8,
+                (rta1 as *mut u8).add(rta_align(size_of::<libc::rtattr>()))
+            );
+
+            // A second attribute is laid out back-to-back, starting at the
+            // aligned end of the first.
+            let len_before = (*header).nlmsg_len as usize;
+            let size2 = size_of::<libc::in_addr>();
+            let data2 = add_rta(header, libc::IFA_ADDRESS as c_int, size2);
+
+            let rta2 = (header as *mut u8).add(nlmsg_align(len_before)) as *mut libc::rtattr;
+            assert_eq!((*rta2).rta_type, libc::IFA_ADDRESS as c_ushort);
+            assert_eq!((*rta2).rta_len as usize, rta_length(size2));
+            assert_eq!(
+                (*header).nlmsg_len as usize,
+                nlmsg_align(len_before) + rta_length(size2)
+            );
+            assert_eq!(
+                data2 as *mut u8,
+                (rta2 as *mut u8).add(rta_align(size_of::<libc::rtattr>()))
+            );
+        }
+    }
+}

@@ -8,6 +8,6 @@ specs ({
     include (docs/spec/**/*.md),
     impls (
         {name source-impl, languages (@c), include (**/*.c **/*.h), mode @impl-only}
-        {name target-impl, languages (@rust), include (src/**/*.rs crates/**/*.rs), exclude (target/**), mode @both}
+        {name target-impl, languages (@rust), include (src/**/*.rs crates/**/*.rs tests/**/*.rs), exclude (target/**), mode @both}
     )
 })

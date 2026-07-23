@@ -811,3 +811,181 @@ pub fn die_with_bind_result(
     eprint!("{out}");
     process::exit(1);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Read the NUL-terminated bytes starting at `start` (excluding the NUL),
+    // used to inspect buffers mutated in place by unescape_inline.
+    fn cstr_at(buf: &[u8], start: usize) -> &[u8] {
+        let mut e = start;
+        while buf[e] != 0 {
+            e += 1;
+        }
+        &buf[start..e]
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.decode-mountoptions-fn/test]
+    #[test]
+    fn test_decode_mountoptions() {
+        let d = |s: &str| decode_mountoptions(&CString::new(s).unwrap());
+
+        // "rw" maps to no flags.
+        assert_eq!(d("rw"), 0);
+        // A single known token.
+        assert_eq!(d("ro"), libc::MS_RDONLY);
+        assert_eq!(d("nosuid"), libc::MS_NOSUID);
+        // Several tokens OR together; "rw" contributes 0.
+        assert_eq!(d("rw,nosuid,ro"), libc::MS_NOSUID | libc::MS_RDONLY);
+        assert_eq!(
+            d("ro,nosuid,nodev,noexec,noatime,nodiratime,relatime"),
+            libc::MS_RDONLY
+                | libc::MS_NOSUID
+                | libc::MS_NODEV
+                | libc::MS_NOEXEC
+                | libc::MS_NOATIME
+                | libc::MS_NODIRATIME
+                | libc::MS_RELATIME
+        );
+        // Matching is exact: neither a prefix nor a superstring of a name
+        // matches.
+        assert_eq!(d("r"), 0);
+        assert_eq!(d("root"), 0);
+        // Flags are only ever OR-ed in, so a trailing "rw" (0) cannot clear a
+        // previously set MS_RDONLY.
+        assert_eq!(d("ro,rw"), libc::MS_RDONLY);
+        // Unknown tokens contribute nothing.
+        assert_eq!(d("foobar"), 0);
+        // An empty options string yields no flags.
+        assert_eq!(d(""), 0);
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.match-token-fn/test]
+    #[test]
+    fn test_match_token() {
+        // Exact match of the whole token range against the name.
+        assert!(match_token(b"ro", b"ro"));
+        // Token shorter than the name.
+        assert!(!match_token(b"r", b"ro"));
+        // Token longer than the name.
+        assert!(!match_token(b"root", b"ro"));
+        // Mismatch within the token.
+        assert!(!match_token(b"rx", b"ro"));
+        // Two empty inputs match.
+        assert!(match_token(b"", b""));
+        // Empty token against a non-empty name does not match.
+        assert!(!match_token(b"", b"ro"));
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.skip-token-fn/test]
+    #[test]
+    fn test_skip_token() {
+        // Stops at the first space; without eat_whitespace the index is the
+        // space itself.
+        assert_eq!(skip_token(b"abc def", 0, false), 3);
+        // With eat_whitespace the trailing space is consumed too.
+        assert_eq!(skip_token(b"abc def", 0, true), 4);
+        // A newline terminator is never eaten, even with eat_whitespace.
+        assert_eq!(skip_token(b"abc\ndef", 0, true), 3);
+        // Scanning can start mid-buffer.
+        assert_eq!(skip_token(b"abc def\n", 4, false), 7);
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.count-lines-fn/test]
+    #[test]
+    fn test_count_lines() {
+        // Trailing newline: each '\n' counts once.
+        assert_eq!(count_lines(b"a\nb\n\0"), 2);
+        // Missing final newline: the last unterminated line still counts.
+        assert_eq!(count_lines(b"a\nb\0"), 2);
+        // Single line without a newline.
+        assert_eq!(count_lines(b"abc\0"), 1);
+        // Empty buffer.
+        assert_eq!(count_lines(b"\0"), 0);
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.unescape-inline-fn/test]
+    #[test]
+    fn test_unescape_inline() {
+        // Octal escape \040 decodes to a space.
+        let mut buf = b"\\040\0".to_vec();
+        let start = unescape_inline(&mut buf, 0);
+        assert_eq!(start, 0);
+        assert_eq!(cstr_at(&buf, 0), b" ");
+
+        // No escapes: the content passes through unchanged.
+        let mut buf = b"abc\0".to_vec();
+        unescape_inline(&mut buf, 0);
+        assert_eq!(cstr_at(&buf, 0), b"abc");
+
+        // An escape surrounded by literal bytes.
+        let mut buf = b"a\\040b\0".to_vec();
+        unescape_inline(&mut buf, 0);
+        assert_eq!(cstr_at(&buf, 0), b"a b");
+
+        // A nonzero start offset leaves the prefix untouched.
+        let mut buf = b"xy\\040\0".to_vec();
+        let start = unescape_inline(&mut buf, 2);
+        assert_eq!(start, 2);
+        assert_eq!(cstr_at(&buf, 2), b" ");
+        assert_eq!(&buf[0..2], b"xy");
+    }
+
+    // [spec:bubblewrap:sem:bind-mount.bind-mount-result-to-string-fn/test]
+    #[test]
+    fn test_bind_mount_result_to_string() {
+        let fp = CString::new("/some/path").unwrap();
+        let s = |res, path: Option<&CStr>| {
+            bind_mount_result_to_string(res, path, None)
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        // One message per enum variant.
+        assert_eq!(s(BIND_MOUNT_SUCCESS, None), "Success");
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_MOUNT, None),
+            "Unable to mount source on destination"
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_REALPATH_DEST, None),
+            "realpath(destination)"
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_REOPEN_DEST, Some(&fp)),
+            "open(\"/some/path\", O_PATH)"
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD, Some(&fp)),
+            "readlink(/proc/self/fd/N) for \"/some/path\""
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_FIND_DEST_MOUNT, Some(&fp)),
+            "Unable to find \"/some/path\" in mount table"
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_REMOUNT_DEST, Some(&fp)),
+            "Unable to remount destination \"/some/path\" with correct flags"
+        );
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT, Some(&fp)),
+            "Unable to apply mount flags: remount \"/some/path\""
+        );
+
+        // A None failing_path renders as "(null)".
+        assert_eq!(
+            s(BIND_MOUNT_ERROR_REOPEN_DEST, None),
+            "open(\"(null)\", O_PATH)"
+        );
+
+        // want_errno_p is set true for variants whose errno is meaningful...
+        let mut want = false;
+        bind_mount_result_to_string(BIND_MOUNT_ERROR_MOUNT, None, Some(&mut want));
+        assert!(want);
+        // ...and false for FIND_DEST_MOUNT, which sets EINVAL itself.
+        let mut want = true;
+        bind_mount_result_to_string(BIND_MOUNT_ERROR_FIND_DEST_MOUNT, Some(&fp), Some(&mut want));
+        assert!(!want);
+    }
+}

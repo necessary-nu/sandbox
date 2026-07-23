@@ -1139,6 +1139,17 @@ unsafe fn setup_op_bind_mount(options: bind_option_t, src: *const c_char, dest: 
     assert!(failing_path.is_none()); // otherwise we would have died
 }
 
+// Format a mode the way C's `%#o` does: octal with a leading `0`, and just
+// "0" for zero. Rust's `{:#o}` would emit an `0o` prefix, which the kernel
+// tmpfs option parser rejects.
+fn octal_hash(v: u32) -> String {
+    if v == 0 {
+        "0".to_string()
+    } else {
+        format!("0{v:o}")
+    }
+}
+
 // [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
 unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_char) {
@@ -1150,9 +1161,9 @@ unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_ch
     }
 
     let mode: CString = if size != 0 {
-        CString::new(format!("mode={perms:#o},size={size}")).unwrap()
+        CString::new(format!("mode={},size={size}", octal_hash(perms))).unwrap()
     } else {
-        CString::new(format!("mode={perms:#o}")).unwrap()
+        CString::new(format!("mode={}", octal_hash(perms))).unwrap()
     };
 
     let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt());
@@ -1633,8 +1644,8 @@ unsafe fn setup_newroot(unshare_pid: bool) {
 
                 if libc::chmod(d.as_ptr(), (*op).perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
-                        "Can't chmod {:#o} {}",
-                        (*op).perms,
+                        "Can't chmod {} {}",
+                        octal_hash((*op).perms as u32),
                         cstr((*op).dest).to_string_lossy()
                     ));
                 }
@@ -1682,8 +1693,8 @@ unsafe fn setup_newroot(unshare_pid: bool) {
 
                 if libc::fchmod(dest_fd, (*op).perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
-                        "Can't set mode {:#o} on file to be used for {}",
-                        (*op).perms,
+                        "Can't set mode {} on file to be used for {}",
+                        octal_hash((*op).perms as u32),
                         cstr((*op).dest).to_string_lossy()
                     ));
                 }
