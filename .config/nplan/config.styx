@@ -1,28 +1,14 @@
 platforms (
     {
-        platform "c++"
-        files (src/**/*.c src/**/*.cc src/**/*.cpp src/**/*.cxx src/**/*.h src/**/*.hpp include/**/*.h include/**/*.hpp)
+        platform "rust"
+        files (src/**/*.rs Cargo.toml)
         checks {
             format {
-                cmd "find src include -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' | xargs clang-format --dry-run --Werror"
-                fix "find src include -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.h' -o -name '*.hpp' | xargs clang-format -i"
-            }
-        }
-    }
-
-    {
-        platform "python"
-        files (src/**/*.py **/*.py)
-        checks {
-            format {
-                cmd "ruff format --check ."
-                fix "ruff format ."
+                cmd "cargo fmt --check"
+                fix "cargo fmt"
             }
             lint {
-                cmd "ruff check ."
-            }
-            test {
-                cmd "pytest"
+                cmd "cargo clippy --all-targets --quiet"
             }
         }
     }
@@ -34,4 +20,13 @@ commit {
 
 adoption {
     scope "porting"
+}
+
+quality {
+    function-density {
+        max-per-file 100
+    }
+    trivial-function {
+        allow-names (bwrap_log warn xstrdup has_prefix label_mount label_create_file label_exec)
+    }
 }

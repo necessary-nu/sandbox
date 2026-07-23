@@ -1,0 +1,13 @@
+[package]
+name = "bubblewrap"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-2.0-or-later"
+description = "Unprivileged sandboxing tool (Rust port of bubblewrap)"
+
+[[bin]]
+name = "bwrap"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
