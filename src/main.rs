@@ -16,11 +16,6 @@
 // The C code assigns ns_uid/ns_gid right after clone() and again in the child
 // branch; the first assignment is dead in the parent branch. Preserved as-is.
 #![allow(unused_assignments)]
-// The literal port mirrors C's declare-at-top / explicit-return / portability
-// cast style; these clippy lints flag that intentional structure.
-#![allow(clippy::needless_late_init)]
-#![allow(clippy::needless_return)]
-#![allow(clippy::unnecessary_cast)]
 
 use bubblewrap::{bind_mount, network, utils};
 
@@ -698,7 +693,7 @@ unsafe fn monitor_child(
     let mut val: u64 = 0;
     let mut mask: libc::sigset_t = mem::zeroed();
     let mut fds: [libc::pollfd; 2] = mem::zeroed();
-    let num_fds;
+
     let mut fdsi: libc::signalfd_siginfo = mem::zeroed();
     let mut dont_close: [c_int; 4] = [-1, -1, -1, -1];
     let mut j: usize = 0;
@@ -732,7 +727,7 @@ unsafe fn monitor_child(
         die_with_error("Can't create signalfd");
     }
 
-    num_fds = if event_fd != -1 { 2 } else { 1 };
+    let num_fds = if event_fd != -1 { 2 } else { 1 };
     fds[0].fd = signal_fd;
     fds[0].events = libc::POLLIN;
     if event_fd != -1 {
@@ -897,7 +892,6 @@ unsafe fn drop_all_caps(keep_requested_caps: bool) {
         // We still try to drop privileges for the init process unconditionally.
         // Since due to the systemd seccomp filter that will fail, ignore it.
         if errno() == libc::EPERM && real_uid == 0 {
-            return;
         } else {
             die_with_error("capset failed");
         }
@@ -2944,7 +2938,7 @@ unsafe fn namespace_ids_read(pid: libc::pid_t) {
 // [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
 unsafe fn namespace_ids_write(fd: c_int, in_json: bool) {
     for info in ns_infos.iter() {
-        let nsid = info.id as u64;
+        let nsid = info.id;
 
         // if we don't have the information, we don't write it
         if nsid == 0 {
@@ -2966,20 +2960,17 @@ unsafe fn namespace_ids_write(fd: c_int, in_json: bool) {
 // [spec:bubblewrap:def:bubblewrap.main-fn]
 // [spec:bubblewrap:sem:bubblewrap.main-fn]
 unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
-    let old_umask: libc::mode_t;
-    let base_path: *const c_char;
     let mut clone_flags: c_int;
-    let old_cwd: *mut c_char;
-    let pid;
+
     let mut event_fd: c_int = -1;
-    let child_wait_fd: c_int;
+
     let mut setup_finished_pipe: [c_int; 2] = [-1, -1];
     let mut new_cwd: *const c_char;
     let mut ns_uid: libc::uid_t;
     let mut ns_gid: libc::gid_t;
     let mut sbuf: libc::stat = mem::zeroed();
     let mut intermediate_pids_sockets: [c_int; 2] = [-1, -1];
-    let exec_path: *const c_char;
+
     let mut i: c_int;
 
     init_ns_infos();
@@ -3134,7 +3125,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // We need *some* mountpoint where we can mount the root tmpfs.
-    base_path = c"/tmp".as_ptr();
+    let base_path: *const c_char = c"/tmp".as_ptr();
 
     if opt_unshare_pid && !opt_as_pid_1 {
         event_fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
@@ -3179,7 +3170,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
     }
 
-    child_wait_fd = libc::eventfd(0, libc::EFD_CLOEXEC);
+    let child_wait_fd: c_int = libc::eventfd(0, libc::EFD_CLOEXEC);
     if child_wait_fd == -1 {
         die_with_error("eventfd()");
     }
@@ -3223,7 +3214,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
         die_with_error("Creating new namespace failed");
     }
-    pid = pid_raw;
+    let pid = pid_raw;
 
     ns_uid = opt_sandbox_uid;
     ns_gid = opt_sandbox_gid;
@@ -3342,7 +3333,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         write_uid_gid_map(ns_uid, real_uid, ns_gid, real_gid, -1, true, false);
     }
 
-    old_umask = libc::umask(0);
+    let old_umask: libc::mode_t = libc::umask(0);
 
     // Need to do this before the chroot, but after we're the real uid
     resolve_symlinks_in_ops();
@@ -3372,7 +3363,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         die_with_mount_error("Failed to mount tmpfs");
     }
 
-    old_cwd = get_current_dir_name();
+    let old_cwd: *mut c_char = get_current_dir_name();
 
     // Chdir to the new root tmpfs mount.
     if libc::chdir(base_path) != 0 {
@@ -3629,7 +3620,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
     }
 
-    exec_path = *argv;
+    let exec_path: *const c_char = *argv;
     if !opt_argv0.is_null() {
         *argv = opt_argv0;
     }
