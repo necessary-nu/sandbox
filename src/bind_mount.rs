@@ -6,9 +6,6 @@
 // into an owned `Vec<MountInfoLine>` (the buffer is allocated once and never
 // resized, so index handles reproduce the C pointer graph faithfully).
 
-#![allow(non_camel_case_types)]
-#![allow(non_upper_case_globals)]
-
 use std::ffi::{c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::process;
 use std::sync::atomic::Ordering;
@@ -50,18 +47,18 @@ bitflags::bitflags! {
 // [spec:bubblewrap:def:bind-mount.bind-mount-result]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
-pub enum bind_mount_result {
-    BIND_MOUNT_SUCCESS = 0,
-    BIND_MOUNT_ERROR_MOUNT,
-    BIND_MOUNT_ERROR_REALPATH_DEST,
-    BIND_MOUNT_ERROR_REOPEN_DEST,
-    BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD,
-    BIND_MOUNT_ERROR_FIND_DEST_MOUNT,
-    BIND_MOUNT_ERROR_REMOUNT_DEST,
-    BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT,
+pub enum BindMountResult {
+    Success = 0,
+    ErrorMount,
+    ErrorRealpathDest,
+    ErrorReopenDest,
+    ErrorReadlinkDestProcFd,
+    ErrorFindDestMount,
+    ErrorRemountDest,
+    ErrorRemountSubmount,
 }
 
-use bind_mount_result::*;
+use BindMountResult::*;
 
 // [spec:bubblewrap:def:bind-mount.skip-token-fn]
 // [spec:bubblewrap:sem:bind-mount.skip-token-fn]
@@ -555,7 +552,7 @@ pub fn bind_mount(
     dest: &CStr,
     options: BindOptions,
     mut failing_path: Option<&mut Option<CString>>,
-) -> bind_mount_result {
+) -> BindMountResult {
     let readonly = options.contains(BindOptions::READONLY);
     let devices = options.contains(BindOptions::DEVICES);
     let recursive = options.contains(BindOptions::RECURSIVE);
@@ -571,7 +568,7 @@ pub fn bind_mount(
             )
         } != 0
         {
-            return BIND_MOUNT_ERROR_MOUNT;
+            return ErrorMount;
         }
     }
 
@@ -579,7 +576,7 @@ pub fn bind_mount(
     // path, so to find it in the mount table we need to do that too.
     let resolved_dest_ptr = unsafe { libc::realpath(dest.as_ptr(), std::ptr::null_mut()) };
     if resolved_dest_ptr.is_null() {
-        return BIND_MOUNT_ERROR_REALPATH_DEST;
+        return ErrorRealpathDest;
     }
     let resolved_dest = unsafe { CStr::from_ptr(resolved_dest_ptr).to_owned() };
     unsafe { libc::free(resolved_dest_ptr as *mut c_void) };
@@ -595,7 +592,7 @@ pub fn bind_mount(
         if let Some(fp) = failing_path.as_deref_mut() {
             *fp = Some(resolved_dest);
         }
-        return BIND_MOUNT_ERROR_REOPEN_DEST;
+        return ErrorReopenDest;
     }
 
     // If we are in a case-insensitive filesystem, mountinfo might contain a
@@ -616,7 +613,7 @@ pub fn bind_mount(
             if let Some(fp) = failing_path.as_deref_mut() {
                 *fp = Some(resolved_dest);
             }
-            return BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD;
+            return ErrorReadlinkDestProcFd;
         }
     };
 
@@ -627,7 +624,7 @@ pub fn bind_mount(
         }
 
         set_errno(libc::EINVAL);
-        return BIND_MOUNT_ERROR_FIND_DEST_MOUNT;
+        return ErrorFindDestMount;
     }
 
     assert!(path_equal(
@@ -654,7 +651,7 @@ pub fn bind_mount(
             *fp = Some(resolved_dest);
         }
 
-        return BIND_MOUNT_ERROR_REMOUNT_DEST;
+        return ErrorRemountDest;
     }
 
     // We need to work around the fact that a bind mount does not apply the flags, so we need to manually
@@ -700,7 +697,7 @@ pub fn bind_mount(
                             *fp = Some(xstrdup(mp));
                         }
 
-                        return BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT;
+                        return ErrorRemountSubmount;
                     }
                 }
             }
@@ -708,16 +705,16 @@ pub fn bind_mount(
         }
     }
 
-    BIND_MOUNT_SUCCESS
+    Success
 }
 
-/// Return a string representing bind_mount_result, like strerror().
+/// Return a string representing BindMountResult, like strerror().
 /// If want_errno_p is non-None, *want_errno_p is used to indicate whether
 /// it would make sense to print strerror(saved_errno).
 // [spec:bubblewrap:def:bind-mount.bind-mount-result-to-string-fn]
 // [spec:bubblewrap:sem:bind-mount.bind-mount-result-to-string-fn]
 pub fn bind_mount_result_to_string(
-    res: bind_mount_result,
+    res: BindMountResult,
     failing_path: Option<&CStr>,
     want_errno_p: Option<&mut bool>,
 ) -> CString {
@@ -729,32 +726,30 @@ pub fn bind_mount_result_to_string(
         .unwrap_or_else(|| "(null)".to_string());
 
     let string: CString = match res {
-        BIND_MOUNT_ERROR_MOUNT => xstrdup(c"Unable to mount source on destination"),
+        ErrorMount => xstrdup(c"Unable to mount source on destination"),
 
-        BIND_MOUNT_ERROR_REALPATH_DEST => xstrdup(c"realpath(destination)"),
+        ErrorRealpathDest => xstrdup(c"realpath(destination)"),
 
-        BIND_MOUNT_ERROR_REOPEN_DEST => xasprintf(&format!("open(\"{fp}\", O_PATH)")),
+        ErrorReopenDest => xasprintf(&format!("open(\"{fp}\", O_PATH)")),
 
-        BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD => {
-            xasprintf(&format!("readlink(/proc/self/fd/N) for \"{fp}\""))
-        }
+        ErrorReadlinkDestProcFd => xasprintf(&format!("readlink(/proc/self/fd/N) for \"{fp}\"")),
 
-        BIND_MOUNT_ERROR_FIND_DEST_MOUNT => {
+        ErrorFindDestMount => {
             let s = xasprintf(&format!("Unable to find \"{fp}\" in mount table"));
             want_errno = false;
             s
         }
 
-        BIND_MOUNT_ERROR_REMOUNT_DEST => xasprintf(&format!(
+        ErrorRemountDest => xasprintf(&format!(
             "Unable to remount destination \"{fp}\" with correct flags"
         )),
 
-        BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT => {
+        ErrorRemountSubmount => {
             xasprintf(&format!("Unable to apply mount flags: remount \"{fp}\""))
         }
 
-        BIND_MOUNT_SUCCESS => xstrdup(c"Success"),
-        // The C `default` case ("(unknown/invalid bind_mount_result)") handles
+        Success => xstrdup(c"Success"),
+        // The C `default` case ("(unknown/invalid BindMountResult)") handles
         // out-of-range enum values; the Rust enum is exhaustive so it cannot be
         // reached.
     };
@@ -771,7 +766,7 @@ pub fn bind_mount_result_to_string(
 // C's varargs prefix (`format`/`...`) is pre-formatted by the caller and passed
 // as `message`, matching the `die`-family house style.
 pub fn die_with_bind_result(
-    res: bind_mount_result,
+    res: BindMountResult,
     saved_errno: c_int,
     failing_path: Option<&CStr>,
     message: &str,
@@ -793,17 +788,15 @@ pub fn die_with_bind_result(
 
     if want_errno {
         match res {
-            BIND_MOUNT_ERROR_MOUNT
-            | BIND_MOUNT_ERROR_REMOUNT_DEST
-            | BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT => {
+            ErrorMount | ErrorRemountDest | ErrorRemountSubmount => {
                 out.push_str(&format!(": {}", mount_strerror(saved_errno)));
             }
 
-            BIND_MOUNT_ERROR_REALPATH_DEST
-            | BIND_MOUNT_ERROR_REOPEN_DEST
-            | BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD
-            | BIND_MOUNT_ERROR_FIND_DEST_MOUNT
-            | BIND_MOUNT_SUCCESS => {
+            ErrorRealpathDest
+            | ErrorReopenDest
+            | ErrorReadlinkDestProcFd
+            | ErrorFindDestMount
+            | Success => {
                 out.push_str(&format!(": {}", strerror(saved_errno)));
             }
         }
@@ -945,49 +938,40 @@ mod tests {
         };
 
         // One message per enum variant.
-        assert_eq!(s(BIND_MOUNT_SUCCESS, None), "Success");
+        assert_eq!(s(Success, None), "Success");
+        assert_eq!(s(ErrorMount, None), "Unable to mount source on destination");
+        assert_eq!(s(ErrorRealpathDest, None), "realpath(destination)");
         assert_eq!(
-            s(BIND_MOUNT_ERROR_MOUNT, None),
-            "Unable to mount source on destination"
-        );
-        assert_eq!(
-            s(BIND_MOUNT_ERROR_REALPATH_DEST, None),
-            "realpath(destination)"
-        );
-        assert_eq!(
-            s(BIND_MOUNT_ERROR_REOPEN_DEST, Some(&fp)),
+            s(ErrorReopenDest, Some(&fp)),
             "open(\"/some/path\", O_PATH)"
         );
         assert_eq!(
-            s(BIND_MOUNT_ERROR_READLINK_DEST_PROC_FD, Some(&fp)),
+            s(ErrorReadlinkDestProcFd, Some(&fp)),
             "readlink(/proc/self/fd/N) for \"/some/path\""
         );
         assert_eq!(
-            s(BIND_MOUNT_ERROR_FIND_DEST_MOUNT, Some(&fp)),
+            s(ErrorFindDestMount, Some(&fp)),
             "Unable to find \"/some/path\" in mount table"
         );
         assert_eq!(
-            s(BIND_MOUNT_ERROR_REMOUNT_DEST, Some(&fp)),
+            s(ErrorRemountDest, Some(&fp)),
             "Unable to remount destination \"/some/path\" with correct flags"
         );
         assert_eq!(
-            s(BIND_MOUNT_ERROR_REMOUNT_SUBMOUNT, Some(&fp)),
+            s(ErrorRemountSubmount, Some(&fp)),
             "Unable to apply mount flags: remount \"/some/path\""
         );
 
         // A None failing_path renders as "(null)".
-        assert_eq!(
-            s(BIND_MOUNT_ERROR_REOPEN_DEST, None),
-            "open(\"(null)\", O_PATH)"
-        );
+        assert_eq!(s(ErrorReopenDest, None), "open(\"(null)\", O_PATH)");
 
         // want_errno_p is set true for variants whose errno is meaningful...
         let mut want = false;
-        bind_mount_result_to_string(BIND_MOUNT_ERROR_MOUNT, None, Some(&mut want));
+        bind_mount_result_to_string(ErrorMount, None, Some(&mut want));
         assert!(want);
         // ...and false for FIND_DEST_MOUNT, which sets EINVAL itself.
         let mut want = true;
-        bind_mount_result_to_string(BIND_MOUNT_ERROR_FIND_DEST_MOUNT, Some(&fp), Some(&mut want));
+        bind_mount_result_to_string(ErrorFindDestMount, Some(&fp), Some(&mut want));
         assert!(!want);
     }
 }

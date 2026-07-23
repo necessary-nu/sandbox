@@ -24,7 +24,7 @@
 
 use bubblewrap::{bind_mount, network, utils};
 
-use bind_mount::bind_mount_result::BIND_MOUNT_SUCCESS;
+use bind_mount::BindMountResult::Success;
 use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
 use network::loopback_setup;
 use utils::{
@@ -1120,7 +1120,7 @@ unsafe fn setup_op_bind_mount(options: BindOptions, src: *const c_char, dest: *c
         Some(&mut failing_path),
     );
 
-    if bind_result != BIND_MOUNT_SUCCESS {
+    if bind_result != Success {
         die_with_bind_result(
             bind_result,
             errno(),
@@ -1407,7 +1407,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     Some(&mut failing_path),
                 );
 
-                if bind_result != BIND_MOUNT_SUCCESS {
+                if bind_result != Success {
                     die_with_bind_result(
                         bind_result,
                         errno(),
