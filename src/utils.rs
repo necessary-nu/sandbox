@@ -125,93 +125,10 @@ pub fn fork_intermediate_child() {
     }
 }
 
-// [spec:bubblewrap:def:utils.xmalloc-fn]
-// [spec:bubblewrap:sem:utils.xmalloc-fn]
-pub unsafe fn xmalloc(size: usize) -> *mut c_void {
-    let res = libc::malloc(size);
-    if res.is_null() {
-        die_oom();
-    }
-    res
-}
-
-// [spec:bubblewrap:def:utils.xcalloc-fn]
-// [spec:bubblewrap:sem:utils.xcalloc-fn]
-pub unsafe fn xcalloc(nmemb: usize, size: usize) -> *mut c_void {
-    let res = libc::calloc(nmemb, size);
-    if res.is_null() {
-        die_oom();
-    }
-    res
-}
-
-// [spec:bubblewrap:def:utils.xrealloc-fn]
-// [spec:bubblewrap:sem:utils.xrealloc-fn]
-pub unsafe fn xrealloc(ptr: *mut c_void, size: usize) -> *mut c_void {
-    assert!(size != 0);
-    let res = libc::realloc(ptr, size);
-    if res.is_null() {
-        die_oom();
-    }
-    res
-}
-
 // [spec:bubblewrap:def:utils.xstrdup-fn]
 // [spec:bubblewrap:sem:utils.xstrdup-fn]
 pub fn xstrdup(str: &CStr) -> CString {
     CString::from(str)
-}
-
-// [spec:bubblewrap:def:utils.strfreev-fn]
-// [spec:bubblewrap:sem:utils.strfreev-fn]
-pub unsafe fn strfreev(str_array: *mut *mut c_char) {
-    if !str_array.is_null() {
-        let mut i = 0isize;
-        while !(*str_array.offset(i)).is_null() {
-            libc::free(*str_array.offset(i) as *mut c_void);
-            i += 1;
-        }
-        libc::free(str_array as *mut c_void);
-    }
-}
-
-// C `__attribute__((cleanup))` handlers and the pointer-stealing helper. Rust
-// ownership and `Drop` supersede these; they are ported literally here so the
-// symbol set stays complete, and are replaced during idiomatization.
-// [spec:bubblewrap:def:utils.cleanup-freep-fn]
-// [spec:bubblewrap:sem:utils.cleanup-freep-fn]
-pub unsafe fn cleanup_freep(p: *mut c_void) {
-    let pp = p as *mut *mut c_void;
-    if !(*pp).is_null() {
-        libc::free(*pp);
-    }
-}
-
-// [spec:bubblewrap:def:utils.cleanup-strvp-fn]
-// [spec:bubblewrap:sem:utils.cleanup-strvp-fn]
-pub unsafe fn cleanup_strvp(p: *mut c_void) {
-    let pp = p as *mut *mut *mut c_char;
-    strfreev(*pp);
-}
-
-// [spec:bubblewrap:def:utils.cleanup-fdp-fn]
-// [spec:bubblewrap:sem:utils.cleanup-fdp-fn]
-pub unsafe fn cleanup_fdp(fdp: *mut c_int) {
-    assert!(!fdp.is_null());
-
-    let fd = *fdp;
-    if fd != -1 {
-        libc::close(fd);
-    }
-}
-
-// [spec:bubblewrap:def:utils.steal-pointer-fn]
-// [spec:bubblewrap:sem:utils.steal-pointer-fn]
-pub unsafe fn steal_pointer(pp: *mut c_void) -> *mut c_void {
-    let ptr = pp as *mut *mut c_void;
-    let ref_ = *ptr;
-    *ptr = std::ptr::null_mut();
-    ref_
 }
 
 // Compares if str has a specific path prefix. This differs from a regular

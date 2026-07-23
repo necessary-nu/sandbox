@@ -367,25 +367,9 @@ symbols (
         {verb def, id utils.fork-intermediate-child-fn}
         {verb sem, id utils.fork-intermediate-child-fn}
     )}
-    {id utils.xmalloc-fn, kind @function, name xmalloc, qualified xmalloc, signature "void * xmalloc (size_t size)", file utils.c, line_start 145, line_end 153, rules (
-        {verb def, id utils.xmalloc-fn}
-        {verb sem, id utils.xmalloc-fn}
-    )}
-    {id utils.xcalloc-fn, kind @function, name xcalloc, qualified xcalloc, signature "void * xcalloc (size_t nmemb, size_t size)", file utils.c, line_start 155, line_end 163, rules (
-        {verb def, id utils.xcalloc-fn}
-        {verb sem, id utils.xcalloc-fn}
-    )}
-    {id utils.xrealloc-fn, kind @function, name xrealloc, qualified xrealloc, signature "void * xrealloc (void *ptr, size_t size)", file utils.c, line_start 165, line_end 177, rules (
-        {verb def, id utils.xrealloc-fn}
-        {verb sem, id utils.xrealloc-fn}
-    )}
     {id utils.xstrdup-fn, kind @function, name xstrdup, qualified xstrdup, signature "char * xstrdup (const char *str)", file utils.c, line_start 179, line_end 191, rules (
         {verb def, id utils.xstrdup-fn}
         {verb sem, id utils.xstrdup-fn}
-    )}
-    {id utils.strfreev-fn, kind @function, name strfreev, qualified strfreev, signature "void strfreev (char **str_array)", file utils.c, line_start 193, line_end 205, rules (
-        {verb def, id utils.strfreev-fn}
-        {verb sem, id utils.strfreev-fn}
     )}
     {id utils.has-path-prefix-fn, kind @function, name has_path_prefix, qualified has-path-prefix, signature "bool has_path_prefix (const char *str, const char *prefix)", file utils.c, line_start 213, line_end 244, rules (
         {verb def, id utils.has-path-prefix-fn}
@@ -538,22 +522,6 @@ symbols (
     {id utils.strappend-escape-for-mount-options-fn, kind @function, name strappend_escape_for_mount_options, qualified strappend-escape-for-mount-options, signature "void strappend_escape_for_mount_options (StringBuilder *dest, const char *src)", file utils.c, line_start 1049, line_end 1085, rules (
         {verb def, id utils.strappend-escape-for-mount-options-fn}
         {verb sem, id utils.strappend-escape-for-mount-options-fn}
-    )}
-    {id utils.cleanup-freep-fn, kind @function, name cleanup_freep, qualified cleanup-freep, signature "static inline void cleanup_freep (void *p)", file utils.h, line_start 153, line_end 160, rules (
-        {verb def, id utils.cleanup-freep-fn}
-        {verb sem, id utils.cleanup-freep-fn}
-    )}
-    {id utils.cleanup-strvp-fn, kind @function, name cleanup_strvp, qualified cleanup-strvp, signature "static inline void cleanup_strvp (void *p)", file utils.h, line_start 162, line_end 168, rules (
-        {verb def, id utils.cleanup-strvp-fn}
-        {verb sem, id utils.cleanup-strvp-fn}
-    )}
-    {id utils.cleanup-fdp-fn, kind @function, name cleanup_fdp, qualified cleanup-fdp, signature "static inline void cleanup_fdp (int *fdp)", file utils.h, line_start 170, line_end 180, rules (
-        {verb def, id utils.cleanup-fdp-fn}
-        {verb sem, id utils.cleanup-fdp-fn}
-    )}
-    {id utils.steal-pointer-fn, kind @function, name steal_pointer, qualified steal-pointer, signature "static inline void * steal_pointer (void *pp)", file utils.h, line_start 186, line_end 196, rules (
-        {verb def, id utils.steal-pointer-fn}
-        {verb sem, id utils.steal-pointer-fn}
     )}
     {id utils.string-builder, kind @struct, name _StringBuilder, qualified string-builder, signature "struct _StringBuilder", members (
         "char * str"

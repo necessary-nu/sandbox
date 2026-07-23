@@ -158,8 +158,6 @@ fork_intermediate_child (void)
     exit (0);
 }
 
-// [spec:bubblewrap:def:utils.xmalloc-fn]
-// [spec:bubblewrap:sem:utils.xmalloc-fn]
 void *
 xmalloc (size_t size)
 {
@@ -170,8 +168,6 @@ xmalloc (size_t size)
   return res;
 }
 
-// [spec:bubblewrap:def:utils.xcalloc-fn]
-// [spec:bubblewrap:sem:utils.xcalloc-fn]
 void *
 xcalloc (size_t nmemb, size_t size)
 {
@@ -182,8 +178,6 @@ xcalloc (size_t nmemb, size_t size)
   return res;
 }
 
-// [spec:bubblewrap:def:utils.xrealloc-fn]
-// [spec:bubblewrap:sem:utils.xrealloc-fn]
 void *
 xrealloc (void *ptr, size_t size)
 {
@@ -214,8 +208,6 @@ xstrdup (const char *str)
   return res;
 }
 
-// [spec:bubblewrap:def:utils.strfreev-fn]
-// [spec:bubblewrap:sem:utils.strfreev-fn]
 void
 strfreev (char **str_array)
 {

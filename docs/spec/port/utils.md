@@ -30,35 +30,6 @@
 > Performs no flushing beyond stdio defaults, does not exit, and does
 > not modify errno intentionally.
 
-> [spec:bubblewrap:def:utils.cleanup-fdp-fn]
-> static inline void cleanup_fdp (int *fdp)
-
-> [spec:bubblewrap:sem:utils.cleanup-fdp-fn]
-> Scope-cleanup handler for the cleanup_fd attribute, run when a
-> cleanup_fd int variable goes out of scope. asserts fdp is non-NULL.
-> Reads fd = *fdp; if fd != -1, calls close(fd), ignoring its return
-> value. An fd value of -1 is treated as "nothing to close". Does not
-> reset *fdp.
-
-> [spec:bubblewrap:def:utils.cleanup-freep-fn]
-> static inline void cleanup_freep (void *p)
-
-> [spec:bubblewrap:sem:utils.cleanup-freep-fn]
-> Scope-cleanup handler for the cleanup_free attribute. Treats its
-> argument p as a pointer-to-pointer (void **pp = p). If *pp is
-> non-NULL, calls free(*pp). Does nothing (no free) when *pp is NULL.
-> Does not reset *pp to NULL.
-
-> [spec:bubblewrap:def:utils.cleanup-strvp-fn]
-> static inline void cleanup_strvp (void *p)
-
-> [spec:bubblewrap:sem:utils.cleanup-strvp-fn]
-> Scope-cleanup handler for the cleanup_strv attribute. Treats its
-> argument p as a pointer-to-pointer (void **pp = p) and calls
-> strfreev(*pp), which frees a NULL-terminated array of strings and the
-> array itself (strfreev tolerates a NULL argument). Does not reset
-> *pp.
-
 > [spec:bubblewrap:def:utils.copy-file-data-fn]
 > int copy_file_data (int sfd, int dfd)
 
@@ -557,19 +528,6 @@
 >
 > No return value; fatal (exit 1) on failure.
 
-> [spec:bubblewrap:def:utils.steal-pointer-fn]
-> static inline void * steal_pointer (void *pp)
-
-> [spec:bubblewrap:sem:utils.steal-pointer-fn]
-> Ownership-transfer helper. Treats pp as a pointer-to-pointer (void
-> **ptr = pp). Reads ref = *ptr, sets *ptr = NULL, and returns ref. In
-> effect it takes the pointer out of the referenced variable (leaving
-> it NULL, so any cleanup_free attribute on that variable becomes a
-> no-op) and returns the stolen value. A companion type-safety macro
-> `steal_pointer(pp)` wraps the call as `(0 ? (*(pp)) : (steal_pointer)
-> (pp))` to enforce that pp is a pointer-to-pointer of the right type at
-> compile time while still evaluating to the function call.
-
 > [spec:bubblewrap:def:utils.strappend-escape-for-mount-options-fn]
 > void strappend_escape_for_mount_options (StringBuilder *dest, const char *src)
 
@@ -661,15 +619,6 @@
 > appends s1, s2, s3 in order, skipping any that are NULL. Returns res,
 > caller-owned and NUL-terminated.
 
-> [spec:bubblewrap:def:utils.strfreev-fn]
-> void strfreev (char **str_array)
-
-> [spec:bubblewrap:sem:utils.strfreev-fn]
-> Frees a NULL-terminated array of strings and the array itself. If
-> str_array is NULL, does nothing. Otherwise iterates i from 0 while
-> str_array[i] != NULL, calling free(str_array[i]) on each element,
-> then frees the array pointer str_array itself.
-
 > [spec:bubblewrap:def:utils.string-builder]
 > struct _StringBuilder {
 >   char * str;
@@ -732,14 +681,6 @@
 > returns a valid non-NULL pointer (it dies rather than returning on
 > failure).
 
-> [spec:bubblewrap:def:utils.xcalloc-fn]
-> void * xcalloc (size_t nmemb, size_t size)
-
-> [spec:bubblewrap:sem:utils.xcalloc-fn]
-> Aborting wrapper around calloc. Calls res = calloc(nmemb, size)
-> (allocates and zeroes nmemb*size bytes). If res == NULL, calls
-> die_oom() (exit 1). Otherwise returns res. Never returns NULL.
-
 > [spec:bubblewrap:def:utils.xclearenv-fn]
 > void xclearenv (void)
 
@@ -747,14 +688,6 @@
 > Clears the entire process environment. Calls clearenv(); if it
 > returns non-zero (failure), calls die_with_error("clearenv failed")
 > (appends strerror(errno) and exits 1). Otherwise returns normally.
-
-> [spec:bubblewrap:def:utils.xmalloc-fn]
-> void * xmalloc (size_t size)
-
-> [spec:bubblewrap:sem:utils.xmalloc-fn]
-> Aborting wrapper around malloc. Calls res = malloc(size). If res ==
-> NULL, calls die_oom() (prints "Out of memory", exit 1). Otherwise
-> returns res. Never returns NULL. (Memory is uninitialized.)
 
 > [spec:bubblewrap:def:utils.xmul-fn]
 > static size_t xmul (size_t a, size_t b)
@@ -766,15 +699,6 @@
 > returning result. Otherwise checks: if b != 0 and a > SIZE_MAX / b,
 > die_oom(); else returns a * b (a product with b == 0 is 0 and never
 > overflows).
-
-> [spec:bubblewrap:def:utils.xrealloc-fn]
-> void * xrealloc (void *ptr, size_t size)
-
-> [spec:bubblewrap:sem:utils.xrealloc-fn]
-> Aborting wrapper around realloc. asserts size != 0 (a zero size is a
-> programming error here). Calls res = realloc(ptr, size). If res ==
-> NULL, calls die_oom() (exit 1). Otherwise returns res. Never returns
-> NULL. Passing ptr == NULL behaves like malloc(size).
 
 > [spec:bubblewrap:def:utils.xsetenv-fn]
 > void xsetenv (const char *name, const char *value, int overwrite)

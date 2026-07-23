@@ -150,8 +150,6 @@ int   label_create_file (const char *file_label);
 
 const char *mount_strerror (int errsv);
 
-// [spec:bubblewrap:def:utils.cleanup-freep-fn]
-// [spec:bubblewrap:sem:utils.cleanup-freep-fn]
 static inline void
 cleanup_freep (void *p)
 {
@@ -161,8 +159,6 @@ cleanup_freep (void *p)
     free (*pp);
 }
 
-// [spec:bubblewrap:def:utils.cleanup-strvp-fn]
-// [spec:bubblewrap:sem:utils.cleanup-strvp-fn]
 static inline void
 cleanup_strvp (void *p)
 {
@@ -171,8 +167,6 @@ cleanup_strvp (void *p)
   strfreev (*pp);
 }
 
-// [spec:bubblewrap:def:utils.cleanup-fdp-fn]
-// [spec:bubblewrap:sem:utils.cleanup-fdp-fn]
 static inline void
 cleanup_fdp (int *fdp)
 {
@@ -189,8 +183,6 @@ cleanup_fdp (int *fdp)
 #define cleanup_fd __attribute__((cleanup (cleanup_fdp)))
 #define cleanup_strv __attribute__((cleanup (cleanup_strvp)))
 
-// [spec:bubblewrap:def:utils.steal-pointer-fn]
-// [spec:bubblewrap:sem:utils.steal-pointer-fn]
 static inline void *
 steal_pointer (void *pp)
 {
