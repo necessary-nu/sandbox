@@ -295,42 +295,6 @@ symbols (
         {verb def, id network.loopback-setup-fn}
         {verb sem, id network.loopback-setup-fn}
     )}
-    {id test-utils.ok-fn, kind @function, name ok, qualified ok, signature "__attribute__((format(printf, 1, 2))) static void ok (const char *format, ...)", file tests/test-utils.c, line_start 29, line_end 40, rules (
-        {verb def, id test-utils.ok-fn}
-        {verb sem, id test-utils.ok-fn}
-    )}
-    {id test-utils.strcmp0-fn, kind @function, name strcmp0, qualified strcmp0, signature "static int strcmp0 (const char *left, const char *right)", file tests/test-utils.c, line_start 106, line_end 120, rules (
-        {verb def, id test-utils.strcmp0-fn}
-        {verb sem, id test-utils.strcmp0-fn}
-    )}
-    {id test-utils.test-n-elements-fn, kind @function, name test_n_elements, qualified test-n-elements, signature "static void test_n_elements (void)", file tests/test-utils.c, line_start 122, line_end 127, rules (
-        {verb def, id test-utils.test-n-elements-fn}
-        {verb sem, id test-utils.test-n-elements-fn}
-    )}
-    {id test-utils.test-strconcat-fn, kind @function, name test_strconcat, qualified test-strconcat, signature "static void test_strconcat (void)", file tests/test-utils.c, line_start 129, line_end 137, rules (
-        {verb def, id test-utils.test-strconcat-fn}
-        {verb sem, id test-utils.test-strconcat-fn}
-    )}
-    {id test-utils.test-strconcat3-fn, kind @function, name test_strconcat3, qualified test-strconcat3, signature "static void test_strconcat3 (void)", file tests/test-utils.c, line_start 139, line_end 148, rules (
-        {verb def, id test-utils.test-strconcat3-fn}
-        {verb sem, id test-utils.test-strconcat3-fn}
-    )}
-    {id test-utils.test-has-prefix-fn, kind @function, name test_has_prefix, qualified test-has-prefix, signature "static void test_has_prefix (void)", file tests/test-utils.c, line_start 150, line_end 161, rules (
-        {verb def, id test-utils.test-has-prefix-fn}
-        {verb sem, id test-utils.test-has-prefix-fn}
-    )}
-    {id test-utils.test-has-path-prefix-fn, kind @function, name test_has_path_prefix, qualified test-has-path-prefix, signature "static void test_has_path_prefix (void)", file tests/test-utils.c, line_start 163, line_end 201, rules (
-        {verb def, id test-utils.test-has-path-prefix-fn}
-        {verb sem, id test-utils.test-has-path-prefix-fn}
-    )}
-    {id test-utils.test-string-builder-fn, kind @function, name test_string_builder, qualified test-string-builder, signature "static void test_string_builder (void)", file tests/test-utils.c, line_start 203, line_end 232, rules (
-        {verb def, id test-utils.test-string-builder-fn}
-        {verb sem, id test-utils.test-string-builder-fn}
-    )}
-    {id test-utils.main-fn, kind @function, name main, qualified main, signature "int main (int argc UNUSED, char **argv UNUSED)", file tests/test-utils.c, line_start 234, line_end 247, rules (
-        {verb def, id test-utils.main-fn}
-        {verb sem, id test-utils.main-fn}
-    )}
     {id try-syscall.main-fn, kind @function, name main, qualified main, signature "int main (int argc, char **argv)", file tests/try-syscall.c, line_start 78, line_end 180, rules (
         {verb def, id try-syscall.main-fn}
         {verb sem, id try-syscall.main-fn}
