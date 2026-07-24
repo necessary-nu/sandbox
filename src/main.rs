@@ -2,15 +2,15 @@
 // modules (utils, bind_mount, network) and carries the sandbox setup, argument
 // parsing, and child-monitoring logic. Syscalls go through raw `libc` in
 // `unsafe`, mirroring the C control flow, flags, and ordering exactly. C's
-// file-scope globals become module-level `static mut`; C `char *` values are
-// carried as raw `*const c_char` pointers (leaked owned CStrings), mirroring
-// the C pointer graph faithfully.
+// file-scope globals are gathered into an owned `State` struct that is threaded
+// through the code by `&`/`&mut` reference; C `char *` values are carried as
+// raw `*const c_char` pointers (leaked owned CStrings), mirroring the C pointer
+// graph faithfully.
 
 #![allow(dead_code)]
 #![allow(clippy::missing_safety_doc)]
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
-#![allow(static_mut_refs)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::missing_transmute_annotations)]
 // The C code assigns ns_uid/ns_gid right after clone() and again in the child
@@ -35,8 +35,8 @@ use std::mem;
 use std::os::unix::ffi::OsStrExt;
 use std::process;
 use std::ptr;
-use std::ptr::addr_of_mut;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
 // errno helpers (utils keeps its own private ones)
@@ -131,135 +131,207 @@ extern "C" {
 }
 
 // cap_from_name(const char *, cap_value_t *) -> int; cap_value_t is int.
-unsafe fn cap_from_name(name: *const c_char, cap: *mut c_int) -> c_int {
-    static mut LIBCAP: *mut c_void = ptr::null_mut();
-    static mut TRIED: bool = false;
-    static mut FN: Option<unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int> = None;
+type CapFromNameFn = unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int;
 
-    if !TRIED {
-        TRIED = true;
-        LIBCAP = libc::dlopen(c"libcap.so.2".as_ptr(), libc::RTLD_NOW);
-        if !LIBCAP.is_null() {
-            let sym = libc::dlsym(LIBCAP, c"cap_from_name".as_ptr());
+unsafe fn cap_from_name(name: *const c_char, cap: *mut c_int) -> c_int {
+    // Lazily dlopen libcap once (since -lcap is not linkable in this build) and
+    // cache the resolved symbol (or its absence) for the process lifetime. The
+    // cached value stands in for the C helper's `tried`/`func` file statics.
+    static FN: OnceLock<Option<CapFromNameFn>> = OnceLock::new();
+
+    let f = FN.get_or_init(|| unsafe {
+        let libcap = libc::dlopen(c"libcap.so.2".as_ptr(), libc::RTLD_NOW);
+        if !libcap.is_null() {
+            let sym = libc::dlsym(libcap, c"cap_from_name".as_ptr());
             if !sym.is_null() {
-                FN = Some(mem::transmute(sym));
+                return Some(mem::transmute::<*mut c_void, CapFromNameFn>(sym));
             }
         }
-    }
+        None
+    });
 
-    match FN {
+    match f {
         Some(f) => f(name, cap),
         None => -1,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Globals to avoid having to use getuid(), since the uid/gid changes at runtime
-// ---------------------------------------------------------------------------
-static mut real_uid: libc::uid_t = 0;
-static mut real_gid: libc::gid_t = 0;
-static mut overflow_uid: libc::uid_t = 0;
-static mut overflow_gid: libc::gid_t = 0;
-static mut argv0: *const c_char = ptr::null();
-static mut host_tty_dev: *const c_char = ptr::null();
-static mut proc_fd: c_int = -1;
-static mut opt_exec_label: *const c_char = ptr::null();
-static mut opt_file_label: *const c_char = ptr::null();
-static mut opt_as_pid_1: bool = false;
-
-static mut opt_argv0: *const c_char = ptr::null();
-static mut opt_chdir_path: *const c_char = ptr::null();
-static mut opt_assert_userns_disabled: bool = false;
-static mut opt_disable_userns: bool = false;
-static mut opt_unshare_user: bool = false;
-static mut opt_unshare_user_try: bool = false;
-static mut opt_unshare_pid: bool = false;
-static mut opt_unshare_ipc: bool = false;
-static mut opt_unshare_net: bool = false;
-static mut opt_unshare_uts: bool = false;
-static mut opt_unshare_cgroup: bool = false;
-static mut opt_unshare_cgroup_try: bool = false;
-static mut opt_needs_devpts: bool = false;
-static mut opt_new_session: bool = false;
-static mut opt_die_with_parent: bool = false;
-static mut opt_sandbox_uid: libc::uid_t = libc::uid_t::MAX; // (uid_t) -1
-static mut opt_sandbox_gid: libc::gid_t = libc::gid_t::MAX; // (gid_t) -1
-static mut opt_sync_fd: c_int = -1;
-static mut opt_block_fd: c_int = -1;
-static mut opt_userns_block_fd: c_int = -1;
-static mut opt_info_fd: c_int = -1;
-static mut opt_json_status_fd: c_int = -1;
-static mut opt_seccomp_fd: c_int = -1;
-static mut opt_sandbox_hostname: *const c_char = ptr::null();
-static mut opt_args_data: *mut c_char = ptr::null_mut(); // owned
-static mut opt_userns_fd: c_int = -1;
-static mut opt_userns2_fd: c_int = -1;
-static mut opt_pidns_fd: c_int = -1;
-static mut opt_tmp_overlay_count: c_int = 0;
-static mut next_perms: c_int = -1;
-static mut next_size_arg: libc::size_t = 0;
-static mut next_overlay_src_count: c_int = 0;
-static mut opt_not_a_security_boundary: bool = false;
-
-// Set if --cap-add or --cap-drop were used
-static mut opt_cap_add_or_drop_used: bool = false;
-// The capability set we'll target, used if above is true
-static mut requested_caps: [u32; 2] = [0, 0];
-
-// ---------------------------------------------------------------------------
 // NsInfo
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.ns-info]
+// The C code pairs each namespace with a pointer to the matching opt_unshare_*
+// global; here that decision is computed on demand from `State` (see
+// `ns_do_unshare`), so NsInfo only needs the name and the discovered id.
 struct NsInfo {
     name: &'static CStr,
-    do_unshare: *mut bool,
     id: libc::ino_t,
 }
 
-// The C code statically initializes ns_infos with pointers to the opt_unshare_*
-// globals. Those pointers cannot be formed in a Rust const initializer, so the
-// do_unshare pointers are filled in by init_ns_infos() at startup. The trailing
-// {NULL,...} sentinel of the C array is replaced by a fixed length of 6.
-static mut ns_infos: [NsInfo; 6] = [
-    NsInfo {
-        name: c"cgroup",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-    NsInfo {
-        name: c"ipc",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-    NsInfo {
-        name: c"mnt",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-    NsInfo {
-        name: c"net",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-    NsInfo {
-        name: c"pid",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-    NsInfo {
-        name: c"uts",
-        do_unshare: ptr::null_mut(),
-        id: 0,
-    },
-];
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+// All of bubblewrap.c's file-scope mutable globals, gathered into one owned
+// struct that is threaded through the code by reference. Option flags are set
+// once during argument parsing and read widely; the setup-ops / lock-files /
+// seccomp-programs linked lists become owned `Vec`s. `char *` values are kept
+// as raw `*const c_char` pointers (leaked owned strings), matching the C code.
+struct State {
+    // Kept to avoid getuid(), since the uid/gid changes at runtime.
+    real_uid: libc::uid_t,
+    real_gid: libc::gid_t,
+    overflow_uid: libc::uid_t,
+    overflow_gid: libc::gid_t,
+    argv0: *const c_char,
+    host_tty_dev: *const c_char,
+    proc_fd: c_int,
+    opt_exec_label: *const c_char,
+    opt_file_label: *const c_char,
+    opt_as_pid_1: bool,
 
-unsafe fn init_ns_infos() {
-    ns_infos[0].do_unshare = addr_of_mut!(opt_unshare_cgroup);
-    ns_infos[1].do_unshare = addr_of_mut!(opt_unshare_ipc);
-    // ns_infos[2] is "mnt": do_unshare stays NULL (always read).
-    ns_infos[3].do_unshare = addr_of_mut!(opt_unshare_net);
-    ns_infos[4].do_unshare = addr_of_mut!(opt_unshare_pid);
-    ns_infos[5].do_unshare = addr_of_mut!(opt_unshare_uts);
+    opt_argv0: *const c_char,
+    opt_chdir_path: *const c_char,
+    opt_assert_userns_disabled: bool,
+    opt_disable_userns: bool,
+    opt_unshare_user: bool,
+    opt_unshare_user_try: bool,
+    opt_unshare_pid: bool,
+    opt_unshare_ipc: bool,
+    opt_unshare_net: bool,
+    opt_unshare_uts: bool,
+    opt_unshare_cgroup: bool,
+    opt_unshare_cgroup_try: bool,
+    opt_needs_devpts: bool,
+    opt_new_session: bool,
+    opt_die_with_parent: bool,
+    opt_sandbox_uid: libc::uid_t,
+    opt_sandbox_gid: libc::gid_t,
+    opt_sync_fd: c_int,
+    opt_block_fd: c_int,
+    opt_userns_block_fd: c_int,
+    opt_info_fd: c_int,
+    opt_json_status_fd: c_int,
+    opt_seccomp_fd: c_int,
+    opt_sandbox_hostname: *const c_char,
+    opt_args_data: *mut c_char, // owned (leaked)
+    opt_userns_fd: c_int,
+    opt_userns2_fd: c_int,
+    opt_pidns_fd: c_int,
+    opt_tmp_overlay_count: c_int,
+    next_perms: c_int,
+    next_size_arg: libc::size_t,
+    next_overlay_src_count: c_int,
+    opt_not_a_security_boundary: bool,
+
+    // Set if --cap-add or --cap-drop were used
+    opt_cap_add_or_drop_used: bool,
+    // The capability set we'll target, used if above is true
+    requested_caps: [u32; 2],
+
+    ns_infos: [NsInfo; 6],
+    ops: Vec<SetupOp>,
+    lock_files: Vec<LockFile>,
+    seccomp_programs: Vec<SeccompProgram>,
+}
+
+impl State {
+    fn new() -> State {
+        State {
+            real_uid: 0,
+            real_gid: 0,
+            overflow_uid: 0,
+            overflow_gid: 0,
+            argv0: ptr::null(),
+            host_tty_dev: ptr::null(),
+            proc_fd: -1,
+            opt_exec_label: ptr::null(),
+            opt_file_label: ptr::null(),
+            opt_as_pid_1: false,
+
+            opt_argv0: ptr::null(),
+            opt_chdir_path: ptr::null(),
+            opt_assert_userns_disabled: false,
+            opt_disable_userns: false,
+            opt_unshare_user: false,
+            opt_unshare_user_try: false,
+            opt_unshare_pid: false,
+            opt_unshare_ipc: false,
+            opt_unshare_net: false,
+            opt_unshare_uts: false,
+            opt_unshare_cgroup: false,
+            opt_unshare_cgroup_try: false,
+            opt_needs_devpts: false,
+            opt_new_session: false,
+            opt_die_with_parent: false,
+            opt_sandbox_uid: libc::uid_t::MAX, // (uid_t) -1
+            opt_sandbox_gid: libc::gid_t::MAX, // (gid_t) -1
+            opt_sync_fd: -1,
+            opt_block_fd: -1,
+            opt_userns_block_fd: -1,
+            opt_info_fd: -1,
+            opt_json_status_fd: -1,
+            opt_seccomp_fd: -1,
+            opt_sandbox_hostname: ptr::null(),
+            opt_args_data: ptr::null_mut(),
+            opt_userns_fd: -1,
+            opt_userns2_fd: -1,
+            opt_pidns_fd: -1,
+            opt_tmp_overlay_count: 0,
+            next_perms: -1,
+            next_size_arg: 0,
+            next_overlay_src_count: 0,
+            opt_not_a_security_boundary: false,
+
+            opt_cap_add_or_drop_used: false,
+            requested_caps: [0, 0],
+
+            // The order here is load-bearing: ns_do_unshare() maps each slot to
+            // the matching opt_unshare_* flag by index.
+            ns_infos: [
+                NsInfo {
+                    name: c"cgroup",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"ipc",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"mnt",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"net",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"pid",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"uts",
+                    id: 0,
+                },
+            ],
+            ops: Vec::new(),
+            lock_files: Vec::new(),
+            seccomp_programs: Vec::new(),
+        }
+    }
+
+    // Whether the namespace in ns_infos[idx] should be recorded. `None` means
+    // "always read it" (the C code left do_unshare NULL for the mnt namespace).
+    fn ns_do_unshare(&self, idx: usize) -> Option<bool> {
+        match idx {
+            0 => Some(self.opt_unshare_cgroup),
+            1 => Some(self.opt_unshare_ipc),
+            2 => None, // mnt: always read
+            3 => Some(self.opt_unshare_net),
+            4 => Some(self.opt_unshare_pid),
+            5 => Some(self.opt_unshare_uts),
+            _ => unreachable!(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -300,6 +372,9 @@ const NO_CREATE_DEST: SetupOpFlag = 1 << 0;
 const ALLOW_NOTEXIST: SetupOpFlag = 1 << 1;
 
 // [spec:bubblewrap:def:bubblewrap.setup-op]
+// The C linked list becomes `State::ops`; ops are referred to by their index in
+// that Vec (which grows only during argument parsing), so the `next` link is
+// gone.
 #[repr(C)]
 struct SetupOp {
     typ: SetupOpType,
@@ -309,124 +384,58 @@ struct SetupOp {
     flags: SetupOpFlag,
     perms: c_int,
     size: libc::size_t, // number of bytes, zero means unset/default
-    next: *mut SetupOp,
-}
-
-static mut ops: *mut SetupOp = ptr::null_mut();
-static mut last_op: *mut SetupOp = ptr::null_mut();
-
-unsafe fn op_append_new() -> *mut SetupOp {
-    let self_ = Box::into_raw(Box::new(SetupOp {
-        typ: SETUP_BIND_MOUNT,
-        source: ptr::null(),
-        dest: ptr::null(),
-        fd: 0,
-        flags: 0,
-        perms: 0,
-        size: 0,
-        next: ptr::null_mut(),
-    }));
-
-    if !last_op.is_null() {
-        (*last_op).next = self_;
-    } else {
-        ops = self_;
-    }
-
-    last_op = self_;
-    self_
 }
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-new-fn]
-unsafe fn setup_op_new(typ: SetupOpType) -> *mut SetupOp {
-    let op = op_append_new();
-
-    (*op).typ = typ;
-    (*op).fd = -1;
-    (*op).flags = 0;
-    op
+// Appends a fresh op to `state.ops` and returns its index.
+fn setup_op_new(st: &mut State, typ: SetupOpType) -> usize {
+    st.ops.push(SetupOp {
+        typ,
+        source: ptr::null(),
+        dest: ptr::null(),
+        fd: -1,
+        flags: 0,
+        perms: 0,
+        size: 0,
+    });
+    st.ops.len() - 1
 }
 
 // ---------------------------------------------------------------------------
 // LockFile
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.lock-file]
+// The C linked list becomes `State::lock_files`.
 #[repr(C)]
 struct LockFile {
     path: *const c_char,
     fd: c_int,
-    next: *mut LockFile,
-}
-
-static mut lock_files: *mut LockFile = ptr::null_mut();
-static mut last_lock_file: *mut LockFile = ptr::null_mut();
-
-unsafe fn lock_file_append_new() -> *mut LockFile {
-    let self_ = Box::into_raw(Box::new(LockFile {
-        path: ptr::null(),
-        fd: 0,
-        next: ptr::null_mut(),
-    }));
-
-    if !last_lock_file.is_null() {
-        (*last_lock_file).next = self_;
-    } else {
-        lock_files = self_;
-    }
-
-    last_lock_file = self_;
-    self_
 }
 
 // [spec:bubblewrap:def:bubblewrap.lock-file-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.lock-file-new-fn]
-unsafe fn lock_file_new(path: *const c_char) -> *mut LockFile {
-    let lock = lock_file_append_new();
-
-    (*lock).path = path;
-    lock
+fn lock_file_new(st: &mut State, path: *const c_char) {
+    st.lock_files.push(LockFile { path, fd: 0 });
 }
 
 // ---------------------------------------------------------------------------
 // SeccompProgram
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.seccomp-program]
+// The C linked list becomes `State::seccomp_programs`.
 #[repr(C)]
 struct SeccompProgram {
     program: libc::sock_fprog,
-    next: *mut SeccompProgram,
     // Owns the BPF buffer that program.filter points into (C leaks it via
-    // steal_pointer; here it lives as long as the node).
+    // steal_pointer; here it lives as long as the node). The buffer's heap
+    // allocation is stable even when the outer Vec reallocates.
     _data: Vec<u8>,
-}
-
-static mut seccomp_programs: *mut SeccompProgram = ptr::null_mut();
-static mut last_seccomp_program: *mut SeccompProgram = ptr::null_mut();
-
-unsafe fn seccomp_program_append_new(data: Vec<u8>) -> *mut SeccompProgram {
-    let self_ = Box::into_raw(Box::new(SeccompProgram {
-        program: libc::sock_fprog {
-            len: 0,
-            filter: ptr::null_mut(),
-        },
-        next: ptr::null_mut(),
-        _data: data,
-    }));
-
-    if !last_seccomp_program.is_null() {
-        (*last_seccomp_program).next = self_;
-    } else {
-        seccomp_programs = self_;
-    }
-
-    last_seccomp_program = self_;
-    self_
 }
 
 // [spec:bubblewrap:def:bubblewrap.seccomp-program-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn]
-unsafe fn seccomp_program_new(fd: *mut c_int) -> *mut SeccompProgram {
+unsafe fn seccomp_program_new(st: &mut State, fd: *mut c_int) {
     // load_file_data returns the buffer with an added trailing NUL; the C `len`
     // out-param is the byte count without that terminator.
     let data = load_file_data(*fd);
@@ -444,22 +453,27 @@ unsafe fn seccomp_program_new(fd: *mut c_int) -> *mut SeccompProgram {
         die("Invalid seccomp data, must be multiple of 8");
     }
 
-    let self_ = seccomp_program_append_new(data);
-    (*self_).program.len = (len / 8) as c_ushort;
-    (*self_).program.filter = (*self_)._data.as_ptr() as *mut libc::sock_filter;
-    self_
+    st.seccomp_programs.push(SeccompProgram {
+        program: libc::sock_fprog {
+            len: 0,
+            filter: ptr::null_mut(),
+        },
+        _data: data,
+    });
+    let idx = st.seccomp_programs.len() - 1;
+    let filter = st.seccomp_programs[idx]._data.as_ptr() as *mut libc::sock_filter;
+    st.seccomp_programs[idx].program.len = (len / 8) as c_ushort;
+    st.seccomp_programs[idx].program.filter = filter;
 }
 
 // [spec:bubblewrap:def:bubblewrap.seccomp-programs-apply-fn]
 // [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn]
-unsafe fn seccomp_programs_apply() {
-    let mut program = seccomp_programs;
-
-    while !program.is_null() {
+unsafe fn seccomp_programs_apply(st: &State) {
+    for program in &st.seccomp_programs {
         if libc::prctl(
             libc::PR_SET_SECCOMP,
             libc::SECCOMP_MODE_FILTER as c_ulong,
-            &(*program).program as *const libc::sock_fprog,
+            &program.program as *const libc::sock_fprog,
         ) != 0
         {
             if errno() == libc::EINVAL {
@@ -471,8 +485,6 @@ unsafe fn seccomp_programs_apply() {
 
             die_with_error("prctl(PR_SET_SECCOMP)");
         }
-
-        program = (*program).next;
     }
 }
 
@@ -481,11 +493,11 @@ unsafe fn seccomp_programs_apply() {
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.usage-fn]
 // [spec:bubblewrap:sem:bubblewrap.usage-fn]
-unsafe fn usage(ecode: c_int, use_stdout: bool) -> ! {
-    let a0 = if argv0.is_null() {
+unsafe fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
+    let a0 = if st.argv0.is_null() {
         "bwrap".to_string()
     } else {
-        cstr(argv0).to_string_lossy().into_owned()
+        cstr(st.argv0).to_string_lossy().into_owned()
     };
 
     let header = format!("usage: {a0} [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
@@ -573,8 +585,8 @@ unsafe fn usage(ecode: c_int, use_stdout: bool) -> ! {
 // to the current process when our parent dies.
 // [spec:bubblewrap:def:bubblewrap.handle-die-with-parent-fn]
 // [spec:bubblewrap:sem:bubblewrap.handle-die-with-parent-fn]
-unsafe fn handle_die_with_parent() {
-    if opt_die_with_parent && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+unsafe fn handle_die_with_parent(st: &State) {
+    if st.opt_die_with_parent && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
         die_with_error("prctl");
     }
 }
@@ -659,9 +671,9 @@ unsafe fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.report-child-exit-status-fn]
 // [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn]
-unsafe fn report_child_exit_status(exitc: c_int, setup_finished_fd: c_int) {
+unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_fd: c_int) {
     let mut data = [0u8; 2];
-    if opt_json_status_fd == -1 || setup_finished_fd == -1 {
+    if st.opt_json_status_fd == -1 || setup_finished_fd == -1 {
         return;
     }
 
@@ -675,9 +687,9 @@ unsafe fn report_child_exit_status(exitc: c_int, setup_finished_fd: c_int) {
     }
 
     let output = xasprintf(&format!("{{ \"exit-code\": {exitc} }}\n"));
-    dump_info(opt_json_status_fd, &output, false);
-    libc::close(opt_json_status_fd);
-    opt_json_status_fd = -1;
+    dump_info(st.opt_json_status_fd, &output, false);
+    libc::close(st.opt_json_status_fd);
+    st.opt_json_status_fd = -1;
     libc::close(setup_finished_fd);
 }
 
@@ -686,6 +698,7 @@ unsafe fn report_child_exit_status(exitc: c_int, setup_finished_fd: c_int) {
 // [spec:bubblewrap:def:bubblewrap.monitor-child-fn]
 // [spec:bubblewrap:sem:bubblewrap.monitor-child-fn]
 unsafe fn monitor_child(
+    st: &mut State,
     event_fd: c_int,
     child_pid: libc::pid_t,
     setup_finished_fd: c_int,
@@ -706,8 +719,8 @@ unsafe fn monitor_child(
         dont_close[j] = event_fd;
         j += 1;
     }
-    if opt_json_status_fd != -1 {
-        dont_close[j] = opt_json_status_fd;
+    if st.opt_json_status_fd != -1 {
+        dont_close[j] = st.opt_json_status_fd;
         j += 1;
     }
     if setup_finished_fd != -1 {
@@ -717,7 +730,7 @@ unsafe fn monitor_child(
     assert!(j < dont_close.len());
     let mut cb =
         |fd: c_int| -> c_int { close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd) };
-    utils::fdwalk(proc_fd, &mut cb);
+    utils::fdwalk(st.proc_fd, &mut cb);
 
     libc::sigemptyset(&mut mask);
     libc::sigaddset(&mut mask, libc::SIGCHLD);
@@ -752,7 +765,7 @@ unsafe fn monitor_child(
                 die_with_error("read eventfd");
             } else if s == 8 {
                 exitc = val as c_int - 1;
-                report_child_exit_status(exitc, setup_finished_fd);
+                report_child_exit_status(st, exitc, setup_finished_fd);
                 return exitc;
             }
         }
@@ -778,7 +791,7 @@ unsafe fn monitor_child(
             // We may be getting sigchild from other children too. Ignore them.
             if died_pid == child_pid {
                 let exitc = propagate_exit_status(died_status);
-                report_child_exit_status(exitc, setup_finished_fd);
+                report_child_exit_status(st, exitc, setup_finished_fd);
                 return exitc;
             }
         }
@@ -789,16 +802,17 @@ unsafe fn monitor_child(
 // process's exit status to the monitor.
 // [spec:bubblewrap:def:bubblewrap.do-init-fn]
 // [spec:bubblewrap:sem:bubblewrap.do-init-fn]
-unsafe fn do_init(event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
+unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
     let mut initial_exit_status = 1;
 
-    let mut lock = lock_files;
-    while !lock.is_null() {
-        let fd = tfr_int(|| libc::open((*lock).path, libc::O_RDONLY | libc::O_CLOEXEC));
+    let mut k = 0;
+    while k < st.lock_files.len() {
+        let path = st.lock_files[k].path;
+        let fd = tfr_int(|| libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC));
         if fd == -1 {
             die_with_error(&format!(
                 "Unable to open lock file {}",
-                cstr((*lock).path).to_string_lossy()
+                cstr(path).to_string_lossy()
             ));
         }
 
@@ -813,20 +827,20 @@ unsafe fn do_init(event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
         if tfr_int(|| libc::fcntl(fd, libc::F_SETLK, &l)) < 0 {
             die_with_error(&format!(
                 "Unable to lock file {}",
-                cstr((*lock).path).to_string_lossy()
+                cstr(path).to_string_lossy()
             ));
         }
 
         // Keep fd open to hang on to lock
-        (*lock).fd = fd;
+        st.lock_files[k].fd = fd;
 
-        lock = (*lock).next;
+        k += 1;
     }
 
     // Optionally bind our lifecycle to that of the caller
-    handle_die_with_parent();
+    handle_die_with_parent(st);
 
-    seccomp_programs_apply();
+    seccomp_programs_apply(st);
 
     loop {
         let mut status: c_int = 0;
@@ -853,13 +867,13 @@ unsafe fn do_init(event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
     }
 
     // Close FDs.
-    let mut lock = lock_files;
-    while !lock.is_null() {
-        if (*lock).fd >= 0 {
-            libc::close((*lock).fd);
-            (*lock).fd = -1;
+    let mut k = 0;
+    while k < st.lock_files.len() {
+        if st.lock_files[k].fd >= 0 {
+            libc::close(st.lock_files[k].fd);
+            st.lock_files[k].fd = -1;
         }
-        lock = (*lock).next;
+        k += 1;
     }
 
     initial_exit_status
@@ -867,7 +881,7 @@ unsafe fn do_init(event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
 
 // [spec:bubblewrap:def:bubblewrap.drop-all-caps-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-all-caps-fn]
-unsafe fn drop_all_caps(keep_requested_caps: bool) {
+unsafe fn drop_all_caps(st: &State, keep_requested_caps: bool) {
     let hdr = cap_user_header {
         version: _LINUX_CAPABILITY_VERSION_3,
         pid: 0,
@@ -877,21 +891,21 @@ unsafe fn drop_all_caps(keep_requested_caps: bool) {
     if keep_requested_caps {
         // Avoid calling capset() unless we need to; systemd-nspawn is known to
         // install a seccomp policy denying capset().
-        if !opt_cap_add_or_drop_used && real_uid == 0 {
+        if !st.opt_cap_add_or_drop_used && st.real_uid == 0 {
             return;
         }
-        data[0].effective = requested_caps[0];
-        data[0].permitted = requested_caps[0];
-        data[0].inheritable = requested_caps[0];
-        data[1].effective = requested_caps[1];
-        data[1].permitted = requested_caps[1];
-        data[1].inheritable = requested_caps[1];
+        data[0].effective = st.requested_caps[0];
+        data[0].permitted = st.requested_caps[0];
+        data[0].inheritable = st.requested_caps[0];
+        data[1].effective = st.requested_caps[1];
+        data[1].permitted = st.requested_caps[1];
+        data[1].inheritable = st.requested_caps[1];
     }
 
     if capset(&hdr, data.as_ptr()) < 0 {
         // We still try to drop privileges for the init process unconditionally.
         // Since due to the systemd seccomp filter that will fail, ignore it.
-        if errno() == libc::EPERM && real_uid == 0 {
+        if errno() == libc::EPERM && st.real_uid == 0 {
         } else {
             die_with_error("capset failed");
         }
@@ -958,9 +972,9 @@ unsafe fn prctl_caps(caps: *const u32, do_cap_bounding: bool, do_set_ambient: bo
 
 // [spec:bubblewrap:def:bubblewrap.drop-cap-bounding-set-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-cap-bounding-set-fn]
-unsafe fn drop_cap_bounding_set(drop_all: bool) {
+unsafe fn drop_cap_bounding_set(st: &State, drop_all: bool) {
     if !drop_all {
-        prctl_caps(requested_caps.as_ptr(), true, false);
+        prctl_caps(st.requested_caps.as_ptr(), true, false);
     } else {
         let no_caps: [u32; 2] = [0, 0];
         prctl_caps(no_caps.as_ptr(), true, false);
@@ -969,24 +983,24 @@ unsafe fn drop_cap_bounding_set(drop_all: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.set-ambient-capabilities-fn]
 // [spec:bubblewrap:sem:bubblewrap.set-ambient-capabilities-fn]
-unsafe fn set_ambient_capabilities() {
-    prctl_caps(requested_caps.as_ptr(), false, true);
+unsafe fn set_ambient_capabilities(st: &State) {
+    prctl_caps(st.requested_caps.as_ptr(), false, true);
 }
 
 // [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
-unsafe fn acquire_privs() {
+unsafe fn acquire_privs(st: &mut State) {
     let euid = libc::geteuid();
 
     // Are we setuid ?
-    if real_uid != euid {
+    if st.real_uid != euid {
         // Historically we supported this, but now we only do user namespaces
         die("setuid use of bubblewrap is not supported");
-    } else if real_uid != 0 && has_caps() {
+    } else if st.real_uid != 0 && has_caps() {
         // We have some capabilities in the non-setuid case, which should not
         // happen. Probably caused by the binary being setcap instead of setuid.
         die("Unexpected capabilities but not setuid, old file caps config?");
-    } else if real_uid == 0 {
+    } else if st.real_uid == 0 {
         // If our uid is 0, default to inheriting all caps; the caller can drop
         // them via --cap-drop. This needs to happen before --cap-drop parsing.
         let mut hdr = cap_user_header {
@@ -999,8 +1013,8 @@ unsafe fn acquire_privs() {
             die_with_error("capget (for uid == 0) failed");
         }
 
-        requested_caps[0] = data[0].effective;
-        requested_caps[1] = data[1].effective;
+        st.requested_caps[0] = data[0].effective;
+        st.requested_caps[1] = data[1].effective;
     }
 
     // Else, we try unprivileged user namespaces
@@ -1009,20 +1023,20 @@ unsafe fn acquire_privs() {
 // This is called once we're inside the namespace
 // [spec:bubblewrap:def:bubblewrap.switch-to-user-with-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.switch-to-user-with-privs-fn]
-unsafe fn switch_to_user_with_privs() {
+unsafe fn switch_to_user_with_privs(st: &State) {
     // If we're in a new user namespace, we got back the bounding set, clear it.
-    if opt_unshare_user || opt_userns_fd != -1 {
-        drop_cap_bounding_set(false);
+    if st.opt_unshare_user || st.opt_userns_fd != -1 {
+        drop_cap_bounding_set(st, false);
     }
 
     // If we switched to a new user namespace it may allow other uids/gids.
-    if opt_userns_fd != -1 {
-        if opt_sandbox_uid != real_uid && libc::setuid(opt_sandbox_uid) < 0 {
-            die_with_error(&format!("unable to switch to uid {opt_sandbox_uid}"));
+    if st.opt_userns_fd != -1 {
+        if st.opt_sandbox_uid != st.real_uid && libc::setuid(st.opt_sandbox_uid) < 0 {
+            die_with_error(&format!("unable to switch to uid {}", st.opt_sandbox_uid));
         }
 
-        if opt_sandbox_gid != real_gid && libc::setgid(opt_sandbox_gid) < 0 {
-            die_with_error(&format!("unable to switch to gid {opt_sandbox_gid}"));
+        if st.opt_sandbox_gid != st.real_gid && libc::setgid(st.opt_sandbox_gid) < 0 {
+            die_with_error(&format!("unable to switch to gid {}", st.opt_sandbox_gid));
         }
     }
 }
@@ -1030,8 +1044,8 @@ unsafe fn switch_to_user_with_privs() {
 // Call setuid() and use capset() to adjust capabilities
 // [spec:bubblewrap:def:bubblewrap.drop-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-privs-fn]
-unsafe fn drop_privs(keep_requested_caps: bool) {
-    drop_all_caps(keep_requested_caps);
+unsafe fn drop_privs(st: &State, keep_requested_caps: bool) {
+    drop_all_caps(st, keep_requested_caps);
 
     // We don't have any privs now, so mark us dumpable which makes /proc/self be
     // owned by the user instead of root.
@@ -1043,6 +1057,7 @@ unsafe fn drop_privs(keep_requested_caps: bool) {
 // [spec:bubblewrap:def:bubblewrap.write-uid-gid-map-fn]
 // [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn]
 unsafe fn write_uid_gid_map(
+    st: &State,
     sandbox_uid: libc::uid_t,
     parent_uid: libc::uid_t,
     sandbox_gid: libc::uid_t,
@@ -1057,10 +1072,13 @@ unsafe fn write_uid_gid_map(
         CString::new(format!("{pid}")).unwrap()
     };
 
-    let dir_fd = libc::openat(proc_fd, dir.as_ptr(), libc::O_PATH);
+    let dir_fd = libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH);
     if dir_fd < 0 {
         die_with_error(&format!("open /proc/{} failed", dir.to_string_lossy()));
     }
+
+    let overflow_uid = st.overflow_uid;
+    let overflow_gid = st.overflow_gid;
 
     let uid_map: CString = if map_root && parent_uid != 0 && sandbox_uid != 0 {
         CString::new(format!(
@@ -1101,13 +1119,18 @@ unsafe fn write_uid_gid_map(
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
-unsafe fn setup_op_bind_mount(options: BindOptions, src: *const c_char, dest: *const c_char) {
+unsafe fn setup_op_bind_mount(
+    st: &State,
+    options: BindOptions,
+    src: *const c_char,
+    dest: *const c_char,
+) {
     let mut failing_path: Option<CString> = None;
 
     // We always bind directories recursively, otherwise this would let us
     // access files that are otherwise covered on the host.
     let bind_result = bind_mount(
-        proc_fd,
+        st.proc_fd,
         Some(cstr(src)),
         cstr(dest),
         BindOptions::RECURSIVE | options,
@@ -1143,7 +1166,7 @@ fn octal_hash(v: u32) -> String {
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
-unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_char) {
+unsafe fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: *const c_char) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die_with_error(&format!(
@@ -1157,7 +1180,7 @@ unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_ch
         CString::new(format!("mode={}", octal_hash(perms))).unwrap()
     };
 
-    let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt());
+    let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt(st));
     let opt_ptr = match &opt_label {
         Some(c) => c.as_ptr() as *const c_void,
         None => ptr::null(),
@@ -1178,20 +1201,20 @@ unsafe fn setup_op_tmpfs_mount(perms: u32, size: libc::size_t, dest: *const c_ch
 }
 
 // Helper: opt_file_label as Option<&CStr>.
-unsafe fn opt_file_label_opt<'a>() -> Option<&'a CStr> {
-    if opt_file_label.is_null() {
+unsafe fn opt_file_label_opt(st: &State) -> Option<&CStr> {
+    if st.opt_file_label.is_null() {
         None
     } else {
-        Some(cstr(opt_file_label))
+        Some(cstr(st.opt_file_label))
     }
 }
 
 // Helper: opt_exec_label as Option<&CStr>.
-unsafe fn opt_exec_label_opt<'a>() -> Option<&'a CStr> {
-    if opt_exec_label.is_null() {
+unsafe fn opt_exec_label_opt(st: &State) -> Option<&CStr> {
+    if st.opt_exec_label.is_null() {
         None
     } else {
-        Some(cstr(opt_exec_label))
+        Some(cstr(st.opt_exec_label))
     }
 }
 
@@ -1213,57 +1236,57 @@ fn sb_append_escape_for_mount_options(sb: &mut Vec<u8>, s: &[u8]) {
 
 // [spec:bubblewrap:def:bubblewrap.setup-newroot-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn]
-unsafe fn setup_newroot(unshare_pid: bool) {
+unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
     let mut tmp_overlay_idx = 0;
 
-    let mut op = ops;
-    while !op.is_null() {
+    let mut i = 0usize;
+    while i < st.ops.len() {
         let mut source: Option<CString> = None;
         let mut dest: Option<CString> = None;
         let mut source_mode: c_int = 0;
 
-        if !(*op).source.is_null() && (*op).typ != SETUP_MAKE_SYMLINK {
-            let s = get_oldroot_path(cstr((*op).source));
+        if !st.ops[i].source.is_null() && st.ops[i].typ != SETUP_MAKE_SYMLINK {
+            let s = get_oldroot_path(cstr(st.ops[i].source));
             source_mode = get_file_mode(&s);
             if source_mode < 0 {
-                if (*op).flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
-                    op = (*op).next;
+                if st.ops[i].flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                    i += 1;
                     continue; // Ignore and move on
                 }
                 die_with_error(&format!(
                     "Can't get type of source {}",
-                    cstr((*op).source).to_string_lossy()
+                    cstr(st.ops[i].source).to_string_lossy()
                 ));
             }
             source = Some(s);
         }
 
-        if !(*op).dest.is_null() && ((*op).flags & NO_CREATE_DEST) == 0 {
+        if !st.ops[i].dest.is_null() && (st.ops[i].flags & NO_CREATE_DEST) == 0 {
             let mut parent_mode: libc::mode_t = 0o755;
 
             // If we're creating a file that is inaccessible by the owning group,
             // try to achieve least-astonishment by creating parents also
             // inaccessible by that group.
-            if (*op).perms >= 0 && ((*op).perms & 0o070) == 0 {
+            if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o070) == 0 {
                 parent_mode &= !0o050;
             }
 
             // The same, but for users other than the owner and group.
-            if (*op).perms >= 0 && ((*op).perms & 0o007) == 0 {
+            if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o007) == 0 {
                 parent_mode &= !0o005;
             }
 
-            let d = get_newroot_path(cstr((*op).dest));
+            let d = get_newroot_path(cstr(st.ops[i].dest));
             if mkdir_with_parents(&d, parent_mode, false) != 0 {
                 die_with_error(&format!(
                     "Can't mkdir parents for {}",
-                    cstr((*op).dest).to_string_lossy()
+                    cstr(st.ops[i].dest).to_string_lossy()
                 ));
             }
             dest = Some(d);
         }
 
-        match (*op).typ {
+        match st.ops[i].typ {
             SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT => {
                 let dest = dest.as_ref().unwrap();
                 let source = source.as_ref().unwrap();
@@ -1271,39 +1294,39 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     if ensure_dir(dest, 0o755) != 0 {
                         die_with_error(&format!(
                             "Can't mkdir {}",
-                            cstr((*op).dest).to_string_lossy()
+                            cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
                 } else if ensure_file(dest, 0o444) != 0 {
                     die_with_error(&format!(
                         "Can't create file at {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
                 let mut bind_flags = BindOptions::empty();
 
-                if opt_not_a_security_boundary {
+                if st.opt_not_a_security_boundary {
                     bind_flags |= BindOptions::FAIL_OPEN;
                 }
 
-                if (*op).typ == SETUP_RO_BIND_MOUNT {
+                if st.ops[i].typ == SETUP_RO_BIND_MOUNT {
                     bind_flags |= BindOptions::READONLY;
                 }
 
-                if (*op).typ == SETUP_DEV_BIND_MOUNT {
+                if st.ops[i].typ == SETUP_DEV_BIND_MOUNT {
                     bind_flags |= BindOptions::DEVICES;
                 }
 
-                setup_op_bind_mount(bind_flags, source.as_ptr(), dest.as_ptr());
+                setup_op_bind_mount(st, bind_flags, source.as_ptr(), dest.as_ptr());
 
-                if (*op).fd >= 0 {
+                if st.ops[i].fd >= 0 {
                     let mut fd_st: libc::stat = mem::zeroed();
                     let mut mount_st: libc::stat = mem::zeroed();
 
                     // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
-                    if libc::fstat((*op).fd, &mut fd_st) != 0 {
-                        die_with_error(&format!("Can't stat fd {}", (*op).fd));
+                    if libc::fstat(st.ops[i].fd, &mut fd_st) != 0 {
+                        die_with_error(&format!("Can't stat fd {}", st.ops[i].fd));
                     }
                     if libc::lstat(dest.as_ptr(), &mut mount_st) != 0 {
                         die_with_error(&format!("Can't stat mount at {}", dest.to_string_lossy()));
@@ -1313,8 +1336,8 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                         die_with_error("Race condition binding dirfd");
                     }
 
-                    libc::close((*op).fd);
-                    (*op).fd = -1;
+                    libc::close(st.ops[i].fd);
+                    st.ops[i].fd = -1;
                 }
             }
 
@@ -1326,18 +1349,18 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                if !(*op).source.is_null() {
+                if !st.ops[i].source.is_null() {
                     sb_append(&mut sb, b"upperdir=/oldroot");
-                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
                     sb_append(&mut sb, b",workdir=/oldroot");
-                    op = (*op).next;
-                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    i += 1;
+                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
                     sb_append(&mut sb, b",");
-                } else if (*op).typ == SETUP_TMP_OVERLAY_MOUNT {
+                } else if st.ops[i].typ == SETUP_TMP_OVERLAY_MOUNT {
                     sb_append(
                         &mut sb,
                         format!(
@@ -1350,12 +1373,12 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 }
 
                 sb_append(&mut sb, b"lowerdir=/oldroot");
-                while !(*op).next.is_null() && (*(*op).next).typ == SETUP_OVERLAY_SRC {
-                    op = (*op).next;
+                while i + 1 < st.ops.len() && st.ops[i + 1].typ == SETUP_OVERLAY_SRC {
+                    i += 1;
                     if multi_src {
                         sb_append(&mut sb, b":/oldroot");
                     }
-                    sb_append_escape_for_mount_options(&mut sb, cstr((*op).source).to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
                     multi_src = true;
                 }
 
@@ -1394,7 +1417,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 let mut failing_path: Option<CString> = None;
 
                 let bind_result = bind_mount(
-                    proc_fd,
+                    st.proc_fd,
                     None,
                     dest,
                     BindOptions::READONLY,
@@ -1418,11 +1441,11 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                if unshare_pid || opt_pidns_fd != -1 {
+                if unshare_pid || st.opt_pidns_fd != -1 {
                     // Our own procfs
                     if libc::mount(
                         c"proc".as_ptr(),
@@ -1440,6 +1463,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 } else {
                     // Use system procfs, as we share pid namespace anyway
                     setup_op_bind_mount(
+                        st,
                         BindOptions::empty(),
                         c"oldroot/proc".as_ptr(),
                         dest.as_ptr(),
@@ -1462,7 +1486,12 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                         die_with_error(&format!("Can't access {}", subdir.to_string_lossy()));
                     }
 
-                    setup_op_bind_mount(BindOptions::READONLY, subdir.as_ptr(), subdir.as_ptr());
+                    setup_op_bind_mount(
+                        st,
+                        BindOptions::READONLY,
+                        subdir.as_ptr(),
+                        subdir.as_ptr(),
+                    );
                 }
             }
 
@@ -1471,11 +1500,11 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                setup_op_tmpfs_mount(0o755, 0, dest.as_ptr());
+                setup_op_tmpfs_mount(st, 0o755, 0, dest.as_ptr());
 
                 let devnodes: [&CStr; 6] =
                     [c"null", c"zero", c"full", c"random", c"urandom", c"tty"];
@@ -1485,11 +1514,12 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     if create_file(&node_dest, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "Can't create file {}/{}",
-                            cstr((*op).dest).to_string_lossy(),
+                            cstr(st.ops[i].dest).to_string_lossy(),
                             node.to_string_lossy()
                         ));
                     }
                     setup_op_bind_mount(
+                        st,
                         BindOptions::DEVICES,
                         node_src.as_ptr(),
                         node_dest.as_ptr(),
@@ -1503,7 +1533,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     if libc::symlink(target.as_ptr(), node_dest.as_ptr()) < 0 {
                         die_with_error(&format!(
                             "Can't create symlink {}/{}",
-                            cstr((*op).dest).to_string_lossy(),
+                            cstr(st.ops[i].dest).to_string_lossy(),
                             node.to_string_lossy()
                         ));
                     }
@@ -1537,14 +1567,14 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     if libc::mkdir(shm.as_ptr(), 0o755) == -1 {
                         die_with_error(&format!(
                             "Can't create {}/shm",
-                            cstr((*op).dest).to_string_lossy()
+                            cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
 
                     if libc::mkdir(pts.as_ptr(), 0o755) == -1 {
                         die_with_error(&format!(
                             "Can't create {}/devpts",
-                            cstr((*op).dest).to_string_lossy()
+                            cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
 
@@ -1565,24 +1595,25 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                     if libc::symlink(c"pts/ptmx".as_ptr(), ptmx.as_ptr()) != 0 {
                         die_with_error(&format!(
                             "Can't make symlink at {}/ptmx",
-                            cstr((*op).dest).to_string_lossy()
+                            cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
                 }
 
                 // If stdout is a tty, create a /dev/console pointing to it.
-                if !host_tty_dev.is_null() && *host_tty_dev != 0 {
-                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(cstr(host_tty_dev)));
+                if !st.host_tty_dev.is_null() && *st.host_tty_dev != 0 {
+                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(cstr(st.host_tty_dev)));
                     let dest_console = strconcat(Some(dest), Some(c"/console"));
 
                     if create_file(&dest_console, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "creating {}/console",
-                            cstr((*op).dest).to_string_lossy()
+                            cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
 
                     setup_op_bind_mount(
+                        st,
                         BindOptions::DEVICES,
                         src_tty_dev.as_ptr(),
                         dest_console.as_ptr(),
@@ -1592,17 +1623,17 @@ unsafe fn setup_newroot(unshare_pid: bool) {
 
             SETUP_MOUNT_TMPFS => {
                 let dest = dest.as_ref().unwrap();
-                assert!((*op).perms >= 0);
-                assert!((*op).perms <= 0o7777);
+                assert!(st.ops[i].perms >= 0);
+                assert!(st.ops[i].perms <= 0o7777);
 
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                setup_op_tmpfs_mount((*op).perms as u32, (*op).size, dest.as_ptr());
+                setup_op_tmpfs_mount(st, st.ops[i].perms as u32, st.ops[i].size, dest.as_ptr());
             }
 
             SETUP_MOUNT_MQUEUE => {
@@ -1610,7 +1641,7 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
@@ -1631,56 +1662,56 @@ unsafe fn setup_newroot(unshare_pid: bool) {
 
             SETUP_MAKE_DIR => {
                 let dest = dest.as_ref().unwrap();
-                assert!((*op).perms >= 0);
-                assert!((*op).perms <= 0o7777);
+                assert!(st.ops[i].perms >= 0);
+                assert!(st.ops[i].perms <= 0o7777);
 
-                if ensure_dir(dest, (*op).perms as libc::mode_t) != 0 {
+                if ensure_dir(dest, st.ops[i].perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
             }
 
             SETUP_CHMOD => {
-                assert!(!(*op).dest.is_null());
+                assert!(!st.ops[i].dest.is_null());
                 // We used NO_CREATE_DEST so we have to use get_newroot_path().
                 assert!(dest.is_none());
-                let d = get_newroot_path(cstr((*op).dest));
-                assert!((*op).perms >= 0);
-                assert!((*op).perms <= 0o7777);
+                let d = get_newroot_path(cstr(st.ops[i].dest));
+                assert!(st.ops[i].perms >= 0);
+                assert!(st.ops[i].perms <= 0o7777);
 
-                if libc::chmod(d.as_ptr(), (*op).perms as libc::mode_t) != 0 {
+                if libc::chmod(d.as_ptr(), st.ops[i].perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
                         "Can't chmod {} {}",
-                        octal_hash((*op).perms as u32),
-                        cstr((*op).dest).to_string_lossy()
+                        octal_hash(st.ops[i].perms as u32),
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
             }
 
             SETUP_MAKE_FILE => {
                 let dest = dest.as_ref().unwrap();
-                assert!((*op).perms >= 0);
-                assert!((*op).perms <= 0o7777);
+                assert!(st.ops[i].perms >= 0);
+                assert!(st.ops[i].perms <= 0o7777);
 
-                let dest_fd = libc::creat(dest.as_ptr(), (*op).perms as libc::mode_t);
+                let dest_fd = libc::creat(dest.as_ptr(), st.ops[i].perms as libc::mode_t);
                 if dest_fd == -1 {
                     die_with_error(&format!(
                         "Can't create file {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                if copy_file_data((*op).fd, dest_fd) != 0 {
+                if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
                     die_with_error(&format!(
                         "Can't write data to file {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                libc::close((*op).fd);
-                (*op).fd = -1;
+                libc::close(st.ops[i].fd);
+                st.ops[i].fd = -1;
                 libc::close(dest_fd);
             }
 
@@ -1688,45 +1719,46 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                 let dest = dest.as_ref().unwrap();
                 let mut tempfile = *b"/bindfileXXXXXX\0";
 
-                assert!((*op).perms >= 0);
-                assert!((*op).perms <= 0o7777);
+                assert!(st.ops[i].perms >= 0);
+                assert!(st.ops[i].perms <= 0o7777);
 
                 let dest_fd = libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char);
                 if dest_fd == -1 {
                     die_with_error(&format!(
                         "Can't create tmpfile for {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                if libc::fchmod(dest_fd, (*op).perms as libc::mode_t) != 0 {
+                if libc::fchmod(dest_fd, st.ops[i].perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
                         "Can't set mode {} on file to be used for {}",
-                        octal_hash((*op).perms as u32),
-                        cstr((*op).dest).to_string_lossy()
+                        octal_hash(st.ops[i].perms as u32),
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                if copy_file_data((*op).fd, dest_fd) != 0 {
+                if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
                     die_with_error(&format!(
                         "Can't write data to file {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
-                libc::close((*op).fd);
-                (*op).fd = -1;
+                libc::close(st.ops[i].fd);
+                st.ops[i].fd = -1;
                 libc::close(dest_fd);
 
                 if ensure_file(dest, 0o444) != 0 {
                     die_with_error(&format!(
                         "Can't create file at {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
 
                 setup_op_bind_mount(
-                    if (*op).typ == SETUP_MAKE_RO_BIND_FILE {
+                    st,
+                    if st.ops[i].typ == SETUP_MAKE_RO_BIND_FILE {
                         BindOptions::READONLY
                     } else {
                         BindOptions::empty()
@@ -1740,9 +1772,9 @@ unsafe fn setup_newroot(unshare_pid: bool) {
             }
 
             SETUP_MAKE_SYMLINK => {
-                assert!(!(*op).source.is_null()); // guaranteed by the constructor
+                assert!(!st.ops[i].source.is_null()); // guaranteed by the constructor
                 let dest = dest.as_ref().unwrap();
-                if libc::symlink((*op).source, dest.as_ptr()) != 0 {
+                if libc::symlink(st.ops[i].source, dest.as_ptr()) != 0 {
                     if errno() == libc::EEXIST {
                         let existing = readlink_malloc(dest);
                         let existing = match existing {
@@ -1750,87 +1782,87 @@ unsafe fn setup_newroot(unshare_pid: bool) {
                                 if errno() == libc::EINVAL {
                                     die(&format!(
                                         "Can't make symlink at {}: destination exists and is not a symlink",
-                                        cstr((*op).dest).to_string_lossy()
+                                        cstr(st.ops[i].dest).to_string_lossy()
                                     ));
                                 } else {
                                     die_with_error(&format!(
                                         "Can't make symlink at {}: destination exists, and cannot read symlink target",
-                                        cstr((*op).dest).to_string_lossy()
+                                        cstr(st.ops[i].dest).to_string_lossy()
                                     ));
                                 }
                             }
                             Some(e) => e,
                         };
 
-                        if existing.as_bytes() == cstr((*op).source).to_bytes() {
-                            op = (*op).next;
+                        if existing.as_bytes() == cstr(st.ops[i].source).to_bytes() {
+                            i += 1;
                             continue;
                         }
 
                         die(&format!(
                             "Can't make symlink at {}: existing destination is {}",
-                            cstr((*op).dest).to_string_lossy(),
+                            cstr(st.ops[i].dest).to_string_lossy(),
                             existing.to_string_lossy()
                         ));
                     }
                     die_with_error(&format!(
                         "Can't make symlink at {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
             }
 
             SETUP_SET_HOSTNAME => {
-                assert!(!(*op).dest.is_null()); // guaranteed by the constructor
-                if (*op).dest.is_null() {
+                assert!(!st.ops[i].dest.is_null()); // guaranteed by the constructor
+                if st.ops[i].dest.is_null() {
                     die("Hostname argument is NULL");
                 }
-                if libc::sethostname((*op).dest, libc::strlen((*op).dest)) != 0 {
+                if libc::sethostname(st.ops[i].dest, libc::strlen(st.ops[i].dest)) != 0 {
                     die_with_error(&format!(
                         "Can't set hostname to {}",
-                        cstr((*op).dest).to_string_lossy()
+                        cstr(st.ops[i].dest).to_string_lossy()
                     ));
                 }
             }
 
             SETUP_OVERLAY_SRC => {
                 // handled by SETUP_OVERLAY_MOUNT
-                die(&format!("Unexpected type {}", (*op).typ as c_int));
+                die(&format!("Unexpected type {}", st.ops[i].typ as c_int));
             }
         }
 
-        op = (*op).next;
+        i += 1;
     }
 }
 
-// Do not leak file descriptors already used by setup_newroot()
+// Do not leak file descriptors already used by setup_newroot(st, )
 // [spec:bubblewrap:def:bubblewrap.close-ops-fd-fn]
 // [spec:bubblewrap:sem:bubblewrap.close-ops-fd-fn]
-unsafe fn close_ops_fd() {
-    let mut op = ops;
-    while !op.is_null() {
-        if (*op).fd != -1 {
-            libc::close((*op).fd);
-            (*op).fd = -1;
+unsafe fn close_ops_fd(st: &mut State) {
+    let mut i = 0usize;
+    while i < st.ops.len() {
+        if st.ops[i].fd != -1 {
+            libc::close(st.ops[i].fd);
+            st.ops[i].fd = -1;
         }
-        op = (*op).next;
+        i += 1;
     }
 }
 
 // We need to resolve relative symlinks in the sandbox before we chroot.
 // [spec:bubblewrap:def:bubblewrap.resolve-symlinks-in-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.resolve-symlinks-in-ops-fn]
-unsafe fn resolve_symlinks_in_ops() {
-    let mut op = ops;
-    while !op.is_null() {
-        match (*op).typ {
+unsafe fn resolve_symlinks_in_ops(st: &mut State) {
+    let mut i = 0usize;
+    while i < st.ops.len() {
+        match st.ops[i].typ {
             SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT | SETUP_OVERLAY_SRC
             | SETUP_OVERLAY_MOUNT => {
-                let old_source = (*op).source;
-                (*op).source = libc::realpath(old_source, ptr::null_mut());
-                if (*op).source.is_null() {
-                    if (*op).flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
-                        (*op).source = old_source;
+                let old_source = st.ops[i].source;
+                st.ops[i].source = libc::realpath(old_source, ptr::null_mut());
+                if st.ops[i].source.is_null() {
+                    if st.ops[i].flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                        st.ops[i].source = old_source;
                     } else {
                         die_with_error(&format!(
                             "Can't find source path {}",
@@ -1841,7 +1873,7 @@ unsafe fn resolve_symlinks_in_ops() {
             }
             _ => {}
         }
-        op = (*op).next;
+        i += 1;
     }
 }
 
@@ -1866,15 +1898,15 @@ fn warn_only_last_option(name: &str) {
 
 // [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
-unsafe fn make_setup_overlay_src_ops(argv: *mut *const c_char) {
+unsafe fn make_setup_overlay_src_ops(st: &mut State, argv: *mut *const c_char) {
     // SETUP_OVERLAY_SRC ops hold data for SETUP_{,TMP_,RO_}OVERLAY_MOUNT ops.
     let mut i = 1;
-    while i <= next_overlay_src_count {
-        let op = setup_op_new(SETUP_OVERLAY_SRC);
-        (*op).source = *argv.offset((1 - 2 * i) as isize);
+    while i <= st.next_overlay_src_count {
+        let op = setup_op_new(st, SETUP_OVERLAY_SRC);
+        st.ops[op].source = *argv.offset((1 - 2 * i) as isize);
         i += 1;
     }
-    next_overlay_src_count = 0;
+    st.next_overlay_src_count = 0;
 }
 
 // Parse an fd/number argument like the C helper pattern; returns None if the
@@ -1889,6 +1921,7 @@ unsafe fn strtol_full(s: *const c_char, base: c_int) -> (libc::c_long, bool) {
 // [spec:bubblewrap:def:bubblewrap.parse-args-recurse-fn]
 // [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn]
 unsafe fn parse_args_recurse(
+    st: &mut State,
     argcp: *mut c_int,
     argvp: *mut *mut *const c_char,
     in_file: bool,
@@ -1908,7 +1941,7 @@ unsafe fn parse_args_recurse(
         let a = cstr(arg);
 
         if a == c"--help" {
-            usage(EXIT_SUCCESS, true);
+            usage(st, EXIT_SUCCESS, true);
         } else if a == c"--version" {
             print_version_and_exit();
         } else if a == c"--args" {
@@ -1929,7 +1962,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            // opt_args_data is a recursive argv array we must keep allocated
+            // st.opt_args_data is a recursive argv array we must keep allocated
             // until exit time.
             let data = load_file_data(the_fd);
             let data = match data {
@@ -1937,11 +1970,10 @@ unsafe fn parse_args_recurse(
                 None => die_with_error("Can't read --args data"),
             };
             let data_len = data.len() - 1;
-            let leaked: &'static mut [u8] = Vec::leak(data);
-            opt_args_data = leaked.as_mut_ptr() as *mut c_char;
+            st.opt_args_data = Vec::leak(data).as_mut_ptr() as *mut c_char;
             libc::close(the_fd);
 
-            let data_start = opt_args_data;
+            let data_start = st.opt_args_data;
             let data_end = data_start.add(data_len);
             let mut data_argc = 0;
 
@@ -1981,6 +2013,7 @@ unsafe fn parse_args_recurse(
             let mut data_argv_copy = data_argv.as_ptr() as *mut *const c_char;
             let mut data_argc_mut = data_argc;
             parse_args_recurse(
+                st,
                 &mut data_argc_mut,
                 &mut data_argv_copy,
                 true,
@@ -1995,11 +2028,11 @@ unsafe fn parse_args_recurse(
                 die("--argv0 takes one argument");
             }
 
-            if !opt_argv0.is_null() {
+            if !st.opt_argv0.is_null() {
                 die("--argv0 used multiple times");
             }
 
-            opt_argv0 = *argv.offset(1);
+            st.opt_argv0 = *argv.offset(1);
             argv = argv.add(1);
             argc -= 1;
         } else if a == c"--level-prefix" {
@@ -2007,53 +2040,53 @@ unsafe fn parse_args_recurse(
         } else if a == c"--unshare-all" {
             // Keep in order with the older (legacy) --unshare arguments; use the
             // --try variants of user and cgroup.
-            opt_unshare_user_try = true;
-            opt_unshare_ipc = true;
-            opt_unshare_pid = true;
-            opt_unshare_uts = true;
-            opt_unshare_cgroup_try = true;
-            opt_unshare_net = true;
+            st.opt_unshare_user_try = true;
+            st.opt_unshare_ipc = true;
+            st.opt_unshare_pid = true;
+            st.opt_unshare_uts = true;
+            st.opt_unshare_cgroup_try = true;
+            st.opt_unshare_net = true;
         } else if a == c"--unshare-user" {
-            opt_unshare_user = true;
+            st.opt_unshare_user = true;
         } else if a == c"--unshare-user-try" {
-            opt_unshare_user_try = true;
+            st.opt_unshare_user_try = true;
         } else if a == c"--unshare-ipc" {
-            opt_unshare_ipc = true;
+            st.opt_unshare_ipc = true;
         } else if a == c"--unshare-pid" {
-            opt_unshare_pid = true;
+            st.opt_unshare_pid = true;
         } else if a == c"--unshare-net" {
-            opt_unshare_net = true;
+            st.opt_unshare_net = true;
         } else if a == c"--unshare-uts" {
-            opt_unshare_uts = true;
+            st.opt_unshare_uts = true;
         } else if a == c"--unshare-cgroup" {
-            opt_unshare_cgroup = true;
+            st.opt_unshare_cgroup = true;
         } else if a == c"--unshare-cgroup-try" {
-            opt_unshare_cgroup_try = true;
+            st.opt_unshare_cgroup_try = true;
         } else if a == c"--share-net" {
-            opt_unshare_net = false;
+            st.opt_unshare_net = false;
         } else if a == c"--chdir" {
             if argc < 2 {
                 die("--chdir takes one argument");
             }
 
-            if !opt_chdir_path.is_null() {
+            if !st.opt_chdir_path.is_null() {
                 warn_only_last_option("--chdir");
             }
 
-            opt_chdir_path = *argv.offset(1);
+            st.opt_chdir_path = *argv.offset(1);
             argv = argv.add(1);
             argc -= 1;
         } else if a == c"--disable-userns" {
-            opt_disable_userns = true;
+            st.opt_disable_userns = true;
         } else if a == c"--assert-userns-disabled" {
-            opt_assert_userns_disabled = true;
+            st.opt_assert_userns_disabled = true;
         } else if a == c"--remount-ro" {
             if argc < 2 {
                 die("--remount-ro takes one argument");
             }
 
-            let op = setup_op_new(SETUP_REMOUNT_RO_NO_RECURSIVE);
-            (*op).dest = *argv.offset(1);
+            let op = setup_op_new(st, SETUP_REMOUNT_RO_NO_RECURSIVE);
+            st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
             argc -= 1;
@@ -2062,11 +2095,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(SETUP_BIND_MOUNT);
-            (*op).source = *argv.offset(1);
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_BIND_MOUNT);
+            st.ops[op].source = *argv.offset(1);
+            st.ops[op].dest = *argv.offset(2);
             if a == c"--bind-try" {
-                (*op).flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2076,11 +2109,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(SETUP_RO_BIND_MOUNT);
-            (*op).source = *argv.offset(1);
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_RO_BIND_MOUNT);
+            st.ops[op].source = *argv.offset(1);
+            st.ops[op].dest = *argv.offset(2);
             if a == c"--ro-bind-try" {
-                (*op).flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2090,11 +2123,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(SETUP_DEV_BIND_MOUNT);
-            (*op).source = *argv.offset(1);
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_DEV_BIND_MOUNT);
+            st.ops[op].source = *argv.offset(1);
+            st.ops[op].dest = *argv.offset(2);
             if a == c"--dev-bind-try" {
-                (*op).flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2114,18 +2147,18 @@ unsafe fn parse_args_recurse(
             }
 
             let op = if a == c"--ro-bind-fd" {
-                setup_op_new(SETUP_RO_BIND_MOUNT)
+                setup_op_new(st, SETUP_RO_BIND_MOUNT)
             } else {
-                setup_op_new(SETUP_BIND_MOUNT)
+                setup_op_new(st, SETUP_BIND_MOUNT)
             };
-            (*op).source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
-            (*op).fd = src_fd;
-            (*op).dest = *argv.offset(2);
+            st.ops[op].source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
+            st.ops[op].fd = src_fd;
+            st.ops[op].dest = *argv.offset(2);
 
             argv = argv.add(2);
             argc -= 2;
         } else if a == c"--overlay-src" {
-            next_overlay_src_count += 1;
+            st.next_overlay_src_count += 1;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2134,16 +2167,16 @@ unsafe fn parse_args_recurse(
                 die("--overlay takes three arguments");
             }
 
-            if next_overlay_src_count < 1 {
+            if st.next_overlay_src_count < 1 {
                 die("--overlay requires at least one --overlay-src");
             }
 
-            let op = setup_op_new(SETUP_OVERLAY_MOUNT);
-            (*op).source = *argv.offset(1);
-            let workdir_op = setup_op_new(SETUP_OVERLAY_SRC);
-            (*workdir_op).source = *argv.offset(2);
-            (*op).dest = *argv.offset(3);
-            make_setup_overlay_src_ops(argv);
+            let op = setup_op_new(st, SETUP_OVERLAY_MOUNT);
+            st.ops[op].source = *argv.offset(1);
+            let workdir_op = setup_op_new(st, SETUP_OVERLAY_SRC);
+            st.ops[workdir_op].source = *argv.offset(2);
+            st.ops[op].dest = *argv.offset(3);
+            make_setup_overlay_src_ops(st, argv);
 
             argv = argv.add(3);
             argc -= 3;
@@ -2152,14 +2185,14 @@ unsafe fn parse_args_recurse(
                 die("--tmp-overlay takes an argument");
             }
 
-            if next_overlay_src_count < 1 {
+            if st.next_overlay_src_count < 1 {
                 die("--tmp-overlay requires at least one --overlay-src");
             }
 
-            let op = setup_op_new(SETUP_TMP_OVERLAY_MOUNT);
-            (*op).dest = *argv.offset(1);
-            make_setup_overlay_src_ops(argv);
-            opt_tmp_overlay_count += 1;
+            let op = setup_op_new(st, SETUP_TMP_OVERLAY_MOUNT);
+            st.ops[op].dest = *argv.offset(1);
+            make_setup_overlay_src_ops(st, argv);
+            st.opt_tmp_overlay_count += 1;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2168,13 +2201,13 @@ unsafe fn parse_args_recurse(
                 die("--ro-overlay takes an argument");
             }
 
-            if next_overlay_src_count < 2 {
+            if st.next_overlay_src_count < 2 {
                 die("--ro-overlay requires at least two --overlay-src");
             }
 
-            let op = setup_op_new(SETUP_RO_OVERLAY_MOUNT);
-            (*op).dest = *argv.offset(1);
-            make_setup_overlay_src_ops(argv);
+            let op = setup_op_new(st, SETUP_RO_OVERLAY_MOUNT);
+            st.ops[op].dest = *argv.offset(1);
+            make_setup_overlay_src_ops(st, argv);
 
             argv = argv.add(1);
             argc -= 1;
@@ -2183,8 +2216,8 @@ unsafe fn parse_args_recurse(
                 die("--proc takes an argument");
             }
 
-            let op = setup_op_new(SETUP_MOUNT_PROC);
-            (*op).dest = *argv.offset(1);
+            let op = setup_op_new(st, SETUP_MOUNT_PROC);
+            st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
             argc -= 1;
@@ -2193,12 +2226,12 @@ unsafe fn parse_args_recurse(
                 die("--exec-label takes an argument");
             }
 
-            if !opt_exec_label.is_null() {
+            if !st.opt_exec_label.is_null() {
                 warn_only_last_option("--exec-label");
             }
 
-            opt_exec_label = *argv.offset(1);
-            utils::die_unless_label_valid(cstr(opt_exec_label));
+            st.opt_exec_label = *argv.offset(1);
+            utils::die_unless_label_valid(cstr(st.opt_exec_label));
 
             argv = argv.add(1);
             argc -= 1;
@@ -2207,13 +2240,13 @@ unsafe fn parse_args_recurse(
                 die("--file-label takes an argument");
             }
 
-            if !opt_file_label.is_null() {
+            if !st.opt_file_label.is_null() {
                 warn_only_last_option("--file-label");
             }
 
-            opt_file_label = *argv.offset(1);
-            utils::die_unless_label_valid(cstr(opt_file_label));
-            if utils::label_create_file(Some(cstr(opt_file_label))) != 0 {
+            st.opt_file_label = *argv.offset(1);
+            utils::die_unless_label_valid(cstr(st.opt_file_label));
+            if utils::label_create_file(Some(cstr(st.opt_file_label))) != 0 {
                 die_with_error("--file-label setup failed");
             }
 
@@ -2224,9 +2257,9 @@ unsafe fn parse_args_recurse(
                 die("--dev takes an argument");
             }
 
-            let op = setup_op_new(SETUP_MOUNT_DEV);
-            (*op).dest = *argv.offset(1);
-            opt_needs_devpts = true;
+            let op = setup_op_new(st, SETUP_MOUNT_DEV);
+            st.ops[op].dest = *argv.offset(1);
+            st.opt_needs_devpts = true;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2235,22 +2268,22 @@ unsafe fn parse_args_recurse(
                 die("--tmpfs takes an argument");
             }
 
-            let op = setup_op_new(SETUP_MOUNT_TMPFS);
-            (*op).dest = *argv.offset(1);
+            let op = setup_op_new(st, SETUP_MOUNT_TMPFS);
+            st.ops[op].dest = *argv.offset(1);
 
             // We historically hard-coded the mode of a tmpfs as 0755.
-            if next_perms >= 0 {
-                (*op).perms = next_perms;
+            if st.next_perms >= 0 {
+                st.ops[op].perms = st.next_perms;
             } else {
-                (*op).perms = 0o755;
+                st.ops[op].perms = 0o755;
             }
 
-            next_perms = -1;
+            st.next_perms = -1;
 
-            // If unset, next_size_arg is zero, which yields the default size.
-            (*op).size = next_size_arg;
+            // If unset, st.next_size_arg is zero, which yields the default size.
+            st.ops[op].size = st.next_size_arg;
 
-            next_size_arg = 0;
+            st.next_size_arg = 0;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2259,8 +2292,8 @@ unsafe fn parse_args_recurse(
                 die("--mqueue takes an argument");
             }
 
-            let op = setup_op_new(SETUP_MOUNT_MQUEUE);
-            (*op).dest = *argv.offset(1);
+            let op = setup_op_new(st, SETUP_MOUNT_MQUEUE);
+            st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
             argc -= 1;
@@ -2269,17 +2302,17 @@ unsafe fn parse_args_recurse(
                 die("--dir takes an argument");
             }
 
-            let op = setup_op_new(SETUP_MAKE_DIR);
-            (*op).dest = *argv.offset(1);
+            let op = setup_op_new(st, SETUP_MAKE_DIR);
+            st.ops[op].dest = *argv.offset(1);
 
             // We historically hard-coded the mode of a --dir as 0755.
-            if next_perms >= 0 {
-                (*op).perms = next_perms;
+            if st.next_perms >= 0 {
+                st.ops[op].perms = st.next_perms;
             } else {
-                (*op).perms = 0o755;
+                st.ops[op].perms = 0o755;
             }
 
-            next_perms = -1;
+            st.next_perms = -1;
             argv = argv.add(1);
             argc -= 1;
         } else if a == c"--file" {
@@ -2296,18 +2329,18 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(SETUP_MAKE_FILE);
-            (*op).fd = file_fd;
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_MAKE_FILE);
+            st.ops[op].fd = file_fd;
+            st.ops[op].dest = *argv.offset(2);
 
             // We historically hard-coded the mode of a --file as 0666.
-            if next_perms >= 0 {
-                (*op).perms = next_perms;
+            if st.next_perms >= 0 {
+                st.ops[op].perms = st.next_perms;
             } else {
-                (*op).perms = 0o666;
+                st.ops[op].perms = 0o666;
             }
 
-            next_perms = -1;
+            st.next_perms = -1;
             argv = argv.add(2);
             argc -= 2;
         } else if a == c"--bind-data" {
@@ -2324,18 +2357,18 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(SETUP_MAKE_BIND_FILE);
-            (*op).fd = file_fd;
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_MAKE_BIND_FILE);
+            st.ops[op].fd = file_fd;
+            st.ops[op].dest = *argv.offset(2);
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
-            if next_perms >= 0 {
-                (*op).perms = next_perms;
+            if st.next_perms >= 0 {
+                st.ops[op].perms = st.next_perms;
             } else {
-                (*op).perms = 0o600;
+                st.ops[op].perms = 0o600;
             }
 
-            next_perms = -1;
+            st.next_perms = -1;
             argv = argv.add(2);
             argc -= 2;
         } else if a == c"--ro-bind-data" {
@@ -2352,17 +2385,17 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(SETUP_MAKE_RO_BIND_FILE);
-            (*op).fd = file_fd;
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_MAKE_RO_BIND_FILE);
+            st.ops[op].fd = file_fd;
+            st.ops[op].dest = *argv.offset(2);
 
-            if next_perms >= 0 {
-                (*op).perms = next_perms;
+            if st.next_perms >= 0 {
+                st.ops[op].perms = st.next_perms;
             } else {
-                (*op).perms = 0o600;
+                st.ops[op].perms = 0o600;
             }
 
-            next_perms = -1;
+            st.next_perms = -1;
             argv = argv.add(2);
             argc -= 2;
         } else if a == c"--symlink" {
@@ -2370,9 +2403,9 @@ unsafe fn parse_args_recurse(
                 die("--symlink takes two arguments");
             }
 
-            let op = setup_op_new(SETUP_MAKE_SYMLINK);
-            (*op).source = *argv.offset(1);
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_MAKE_SYMLINK);
+            st.ops[op].source = *argv.offset(1);
+            st.ops[op].dest = *argv.offset(2);
 
             argv = argv.add(2);
             argc -= 2;
@@ -2381,7 +2414,7 @@ unsafe fn parse_args_recurse(
                 die("--lock-file takes an argument");
             }
 
-            lock_file_new(*argv.offset(1));
+            lock_file_new(st, *argv.offset(1));
 
             argv = argv.add(1);
             argc -= 1;
@@ -2390,7 +2423,7 @@ unsafe fn parse_args_recurse(
                 die("--sync-fd takes an argument");
             }
 
-            if opt_sync_fd != -1 {
+            if st.opt_sync_fd != -1 {
                 warn_only_last_option("--sync-fd");
             }
 
@@ -2403,7 +2436,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_sync_fd = the_fd;
+            st.opt_sync_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2412,7 +2445,7 @@ unsafe fn parse_args_recurse(
                 die("--block-fd takes an argument");
             }
 
-            if opt_block_fd != -1 {
+            if st.opt_block_fd != -1 {
                 warn_only_last_option("--block-fd");
             }
 
@@ -2425,7 +2458,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_block_fd = the_fd;
+            st.opt_block_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2434,7 +2467,7 @@ unsafe fn parse_args_recurse(
                 die("--userns-block-fd takes an argument");
             }
 
-            if opt_userns_block_fd != -1 {
+            if st.opt_userns_block_fd != -1 {
                 warn_only_last_option("--userns-block-fd");
             }
 
@@ -2447,7 +2480,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_userns_block_fd = the_fd;
+            st.opt_userns_block_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2456,7 +2489,7 @@ unsafe fn parse_args_recurse(
                 die("--info-fd takes an argument");
             }
 
-            if opt_info_fd != -1 {
+            if st.opt_info_fd != -1 {
                 warn_only_last_option("--info-fd");
             }
 
@@ -2469,7 +2502,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_info_fd = the_fd;
+            st.opt_info_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2478,7 +2511,7 @@ unsafe fn parse_args_recurse(
                 die("--json-status-fd takes an argument");
             }
 
-            if opt_json_status_fd != -1 {
+            if st.opt_json_status_fd != -1 {
                 warn_only_last_option("--json-status-fd");
             }
 
@@ -2491,7 +2524,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_json_status_fd = the_fd;
+            st.opt_json_status_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2500,11 +2533,11 @@ unsafe fn parse_args_recurse(
                 die("--seccomp takes an argument");
             }
 
-            if !seccomp_programs.is_null() {
+            if !st.seccomp_programs.is_empty() {
                 die("--seccomp cannot be combined with --add-seccomp-fd");
             }
 
-            if opt_seccomp_fd != -1 {
+            if st.opt_seccomp_fd != -1 {
                 warn_only_last_option("--seccomp");
             }
 
@@ -2517,7 +2550,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_seccomp_fd = the_fd;
+            st.opt_seccomp_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2526,7 +2559,7 @@ unsafe fn parse_args_recurse(
                 die("--add-seccomp-fd takes an argument");
             }
 
-            if opt_seccomp_fd != -1 {
+            if st.opt_seccomp_fd != -1 {
                 die("--add-seccomp-fd cannot be combined with --seccomp");
             }
 
@@ -2540,7 +2573,7 @@ unsafe fn parse_args_recurse(
             }
 
             // takes ownership of fd
-            seccomp_program_new(&mut the_fd);
+            seccomp_program_new(st, &mut the_fd);
 
             argv = argv.add(1);
             argc -= 1;
@@ -2549,7 +2582,7 @@ unsafe fn parse_args_recurse(
                 die("--userns takes an argument");
             }
 
-            if opt_userns_fd != -1 {
+            if st.opt_userns_fd != -1 {
                 warn_only_last_option("--userns");
             }
 
@@ -2562,7 +2595,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_userns_fd = the_fd;
+            st.opt_userns_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2571,7 +2604,7 @@ unsafe fn parse_args_recurse(
                 die("--userns2 takes an argument");
             }
 
-            if opt_userns2_fd != -1 {
+            if st.opt_userns2_fd != -1 {
                 warn_only_last_option("--userns2");
             }
 
@@ -2584,7 +2617,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_userns2_fd = the_fd;
+            st.opt_userns2_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2593,7 +2626,7 @@ unsafe fn parse_args_recurse(
                 die("--pidns takes an argument");
             }
 
-            if opt_pidns_fd != -1 {
+            if st.opt_pidns_fd != -1 {
                 warn_only_last_option("--pidns");
             }
 
@@ -2606,7 +2639,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_pidns_fd = the_fd;
+            st.opt_pidns_fd = the_fd;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2635,7 +2668,7 @@ unsafe fn parse_args_recurse(
                 die("--uid takes an argument");
             }
 
-            if opt_sandbox_uid != libc::uid_t::MAX {
+            if st.opt_sandbox_uid != libc::uid_t::MAX {
                 warn_only_last_option("--uid");
             }
 
@@ -2648,7 +2681,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_sandbox_uid = the_uid as libc::uid_t;
+            st.opt_sandbox_uid = the_uid as libc::uid_t;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2657,7 +2690,7 @@ unsafe fn parse_args_recurse(
                 die("--gid takes an argument");
             }
 
-            if opt_sandbox_gid != libc::gid_t::MAX {
+            if st.opt_sandbox_gid != libc::gid_t::MAX {
                 warn_only_last_option("--gid");
             }
 
@@ -2670,7 +2703,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            opt_sandbox_gid = the_gid as libc::gid_t;
+            st.opt_sandbox_gid = the_gid as libc::gid_t;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2679,34 +2712,34 @@ unsafe fn parse_args_recurse(
                 die("--hostname takes an argument");
             }
 
-            if !opt_sandbox_hostname.is_null() {
+            if !st.opt_sandbox_hostname.is_null() {
                 warn_only_last_option("--hostname");
             }
 
-            let op = setup_op_new(SETUP_SET_HOSTNAME);
-            (*op).dest = *argv.offset(1);
-            (*op).flags = NO_CREATE_DEST;
+            let op = setup_op_new(st, SETUP_SET_HOSTNAME);
+            st.ops[op].dest = *argv.offset(1);
+            st.ops[op].flags = NO_CREATE_DEST;
 
-            opt_sandbox_hostname = *argv.offset(1);
+            st.opt_sandbox_hostname = *argv.offset(1);
 
             argv = argv.add(1);
             argc -= 1;
         } else if a == c"--new-session" {
-            opt_new_session = true;
+            st.opt_new_session = true;
         } else if a == c"--die-with-parent" {
-            opt_die_with_parent = true;
+            st.opt_die_with_parent = true;
         } else if a == c"--as-pid-1" {
-            opt_as_pid_1 = true;
+            st.opt_as_pid_1 = true;
         } else if a == c"--cap-add" {
             if argc < 2 {
                 die("--cap-add takes an argument");
             }
 
-            opt_cap_add_or_drop_used = true;
+            st.opt_cap_add_or_drop_used = true;
 
             if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
-                requested_caps[0] = 0xFFFFFFFF;
-                requested_caps[1] = 0xFFFFFFFF;
+                st.requested_caps[0] = 0xFFFFFFFF;
+                st.requested_caps[1] = 0xFFFFFFFF;
             } else {
                 let mut cap: c_int = 0;
                 if cap_from_name(*argv.offset(1), &mut cap) < 0 {
@@ -2717,9 +2750,9 @@ unsafe fn parse_args_recurse(
                 }
 
                 if cap < 32 {
-                    requested_caps[0] |= cap_to_mask_0(cap as c_ulong);
+                    st.requested_caps[0] |= cap_to_mask_0(cap as c_ulong);
                 } else {
-                    requested_caps[1] |= cap_to_mask_1(cap as c_ulong);
+                    st.requested_caps[1] |= cap_to_mask_1(cap as c_ulong);
                 }
             }
 
@@ -2730,11 +2763,11 @@ unsafe fn parse_args_recurse(
                 die("--cap-drop takes an argument");
             }
 
-            opt_cap_add_or_drop_used = true;
+            st.opt_cap_add_or_drop_used = true;
 
             if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
-                requested_caps[0] = 0;
-                requested_caps[1] = 0;
+                st.requested_caps[0] = 0;
+                st.requested_caps[1] = 0;
             } else {
                 let mut cap: c_int = 0;
                 if cap_from_name(*argv.offset(1), &mut cap) < 0 {
@@ -2745,9 +2778,9 @@ unsafe fn parse_args_recurse(
                 }
 
                 if cap < 32 {
-                    requested_caps[0] &= !cap_to_mask_0(cap as c_ulong);
+                    st.requested_caps[0] &= !cap_to_mask_0(cap as c_ulong);
                 } else {
-                    requested_caps[1] &= !cap_to_mask_1(cap as c_ulong);
+                    st.requested_caps[1] &= !cap_to_mask_1(cap as c_ulong);
                 }
             }
 
@@ -2758,7 +2791,7 @@ unsafe fn parse_args_recurse(
                 die("--perms takes an argument");
             }
 
-            if next_perms != -1 {
+            if st.next_perms != -1 {
                 die("--perms given twice for the same action");
             }
 
@@ -2769,7 +2802,7 @@ unsafe fn parse_args_recurse(
                 die("--perms takes an octal argument <= 07777");
             }
 
-            next_perms = perms as c_int;
+            st.next_perms = perms as c_int;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2778,7 +2811,7 @@ unsafe fn parse_args_recurse(
                 die("--size takes an argument");
             }
 
-            if next_size_arg != 0 {
+            if st.next_size_arg != 0 {
                 die("--size given twice for the same action");
             }
 
@@ -2803,7 +2836,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            next_size_arg = size as libc::size_t;
+            st.next_size_arg = size as libc::size_t;
 
             argv = argv.add(1);
             argc -= 1;
@@ -2819,15 +2852,15 @@ unsafe fn parse_args_recurse(
                 die("--chmod takes an octal argument <= 07777");
             }
 
-            let op = setup_op_new(SETUP_CHMOD);
-            (*op).flags = NO_CREATE_DEST;
-            (*op).perms = perms as c_int;
-            (*op).dest = *argv.offset(2);
+            let op = setup_op_new(st, SETUP_CHMOD);
+            st.ops[op].flags = NO_CREATE_DEST;
+            st.ops[op].perms = perms as c_int;
+            st.ops[op].dest = *argv.offset(2);
 
             argv = argv.add(2);
             argc -= 2;
         } else if a == c"--not-a-security-boundary" {
-            opt_not_a_security_boundary = true;
+            st.opt_not_a_security_boundary = true;
         } else if a == c"--" {
             argv = argv.add(1);
             argc -= 1;
@@ -2840,17 +2873,17 @@ unsafe fn parse_args_recurse(
 
         // If --perms was set but the current action didn't consume it, --perms
         // wasn't suitable for this action.
-        if is_modifier_option(arg) == 0 && next_perms >= 0 {
+        if is_modifier_option(arg) == 0 && st.next_perms >= 0 {
             die("--perms must be followed by an option that creates a file");
         }
 
         // Similarly for --size.
-        if is_modifier_option(arg) == 0 && next_size_arg != 0 {
+        if is_modifier_option(arg) == 0 && st.next_size_arg != 0 {
             die("--size must be followed by --tmpfs");
         }
 
         // Similarly for --overlay-src.
-        if cstr(arg) != c"--overlay-src" && next_overlay_src_count > 0 {
+        if cstr(arg) != c"--overlay-src" && st.next_overlay_src_count > 0 {
             die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
         }
 
@@ -2864,28 +2897,28 @@ unsafe fn parse_args_recurse(
 
 // [spec:bubblewrap:def:bubblewrap.parse-args-fn]
 // [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
-unsafe fn parse_args(argcp: *mut c_int, argvp: *mut *mut *const c_char) {
+unsafe fn parse_args(st: &mut State, argcp: *mut c_int, argvp: *mut *mut *const c_char) {
     let mut total_parsed_argc = *argcp;
 
-    parse_args_recurse(argcp, argvp, false, &mut total_parsed_argc);
+    parse_args_recurse(st, argcp, argvp, false, &mut total_parsed_argc);
 
-    if next_overlay_src_count > 0 {
+    if st.next_overlay_src_count > 0 {
         die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
     }
 }
 
 // [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]
 // [spec:bubblewrap:sem:bubblewrap.read-overflowids-fn]
-unsafe fn read_overflowids() {
+unsafe fn read_overflowids(st: &mut State) {
     let uid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowuid");
     let uid_data = match uid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
     };
 
-    overflow_uid =
+    st.overflow_uid =
         libc::strtol(uid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::uid_t;
-    if overflow_uid == 0 {
+    if st.overflow_uid == 0 {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
 
@@ -2895,40 +2928,39 @@ unsafe fn read_overflowids() {
         None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
     };
 
-    overflow_gid =
+    st.overflow_gid =
         libc::strtol(gid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::gid_t;
-    if overflow_gid == 0 {
+    if st.overflow_gid == 0 {
         die("Can't parse /proc/sys/kernel/overflowgid");
     }
 }
 
 // [spec:bubblewrap:def:bubblewrap.namespace-ids-read-fn]
 // [spec:bubblewrap:sem:bubblewrap.namespace-ids-read-fn]
-unsafe fn namespace_ids_read(pid: libc::pid_t) {
+unsafe fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     let dir = xasprintf(&format!("{pid}/ns"));
-    let ns_fd = tfr_int(|| libc::openat(proc_fd, dir.as_ptr(), libc::O_PATH));
+    let ns_fd = tfr_int(|| libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH));
 
     if ns_fd < 0 {
         die_with_error(&format!("open /proc/{}/ns failed", dir.to_string_lossy()));
     }
 
-    for info in ns_infos.iter_mut() {
-        let do_unshare = info.do_unshare;
-
+    for idx in 0..st.ns_infos.len() {
         // if we don't unshare this ns, ignore it
-        if !do_unshare.is_null() && !*do_unshare {
+        if st.ns_do_unshare(idx) == Some(false) {
             continue;
         }
 
-        let mut st: libc::stat = mem::zeroed();
-        let r = libc::fstatat(ns_fd, info.name.as_ptr(), &mut st, 0);
+        let name = st.ns_infos[idx].name;
+        let mut stat_buf: libc::stat = mem::zeroed();
+        let r = libc::fstatat(ns_fd, name.as_ptr(), &mut stat_buf, 0);
 
         // if we can't get the information, ignore it
         if r != 0 {
             continue;
         }
 
-        info.id = st.st_ino;
+        st.ns_infos[idx].id = stat_buf.st_ino;
     }
 
     libc::close(ns_fd);
@@ -2936,8 +2968,8 @@ unsafe fn namespace_ids_read(pid: libc::pid_t) {
 
 // [spec:bubblewrap:def:bubblewrap.namespace-ids-write-fn]
 // [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
-unsafe fn namespace_ids_write(fd: c_int, in_json: bool) {
-    for info in ns_infos.iter() {
+unsafe fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
+    for info in st.ns_infos.iter() {
         let nsid = info.id;
 
         // if we don't have the information, we don't write it
@@ -2973,7 +3005,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     let mut i: c_int;
 
-    init_ns_infos();
+    let mut state = State::new();
+    let st = &mut state;
 
     // Handle --version early, before touching privileges.
     if argc == 2 && cstr(*argv.offset(1)) == c"--version" {
@@ -2987,11 +3020,11 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     sa.sa_sigaction = libc::SIG_DFL;
     libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
 
-    real_uid = libc::getuid();
-    real_gid = libc::getgid();
+    st.real_uid = libc::getuid();
+    st.real_gid = libc::getgid();
 
     // Get the (optional) privileges we need
-    acquire_privs();
+    acquire_privs(st);
 
     // Never gain any more privs during exec
     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
@@ -2999,56 +3032,56 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // The initial code runs with high permissions, so take lots of care.
-    read_overflowids();
+    read_overflowids(st);
 
-    argv0 = *argv;
+    st.argv0 = *argv;
 
     if libc::isatty(1) != 0 {
-        host_tty_dev = libc::ttyname(1);
+        st.host_tty_dev = libc::ttyname(1);
     }
 
     argv = argv.add(1);
     argc -= 1;
 
     if argc <= 0 {
-        usage(EXIT_FAILURE, false);
+        usage(st, EXIT_FAILURE, false);
     }
 
-    parse_args(&mut argc, &mut argv);
+    parse_args(st, &mut argc, &mut argv);
 
     // suck the args into a variable to control their lifecycle (leaked already)
-    opt_args_data = ptr::null_mut();
+    st.opt_args_data = ptr::null_mut();
 
-    if opt_userns_block_fd != -1 && !opt_unshare_user {
+    if st.opt_userns_block_fd != -1 && !st.opt_unshare_user {
         die("--userns-block-fd requires --unshare-user");
     }
 
-    if opt_userns_block_fd != -1 && opt_info_fd == -1 {
+    if st.opt_userns_block_fd != -1 && st.opt_info_fd == -1 {
         die("--userns-block-fd requires --info-fd");
     }
 
-    if opt_userns_fd != -1 && opt_unshare_user {
+    if st.opt_userns_fd != -1 && st.opt_unshare_user {
         die("--userns is not compatible with --unshare-user");
     }
 
-    if opt_userns_fd != -1 && opt_unshare_user_try {
+    if st.opt_userns_fd != -1 && st.opt_unshare_user_try {
         die("--userns is not compatible with --unshare-user-try");
     }
 
-    if opt_disable_userns && !opt_unshare_user {
+    if st.opt_disable_userns && !st.opt_unshare_user {
         die("--disable-userns requires --unshare-user");
     }
 
-    if opt_disable_userns && opt_userns_block_fd != -1 {
+    if st.opt_disable_userns && st.opt_userns_block_fd != -1 {
         die("--disable-userns is not compatible with --userns-block-fd");
     }
 
     // We have to do this if we're not root, so let's just DWIM
-    if libc::getuid() != 0 && opt_userns_fd == -1 {
-        opt_unshare_user = true;
+    if libc::getuid() != 0 && st.opt_userns_fd == -1 {
+        st.opt_unshare_user = true;
     }
 
-    if opt_unshare_user_try && libc::stat(c"/proc/self/ns/user".as_ptr(), &mut sbuf) == 0 {
+    if st.opt_unshare_user_try && libc::stat(c"/proc/self/ns/user".as_ptr(), &mut sbuf) == 0 {
         let mut disabled = false;
 
         // RHEL7 has a kernel module parameter that lets you enable user ns
@@ -3083,51 +3116,51 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
 
         if !disabled {
-            opt_unshare_user = true;
+            st.opt_unshare_user = true;
         }
     }
 
     if argc <= 0 {
-        usage(EXIT_FAILURE, false);
+        usage(st, EXIT_FAILURE, false);
     }
 
-    if opt_sandbox_uid == libc::uid_t::MAX {
-        opt_sandbox_uid = real_uid;
+    if st.opt_sandbox_uid == libc::uid_t::MAX {
+        st.opt_sandbox_uid = st.real_uid;
     }
-    if opt_sandbox_gid == libc::gid_t::MAX {
-        opt_sandbox_gid = real_gid;
+    if st.opt_sandbox_gid == libc::gid_t::MAX {
+        st.opt_sandbox_gid = st.real_gid;
     }
 
-    if !opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_uid != real_uid {
+    if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_uid != st.real_uid {
         die("Specifying --uid requires --unshare-user or --userns");
     }
 
-    if !opt_unshare_user && opt_userns_fd == -1 && opt_sandbox_gid != real_gid {
+    if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_gid != st.real_gid {
         die("Specifying --gid requires --unshare-user or --userns");
     }
 
-    if !opt_unshare_uts && !opt_sandbox_hostname.is_null() {
+    if !st.opt_unshare_uts && !st.opt_sandbox_hostname.is_null() {
         die("Specifying --hostname requires --unshare-uts");
     }
 
-    if opt_as_pid_1 && !opt_unshare_pid {
+    if st.opt_as_pid_1 && !st.opt_unshare_pid {
         die("Specifying --as-pid-1 requires --unshare-pid");
     }
 
-    if opt_as_pid_1 && !lock_files.is_null() {
+    if st.opt_as_pid_1 && !st.lock_files.is_empty() {
         die("Specifying --as-pid-1 and --lock-file is not permitted");
     }
 
     // Keep an fd to /proc open for the pivot_root dance, etc.
-    proc_fd = tfr_int(|| libc::open(c"/proc".as_ptr(), libc::O_PATH));
-    if proc_fd == -1 {
+    st.proc_fd = tfr_int(|| libc::open(c"/proc".as_ptr(), libc::O_PATH));
+    if st.proc_fd == -1 {
         die_with_error("Can't open /proc");
     }
 
     // We need *some* mountpoint where we can mount the root tmpfs.
     let base_path: *const c_char = c"/tmp".as_ptr();
 
-    if opt_unshare_pid && !opt_as_pid_1 {
+    if st.opt_unshare_pid && !st.opt_as_pid_1 {
         event_fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
         if event_fd == -1 {
             die_with_error("eventfd()");
@@ -3138,22 +3171,22 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     block_sigchild();
 
     clone_flags = (libc::SIGCHLD | libc::CLONE_NEWNS) as c_int;
-    if opt_unshare_user {
+    if st.opt_unshare_user {
         clone_flags |= libc::CLONE_NEWUSER;
     }
-    if opt_unshare_pid && opt_pidns_fd == -1 {
+    if st.opt_unshare_pid && st.opt_pidns_fd == -1 {
         clone_flags |= libc::CLONE_NEWPID;
     }
-    if opt_unshare_net {
+    if st.opt_unshare_net {
         clone_flags |= libc::CLONE_NEWNET;
     }
-    if opt_unshare_ipc {
+    if st.opt_unshare_ipc {
         clone_flags |= libc::CLONE_NEWIPC;
     }
-    if opt_unshare_uts {
+    if st.opt_unshare_uts {
         clone_flags |= libc::CLONE_NEWUTS;
     }
-    if opt_unshare_cgroup {
+    if st.opt_unshare_cgroup {
         if libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) != 0 {
             if errno() == libc::ENOENT {
                 die("Cannot create new cgroup namespace because the kernel does not support it");
@@ -3163,9 +3196,9 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
         clone_flags |= libc::CLONE_NEWCGROUP;
     }
-    if opt_unshare_cgroup_try {
-        opt_unshare_cgroup = libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) == 0;
-        if opt_unshare_cgroup {
+    if st.opt_unshare_cgroup_try {
+        st.opt_unshare_cgroup = libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) == 0;
+        if st.opt_unshare_cgroup {
             clone_flags |= libc::CLONE_NEWCGROUP;
         }
     }
@@ -3176,7 +3209,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // Track whether pre-exec setup finished if we're reporting process exit
-    if opt_json_status_fd != -1 {
+    if st.opt_json_status_fd != -1 {
         let ret = libc::pipe2(setup_finished_pipe.as_mut_ptr(), libc::O_CLOEXEC);
         if ret == -1 {
             die_with_error("pipe2()");
@@ -3184,7 +3217,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // Switch to the custom user ns before the clone.
-    if opt_userns_fd != -1 && libc::setns(opt_userns_fd, libc::CLONE_NEWUSER) != 0 {
+    if st.opt_userns_fd != -1 && libc::setns(st.opt_userns_fd, libc::CLONE_NEWUSER) != 0 {
         if errno() == libc::EINVAL {
             die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
         }
@@ -3192,7 +3225,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // Set up code to pass the real pid down through intermediate pids.
-    if opt_pidns_fd != -1 {
+    if st.opt_pidns_fd != -1 {
         // Mark us as a subreaper, so we can get exit status from grandchildren.
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
         create_pid_socketpair(&mut intermediate_pids_sockets);
@@ -3200,7 +3233,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     let pid_raw = raw_clone(clone_flags as libc::c_ulong, ptr::null_mut());
     if pid_raw == -1 {
-        if opt_unshare_user {
+        if st.opt_unshare_user {
             if errno() == libc::EINVAL {
                 die("Creating new namespace failed, likely because the kernel does not support user namespaces.");
             } else if errno() == libc::EPERM {
@@ -3216,8 +3249,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
     let pid = pid_raw;
 
-    ns_uid = opt_sandbox_uid;
-    ns_gid = opt_sandbox_gid;
+    ns_uid = st.opt_sandbox_uid;
+    ns_gid = st.opt_sandbox_gid;
 
     if pid != 0 {
         // Parent, outside sandbox, privileged (initially)
@@ -3230,36 +3263,37 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
 
         // Discover namespace ids before we drop privileges
-        namespace_ids_read(pid);
+        namespace_ids_read(st, pid);
 
-        if opt_userns2_fd != -1 && libc::setns(opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
+        if st.opt_userns2_fd != -1 && libc::setns(st.opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
             die_with_error("Setting userns2 failed");
         }
 
         // We don't need any privileges in the launcher, drop them immediately.
-        drop_privs(false);
+        drop_privs(st, false);
 
         // Optionally bind our lifecycle to that of the parent
-        handle_die_with_parent();
+        handle_die_with_parent(st);
 
-        if opt_info_fd != -1 {
+        if st.opt_info_fd != -1 {
             let output = xasprintf(&format!("{{\n    \"child-pid\": {pid}"));
-            dump_info(opt_info_fd, &output, true);
-            namespace_ids_write(opt_info_fd, false);
-            dump_info(opt_info_fd, c"\n}\n", true);
-            libc::close(opt_info_fd);
+            dump_info(st.opt_info_fd, &output, true);
+            namespace_ids_write(st, st.opt_info_fd, false);
+            dump_info(st.opt_info_fd, c"\n}\n", true);
+            libc::close(st.opt_info_fd);
         }
-        if opt_json_status_fd != -1 {
+        if st.opt_json_status_fd != -1 {
             let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
-            dump_info(opt_json_status_fd, &output, true);
-            namespace_ids_write(opt_json_status_fd, true);
-            dump_info(opt_json_status_fd, c" }\n", true);
+            dump_info(st.opt_json_status_fd, &output, true);
+            namespace_ids_write(st, st.opt_json_status_fd, true);
+            dump_info(st.opt_json_status_fd, c" }\n", true);
         }
 
-        if opt_userns_block_fd != -1 {
+        if st.opt_userns_block_fd != -1 {
             let mut b = [0u8; 1];
-            let _ = tfr_ssize(|| libc::read(opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
-            libc::close(opt_userns_block_fd);
+            let _ =
+                tfr_ssize(|| libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            libc::close(st.opt_userns_block_fd);
         }
 
         // Let child run now that the uid maps are set up
@@ -3268,11 +3302,11 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
             tfr_int(|| libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int);
         libc::close(child_wait_fd);
 
-        return monitor_child(event_fd, pid, setup_finished_pipe[0]);
+        return monitor_child(st, event_fd, pid, setup_finished_pipe[0]);
     }
 
-    if opt_pidns_fd != -1 {
-        if libc::setns(opt_pidns_fd, libc::CLONE_NEWPID) != 0 {
+    if st.opt_pidns_fd != -1 {
+        if libc::setns(st.opt_pidns_fd, libc::CLONE_NEWPID) != 0 {
             die_with_error("Setting pidns failed");
         }
 
@@ -3280,7 +3314,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         fork_intermediate_child();
 
         // We might both have --pidns *and* --unshare-pid.
-        if opt_unshare_pid {
+        if st.opt_unshare_pid {
             if libc::unshare(libc::CLONE_NEWPID) != 0 {
                 die_with_error("unshare pid ns");
             }
@@ -3297,12 +3331,12 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     // Child, in sandbox, privileged in the parent or in the user namespace.
 
-    if opt_info_fd != -1 {
-        libc::close(opt_info_fd);
+    if st.opt_info_fd != -1 {
+        libc::close(st.opt_info_fd);
     }
 
-    if opt_json_status_fd != -1 {
-        libc::close(opt_json_status_fd);
+    if st.opt_json_status_fd != -1 {
+        libc::close(st.opt_json_status_fd);
     }
 
     // Wait for the parent to init uid/gid maps and drop caps
@@ -3312,31 +3346,40 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     // At this point we can completely drop root uid, but retain the required
     // permitted caps. This allows full setup as the user uid (e.g. fuse).
-    switch_to_user_with_privs();
+    switch_to_user_with_privs(st);
 
-    if opt_unshare_net {
+    if st.opt_unshare_net {
         loopback_setup(); // Will exit if unsuccessful
     }
 
-    ns_uid = opt_sandbox_uid;
-    ns_gid = opt_sandbox_gid;
-    if opt_unshare_user && opt_userns_block_fd == -1 {
+    ns_uid = st.opt_sandbox_uid;
+    ns_gid = st.opt_sandbox_gid;
+    if st.opt_unshare_user && st.opt_userns_block_fd == -1 {
         // In the unprivileged case we have to write the uid/gid maps in the
         // child, because we have no caps in the parent.
-        if opt_needs_devpts {
+        if st.opt_needs_devpts {
             // We need to first map the real uid/gid to 0, otherwise we can't
             // mount the devpts filesystem because root is not mapped.
             ns_uid = 0;
             ns_gid = 0;
         }
 
-        write_uid_gid_map(ns_uid, real_uid, ns_gid, real_gid, -1, true, false);
+        write_uid_gid_map(
+            st,
+            ns_uid,
+            st.real_uid,
+            ns_gid,
+            st.real_gid,
+            -1,
+            true,
+            false,
+        );
     }
 
     let old_umask: libc::mode_t = libc::umask(0);
 
     // Need to do this before the chroot, but after we're the real uid
-    resolve_symlinks_in_ops();
+    resolve_symlinks_in_ops(st);
 
     // Mark everything as slave, so that we still receive mounts from the real
     // root, but don't propagate mounts to the real root.
@@ -3391,7 +3434,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     i = 0;
-    while i < opt_tmp_overlay_count {
+    while i < st.opt_tmp_overlay_count {
         let dirname = xasprintf(&format!("tmp-overlay-upper-{i}"));
         if libc::mkdir(dirname.as_ptr(), 0o755) != 0 {
             die_with_error("Creating --tmp-overlay upperdir failed");
@@ -3411,9 +3454,10 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         die_with_error("chdir / (base path)");
     }
 
-    setup_newroot(opt_unshare_pid);
+    let unshare_pid = st.opt_unshare_pid;
+    setup_newroot(st, unshare_pid);
 
-    close_ops_fd();
+    close_ops_fd(st);
 
     // The old root better be rprivate or we send unmount events to the parent.
     if libc::mount(
@@ -3457,19 +3501,19 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         libc::close(oldrootfd);
     }
 
-    if opt_userns2_fd != -1 && libc::setns(opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
+    if st.opt_userns2_fd != -1 && libc::setns(st.opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
         die_with_error("Setting userns2 failed");
     }
 
-    if opt_unshare_user
-        && opt_userns_block_fd == -1
-        && (ns_uid != opt_sandbox_uid || ns_gid != opt_sandbox_gid || opt_disable_userns)
+    if st.opt_unshare_user
+        && st.opt_userns_block_fd == -1
+        && (ns_uid != st.opt_sandbox_uid || ns_gid != st.opt_sandbox_gid || st.opt_disable_userns)
     {
         // Here we create a second level userns inside the first one.
-        if opt_disable_userns {
+        if st.opt_disable_userns {
             let sysctl_fd = tfr_int(|| {
                 libc::openat(
-                    proc_fd,
+                    st.proc_fd,
                     c"sys/user/max_user_namespaces".as_ptr(),
                     libc::O_WRONLY,
                 )
@@ -3490,12 +3534,13 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
 
         // We're in a new user namespace, we got back the bounding set, clear it.
-        drop_cap_bounding_set(false);
+        drop_cap_bounding_set(st, false);
 
         write_uid_gid_map(
-            opt_sandbox_uid,
+            st,
+            st.opt_sandbox_uid,
             ns_uid,
-            opt_sandbox_gid,
+            st.opt_sandbox_gid,
             ns_gid,
             -1,
             false,
@@ -3503,7 +3548,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         );
     }
 
-    if opt_disable_userns || opt_assert_userns_disabled {
+    if st.opt_disable_userns || st.opt_assert_userns_disabled {
         // Verify that we can't make a new userns again
         let res = libc::unshare(libc::CLONE_NEWUSER);
 
@@ -3513,31 +3558,33 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // All privileged ops are done now, so drop caps we don't need
-    drop_privs(true);
+    drop_privs(st, true);
 
-    if opt_block_fd != -1 {
+    if st.opt_block_fd != -1 {
         let mut b = [0u8; 1];
-        let _ = tfr_ssize(|| libc::read(opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
-        libc::close(opt_block_fd);
+        let _ = tfr_ssize(|| libc::read(st.opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+        libc::close(st.opt_block_fd);
     }
 
-    if opt_seccomp_fd != -1 {
-        assert!(seccomp_programs.is_null());
+    if st.opt_seccomp_fd != -1 {
+        assert!(st.seccomp_programs.is_empty());
         // takes ownership of fd
-        seccomp_program_new(&mut opt_seccomp_fd);
+        let mut fd = st.opt_seccomp_fd;
+        seccomp_program_new(st, &mut fd);
+        st.opt_seccomp_fd = fd;
     }
 
     libc::umask(old_umask);
 
     new_cwd = c"/".as_ptr();
-    if !opt_chdir_path.is_null() {
-        if libc::chdir(opt_chdir_path) != 0 {
+    if !st.opt_chdir_path.is_null() {
+        if libc::chdir(st.opt_chdir_path) != 0 {
             die_with_error(&format!(
                 "Can't chdir to {}",
-                cstr(opt_chdir_path).to_string_lossy()
+                cstr(st.opt_chdir_path).to_string_lossy()
             ));
         }
-        new_cwd = opt_chdir_path;
+        new_cwd = st.opt_chdir_path;
     } else if libc::chdir(old_cwd) == 0 {
         // If the old cwd is mapped in the sandbox, go there
         new_cwd = old_cwd;
@@ -3553,15 +3600,16 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         libc::free(old_cwd as *mut c_void);
     }
 
-    if opt_new_session && libc::setsid() == -1 {
+    if st.opt_new_session && libc::setsid() == -1 {
         die_with_error("setsid");
     }
 
-    if utils::label_exec(opt_exec_label_opt()) == -1 {
+    if utils::label_exec(opt_exec_label_opt(st)) == -1 {
         die_with_error(&format!("label_exec {}", cstr(*argv).to_string_lossy()));
     }
 
-    if !opt_as_pid_1 && (opt_unshare_pid || !lock_files.is_null() || opt_sync_fd != -1) {
+    if !st.opt_as_pid_1 && (st.opt_unshare_pid || !st.lock_files.is_empty() || st.opt_sync_fd != -1)
+    {
         // We have to have a pid 1 in the pid namespace to reap zombies, or
         // to own sync_fd / lock_files.
         let pid1 = libc::fork();
@@ -3570,50 +3618,50 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
 
         if pid1 != 0 {
-            drop_all_caps(false);
+            drop_all_caps(st, false);
 
             // Close fds in pid 1, except stdio and optionally event_fd and
-            // opt_sync_fd.
+            // st.opt_sync_fd.
             let mut dont_close: [c_int; 3] = [-1, -1, -1];
             let mut j = 0;
             if event_fd != -1 {
                 dont_close[j] = event_fd;
                 j += 1;
             }
-            if opt_sync_fd != -1 {
-                dont_close[j] = opt_sync_fd;
+            if st.opt_sync_fd != -1 {
+                dont_close[j] = st.opt_sync_fd;
                 j += 1;
             }
             dont_close[j] = -1;
             let mut cb = |fd: c_int| -> c_int {
                 close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd)
             };
-            utils::fdwalk(proc_fd, &mut cb);
+            utils::fdwalk(st.proc_fd, &mut cb);
 
-            return do_init(event_fd, pid1);
+            return do_init(st, event_fd, pid1);
         }
     }
 
-    if proc_fd != -1 {
-        libc::close(proc_fd);
+    if st.proc_fd != -1 {
+        libc::close(st.proc_fd);
     }
 
     // If we are using --as-pid-1 leak the sync fd into the sandbox.
-    if !opt_as_pid_1 && opt_sync_fd != -1 {
-        libc::close(opt_sync_fd);
+    if !st.opt_as_pid_1 && st.opt_sync_fd != -1 {
+        libc::close(st.opt_sync_fd);
     }
 
     // We want sigchild in the child
     unblock_sigchild();
 
     // Optionally bind our lifecycle
-    handle_die_with_parent();
+    handle_die_with_parent(st);
 
-    set_ambient_capabilities();
+    set_ambient_capabilities(st);
 
     // Should be the last thing before execve() so filters don't need to handle
     // anything above.
-    seccomp_programs_apply();
+    seccomp_programs_apply(st);
 
     if setup_finished_pipe[1] != -1 {
         let data: u8 = 0;
@@ -3621,8 +3669,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     let exec_path: *const c_char = *argv;
-    if !opt_argv0.is_null() {
-        *argv = opt_argv0;
+    if !st.opt_argv0.is_null() {
+        *argv = st.opt_argv0;
     }
 
     if libc::execvp(exec_path, argv as *const *const c_char) == -1 {
