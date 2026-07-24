@@ -467,14 +467,6 @@ symbols (
         {verb def, id utils.mount-strerror-fn}
         {verb sem, id utils.mount-strerror-fn}
     )}
-    {id utils.xadd-fn, kind @function, name xadd, qualified xadd, signature "static size_t xadd (size_t a, size_t b)", file utils.c, line_start 966, line_end 980, rules (
-        {verb def, id utils.xadd-fn}
-        {verb sem, id utils.xadd-fn}
-    )}
-    {id utils.xmul-fn, kind @function, name xmul, qualified xmul, signature "static size_t xmul (size_t a, size_t b)", file utils.c, line_start 986, line_end 1000, rules (
-        {verb def, id utils.xmul-fn}
-        {verb sem, id utils.xmul-fn}
-    )}
     {id utils.strappend-fn, kind @function, name strappend, qualified strappend, signature "void strappend (StringBuilder *dest, const char *src)", file utils.c, line_start 1002, line_end 1019, rules (
         {verb def, id utils.strappend-fn}
         {verb sem, id utils.strappend-fn}

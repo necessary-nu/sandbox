@@ -1,8 +1,17 @@
 // Low-level helpers: logging, fatal-error reporting, allocation wrappers,
 // path/string utilities, file I/O, and raw syscall wrappers. Syscalls go
-// through `libc` in `unsafe` blocks mirroring the C control flow; C `char *`
-// values map to `&CStr` / `CString`, and the `die*` family maps to `-> !`
-// functions that exit the process.
+// through `rustix` where a safe wrapper exists and through `libc` otherwise;
+// C `char *` values map to `&CStr` / `CString`, and the `die*` family maps to
+// `-> !` functions that exit the process.
+//
+// The C signatures pass file descriptors as bare `int`s and the ported call
+// sites keep that contract, so handing one to `rustix` needs
+// `BorrowedFd::borrow_raw`. Those one-line `unsafe` blocks all share the same
+// justification and are not commented individually:
+//
+//   SAFETY: the fd is supplied by the caller, who owns it and (per the C
+//   contract) keeps it open across the call; the borrow never escapes the
+//   function it is created in, so it cannot outlive the descriptor.
 
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::io::{IoSlice, IoSliceMut};
@@ -20,14 +29,28 @@ use rustix::net::{
 };
 
 fn errno() -> c_int {
-    unsafe { *libc::__errno_location() }
+    // Reading errno needs no `unsafe`: `last_os_error` is exactly
+    // `*__errno_location()` behind a safe wrapper. It is infallibly built from
+    // the raw value, so `raw_os_error` is always `Some`.
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 fn set_errno(e: c_int) {
+    // SAFETY: there is no safe way to *write* errno (`io::Error` only reads
+    // it), so the thread-local slot is assigned through libc. The pointer
+    // returned by `__errno_location` is always valid for the calling thread
+    // and the write is to a plain `int`.
     unsafe { *libc::__errno_location() = e }
 }
 
 fn strerror(errsv: c_int) -> String {
+    // SAFETY: `strerror` returns a pointer to a valid, NUL-terminated,
+    // statically-lived (or thread-local) string for any int argument; it is
+    // copied out immediately.
+    //
+    // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
+    // renders as "Invalid argument (os error 22)", whereas bwrap's diagnostics
+    // (which the test suite matches on) must read exactly "Invalid argument".
     unsafe {
         CStr::from_ptr(libc::strerror(errsv))
             .to_string_lossy()
@@ -111,6 +134,9 @@ pub fn die_oom() -> ! {
 // [spec:bubblewrap:def:utils.fork-intermediate-child-fn]
 // [spec:bubblewrap:sem:utils.fork-intermediate-child-fn]
 pub fn fork_intermediate_child() {
+    // SAFETY: `fork` has no safe wrapper in std. It is unsafe in general
+    // because the child may only run async-signal-safe code, which holds here:
+    // the child returns immediately and the parent only calls `exit`.
     let pid = unsafe { libc::fork() };
     if pid == -1 {
         die_with_error("Can't fork for --pidns");
@@ -244,6 +270,12 @@ pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
 // [spec:bubblewrap:def:utils.xclearenv-fn]
 // [spec:bubblewrap:sem:utils.xclearenv-fn]
 pub fn xclearenv() {
+    // SAFETY: `clearenv` has no std equivalent (iterating `env::vars` and
+    // removing each is a different operation, and would not report failure),
+    // and the environment is not concurrently mutated here. Mutating the
+    // environment is inherently racy against other threads reading it, which
+    // is why std's own `set_var`/`remove_var` are being made `unsafe` too;
+    // bwrap is single-threaded at these call sites.
     if unsafe { libc::clearenv() } != 0 {
         die_with_error("clearenv failed");
     }
@@ -252,6 +284,10 @@ pub fn xclearenv() {
 // [spec:bubblewrap:def:utils.xsetenv-fn]
 // [spec:bubblewrap:sem:utils.xsetenv-fn]
 pub fn xsetenv(name: &CStr, value: &CStr, overwrite: c_int) {
+    // SAFETY: same environment-mutation reasoning as `xclearenv`. `env::set_var`
+    // is not usable here: it panics on an invalid name instead of reporting the
+    // failure the C code checks for, and it cannot express `overwrite == 0`.
+    // The pointers come from live `&CStr`s and are only read by `setenv`.
     if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), overwrite) } != 0 {
         die("setenv failed");
     }
@@ -260,6 +296,9 @@ pub fn xsetenv(name: &CStr, value: &CStr, overwrite: c_int) {
 // [spec:bubblewrap:def:utils.xunsetenv-fn]
 // [spec:bubblewrap:sem:utils.xunsetenv-fn]
 pub fn xunsetenv(name: &CStr) {
+    // SAFETY: same environment-mutation reasoning as `xclearenv`.
+    // `env::remove_var` returns no status, so the C failure check could not be
+    // reproduced with it. The pointer comes from a live `&CStr`.
     if unsafe { libc::unsetenv(name.as_ptr()) } != 0 {
         die("unsetenv failed");
     }
@@ -369,6 +408,9 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
         return res;
     }
 
+    // SAFETY: `sysconf` is a pure query with no safe wrapper (rustix exposes
+    // no _SC_OPEN_MAX equivalent, and getrlimit(RLIMIT_NOFILE) is not the same
+    // value); it takes a plain int and touches no caller memory.
     let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as c_int;
 
     let mut fd = 0;
@@ -851,6 +893,24 @@ pub fn get_newroot_path(path: &CStr) -> CString {
     strconcat(Some(c"/newroot/"), Some(&tail))
 }
 
+/// Invoke `clone(2)` directly, bypassing glibc's wrapper (and therefore its
+/// pthread/TLS bookkeeping), exactly as the C code does.
+///
+/// # Safety
+///
+/// `clone` is a raw syscall and cannot be made safe:
+///
+/// - `child_stack` must either be null (the child shares the caller's stack,
+///   only valid when the caller blocks until the child execs or exits) or point
+///   to the top of a suitably aligned, writable region that stays valid for the
+///   whole lifetime of the child.
+/// - `flags` must be a valid combination for the requested sharing; sharing the
+///   address space or file descriptor table (e.g. `CLONE_VM`) makes the child
+///   alias the parent's memory, so the caller is responsible for any resulting
+///   data races.
+/// - Because glibc's internal state (TLS, the pthread cache, malloc arenas) is
+///   not updated, the child may only run async-signal-safe code until it execs
+///   or exits.
 // [spec:bubblewrap:def:utils.raw-clone-fn]
 // [spec:bubblewrap:sem:utils.raw-clone-fn]
 pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int {
@@ -866,6 +926,16 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int
     }
 }
 
+/// Invoke `pivot_root(2)` directly; glibc provides no wrapper for it.
+///
+/// # Safety
+///
+/// The arguments themselves are checked by the kernel, but the call replaces
+/// the mount root of the calling mount namespace, which invalidates every path
+/// the process (and the Rust runtime) may still be holding — including the
+/// paths behind already-open descriptors that later code resolves via
+/// `/proc/self/fd`. The caller must have unshared its mount namespace and must
+/// be prepared for all absolute paths to change meaning on return.
 // [spec:bubblewrap:def:utils.pivot-root-fn]
 // [spec:bubblewrap:sem:utils.pivot-root-fn]
 pub unsafe fn pivot_root(new_root: &CStr, put_old: &CStr) -> c_int {
@@ -910,53 +980,36 @@ pub fn mount_strerror(errsv: c_int) -> String {
     }
 }
 
-// Return a + b if it would not overflow. Die with an "out of memory" error if
-// it would.
-// [spec:bubblewrap:def:utils.xadd-fn]
-// [spec:bubblewrap:sem:utils.xadd-fn]
-fn xadd(a: usize, b: usize) -> usize {
-    match a.checked_add(b) {
-        Some(result) => result,
-        None => die_oom(),
-    }
-}
-
-// Return a * b if it would not overflow. Die with an "out of memory" error if
-// it would.
-// [spec:bubblewrap:def:utils.xmul-fn]
-// [spec:bubblewrap:sem:utils.xmul-fn]
-fn xmul(a: usize, b: usize) -> usize {
-    match a.checked_mul(b) {
-        Some(result) => result,
-        None => die_oom(),
-    }
-}
-
+// The C struct carries an explicit `size` (capacity) alongside `str` and
+// `offset`, and every append does its own overflow-checked capacity
+// arithmetic. `Vec` owns the capacity, so only the buffer and the write
+// position remain.
 // [spec:bubblewrap:def:utils.string-builder]
 #[derive(Default)]
 pub struct StringBuilder {
+    // Accumulated bytes followed by a NUL terminator, preserving the C
+    // invariant that `str` is always a valid C string. Empty before the first
+    // append, mirroring the C `{0}` initializer's NULL `str`.
     str: Vec<u8>,
-    size: usize,
+    // Write position: the number of accumulated bytes, i.e. the index of the
+    // terminating NUL.
     offset: usize,
+}
+
+impl StringBuilder {
+    // Append raw bytes, keeping the terminator at the end of the buffer.
+    fn append(&mut self, bytes: &[u8]) {
+        self.str.truncate(self.offset);
+        self.str.extend_from_slice(bytes);
+        self.offset = self.str.len();
+        self.str.push(0);
+    }
 }
 
 // [spec:bubblewrap:def:utils.strappend-fn]
 // [spec:bubblewrap:sem:utils.strappend-fn]
 pub fn strappend(dest: &mut StringBuilder, src: &CStr) {
-    let src = src.to_bytes();
-    let len = src.len();
-    let new_offset = xadd(dest.offset, len);
-
-    if new_offset >= dest.size {
-        dest.size = xmul(xadd(new_offset, 1), 2);
-        dest.str.resize(dest.size, 0);
-    }
-
-    // Preserves the invariant that dest.str is always null-terminated, even
-    // though the offset is positioned at the null byte for the next write.
-    dest.str[dest.offset..dest.offset + len].copy_from_slice(src);
-    dest.str[dest.offset + len] = 0;
-    dest.offset = new_offset;
+    dest.append(src.to_bytes());
 }
 
 // C's varargs strappendf: callers pre-format and pass the result.
@@ -970,35 +1023,21 @@ pub fn strappendf(dest: &mut StringBuilder, formatted: &str) {
 // [spec:bubblewrap:def:utils.strappend-escape-for-mount-options-fn]
 // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn]
 pub fn strappend_escape_for_mount_options(dest: &mut StringBuilder, src: &CStr) {
-    let src = src.to_bytes();
-    let mut i = 0usize;
-    let mut unescaped = true;
-
-    loop {
-        if dest.offset == dest.size {
-            dest.size = std::cmp::max(64, xmul(dest.size, 2));
-            dest.str.resize(dest.size, 0);
+    // The C loop carries an `unescaped` flag: on hitting one of the three
+    // special bytes it emits a backslash, clears the flag and *reprocesses the
+    // same source byte*, which then falls through to the default arm (emitting
+    // the byte verbatim) and sets the flag again. The flag is therefore true at
+    // the start of every source byte, so the net effect — and the only
+    // observable one — is exactly one backslash before each '\', ',' and ':',
+    // with every other byte copied verbatim.
+    let mut escaped = Vec::with_capacity(src.to_bytes().len());
+    for &c in src.to_bytes() {
+        if matches!(c, b'\\' | b',' | b':') {
+            escaped.push(b'\\');
         }
-        let c = if i < src.len() { src[i] } else { 0 };
-        match c {
-            0 => {
-                dest.str[dest.offset] = 0;
-                return;
-            }
-            b'\\' | b',' | b':' if unescaped => {
-                dest.str[dest.offset] = b'\\';
-                dest.offset += 1;
-                unescaped = false;
-                continue;
-            }
-            _ => {
-                dest.str[dest.offset] = c;
-                dest.offset += 1;
-                unescaped = true;
-            }
-        }
-        i += 1;
+        escaped.push(c);
     }
+    dest.append(&escaped);
 }
 
 #[cfg(test)]
@@ -1098,22 +1137,6 @@ mod tests {
         assert!(enospc.contains("mount-max"));
         // Any other errno falls through to strerror.
         assert_eq!(mount_strerror(libc::EINVAL), strerror(libc::EINVAL));
-    }
-
-    // [spec:bubblewrap:sem:utils.xadd-fn/test]
-    #[test]
-    fn test_xadd() {
-        assert_eq!(xadd(0, 0), 0);
-        assert_eq!(xadd(2, 3), 5);
-        assert_eq!(xadd(usize::MAX - 1, 1), usize::MAX);
-    }
-
-    // [spec:bubblewrap:sem:utils.xmul-fn/test]
-    #[test]
-    fn test_xmul() {
-        assert_eq!(xmul(0, 5), 0);
-        assert_eq!(xmul(6, 7), 42);
-        assert_eq!(xmul(usize::MAX, 1), usize::MAX);
     }
 
     // [spec:bubblewrap:sem:utils.strappend-fn/test]

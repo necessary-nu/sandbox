@@ -1,12 +1,14 @@
 // Port of bind-mount.c: /proc/self/mountinfo parsing and recursive bind-mount
-// application. Syscalls go through `libc` in `unsafe` blocks mirroring the C
-// control flow; C `char *` values map to `&CStr` / `CString`. The C code walks
+// application. Syscalls go through `rustix` (and, for `realpath`, `std::fs`)
+// so the control flow needs no raw pointers; C `char *` values map to
+// `&CStr` / `CString`. The C code walks
 // the mountinfo buffer and builds a tree of `MountInfoLine` nodes via
 // `first_child` / `next_sibling` pointers; the tree is ported using indices
 // into an owned `Vec<MountInfoLine>` (the buffer is allocated once and never
 // resized, so index handles reproduce the C pointer graph faithfully).
 
-use std::ffi::{c_int, c_uint, c_ulong, c_void, CStr, CString};
+use std::ffi::{c_int, c_uint, c_ulong, CStr, CString, OsStr};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process;
 use std::sync::atomic::Ordering;
 
@@ -21,14 +23,26 @@ use crate::utils::{
 };
 
 fn errno() -> c_int {
-    unsafe { *libc::__errno_location() }
+    // Reading errno needs no `unsafe`: `last_os_error` is exactly
+    // `*__errno_location()` behind a safe wrapper, and is infallibly built from
+    // the raw value so `raw_os_error` is always `Some`.
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 fn set_errno(e: c_int) {
+    // SAFETY: there is no safe way to *write* errno (`io::Error` only reads
+    // it). The pointer returned by `__errno_location` is always valid for the
+    // calling thread and the write is to a plain `int`.
     unsafe { *libc::__errno_location() = e }
 }
 
 fn strerror(errsv: c_int) -> String {
+    // SAFETY: `strerror` returns a pointer to a valid, NUL-terminated string
+    // for any int argument; it is copied out immediately.
+    //
+    // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
+    // renders as "Invalid argument (os error 22)", whereas bwrap's diagnostics
+    // must read exactly "Invalid argument".
     unsafe {
         CStr::from_ptr(libc::strerror(errsv))
             .to_string_lossy()
@@ -586,12 +600,24 @@ pub fn bind_mount(
 
     // The mount operation will resolve any symlinks in the destination
     // path, so to find it in the mount table we need to do that too.
-    let resolved_dest_ptr = unsafe { libc::realpath(dest.as_ptr(), std::ptr::null_mut()) };
-    if resolved_dest_ptr.is_null() {
-        return ErrorRealpathDest;
-    }
-    let resolved_dest = unsafe { CStr::from_ptr(resolved_dest_ptr).to_owned() };
-    unsafe { libc::free(resolved_dest_ptr as *mut c_void) };
+    //
+    // `std::fs::canonicalize` is a safe wrapper around exactly this C call —
+    // `realpath (path, NULL)` followed by `free` — so symlink resolution and
+    // the error cases are identical, and the malloc'd buffer is owned for us.
+    // Neither string conversion can fail: `dest` is a `&CStr` and so has no
+    // interior NUL, and the resolved path comes straight back out of a C
+    // string.
+    let resolved_dest = match std::fs::canonicalize(OsStr::from_bytes(dest.to_bytes())) {
+        Ok(p) => CString::new(p.into_os_string().into_vec()).unwrap(),
+        Err(e) => {
+            // The caller reports realpath()'s errno; re-assert it here rather
+            // than relying on it surviving unobserved inside std.
+            if let Some(raw) = e.raw_os_error() {
+                set_errno(raw);
+            }
+            return ErrorRealpathDest;
+        }
+    };
 
     let dest_fd_owned = match retry_on_intr(|| {
         rustix::fs::open(

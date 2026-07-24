@@ -1047,8 +1047,6 @@ mount_strerror (int errsv)
  * Return a + b if it would not overflow.
  * Die with an "out of memory" error if it would.
  */
-// [spec:bubblewrap:def:utils.xadd-fn]
-// [spec:bubblewrap:sem:utils.xadd-fn]
 static size_t
 xadd (size_t a, size_t b)
 {
@@ -1069,8 +1067,6 @@ xadd (size_t a, size_t b)
  * Return a * b if it would not overflow.
  * Die with an "out of memory" error if it would.
  */
-// [spec:bubblewrap:def:utils.xmul-fn]
-// [spec:bubblewrap:sem:utils.xmul-fn]
 static size_t
 xmul (size_t a, size_t b)
 {

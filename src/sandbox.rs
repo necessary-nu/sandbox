@@ -12,12 +12,14 @@
 // pre-pass that splices `--args` fd streams; matched options are replayed in
 // command-line order so the sequential mount-op semantics are preserved. C's
 // file-scope globals are gathered into an owned `State` threaded by
-// `&`/`&mut`; C `char *` values are carried as raw `*const c_char` pointers
-// (leaked owned CStrings), mirroring the C pointer graph.
-
-#![allow(dead_code)]
-#![allow(clippy::missing_safety_doc)]
-#![allow(clippy::too_many_arguments)]
+// `&`/`&mut`; C `char *` values are carried as owned `CString`s (they feed
+// syscalls that need NUL-terminated bytes), `NULL` becoming `None`.
+//
+// `unsafe fn` is kept only where a caller has a contract to uphold — a raw
+// argv, ownership of a raw fd, a dlsym'd symbol's ABI, or a pointer handed to
+// the kernel that must stay alive; each such function documents it under
+// `# Safety`. Everything else is a safe function with the FFI calls contained
+// in `unsafe {}` blocks.
 
 use crate::{bind_mount, network, utils};
 
@@ -90,17 +92,6 @@ fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
     }
 }
 
-// Interpret a raw C string pointer as a &CStr.
-unsafe fn cstr<'a>(p: *const c_char) -> &'a CStr {
-    CStr::from_ptr(p)
-}
-
-// Leak an owned CString, returning a stable *const c_char (mirrors the C code's
-// habit of keeping strings allocated for the process lifetime).
-fn leak_cstring(s: CString) -> *const c_char {
-    s.into_raw() as *const c_char
-}
-
 // Local constants not present in the libc crate.
 // PACKAGE_STRING comes from meson (project 'bubblewrap' version '0.12.0').
 const PACKAGE_STRING: &str = "bubblewrap 0.12.0";
@@ -129,23 +120,25 @@ fn cap_to_mask_1(x: c_ulong) -> u32 {
 // cap_from_name (from libcap, loaded lazily via dlopen since -lcap is not
 // linkable in this build).
 // ---------------------------------------------------------------------------
+// struct __user_cap_header_struct from <linux/capability.h>.
 #[repr(C)]
-struct cap_user_header {
+struct CapUserHeader {
     version: u32,
     pid: c_int,
 }
 
+// struct __user_cap_data_struct from <linux/capability.h>.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct cap_user_data {
+struct CapUserData {
     effective: u32,
     permitted: u32,
     inheritable: u32,
 }
 
 extern "C" {
-    fn capget(hdr: *mut cap_user_header, data: *mut cap_user_data) -> c_int;
-    fn capset(hdr: *const cap_user_header, data: *const cap_user_data) -> c_int;
+    fn capget(hdr: *mut CapUserHeader, data: *mut CapUserData) -> c_int;
+    fn capset(hdr: *const CapUserHeader, data: *const CapUserData) -> c_int;
     // GNU extension not exposed by the libc crate; returns a malloc'd string.
     fn get_current_dir_name() -> *mut c_char;
 }
@@ -153,7 +146,13 @@ extern "C" {
 // cap_from_name(const char *, cap_value_t *) -> int; cap_value_t is int.
 type CapFromNameFn = unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int;
 
-unsafe fn cap_from_name(name: *const c_char, cap: *mut c_int) -> c_int {
+/// # Safety
+///
+/// The libcap symbol is resolved with `dlsym` and called through a hand-written
+/// signature: the caller asserts that the `cap_from_name` found at runtime has
+/// the `int cap_from_name(const char *, cap_value_t *)` ABI assumed here. On
+/// success `*cap` is set to the parsed capability value.
+unsafe fn cap_from_name(name: &CStr, cap: &mut c_int) -> c_int {
     // Lazily dlopen libcap once (since -lcap is not linkable in this build) and
     // cache the resolved symbol (or its absence) for the process lifetime. The
     // cached value stands in for the C helper's `tried`/`func` file statics.
@@ -171,9 +170,15 @@ unsafe fn cap_from_name(name: *const c_char, cap: *mut c_int) -> c_int {
     });
 
     match f {
-        Some(f) => f(name, cap),
+        Some(f) => f(name.as_ptr(), cap),
         None => -1,
     }
+}
+
+// Whether a --cap-add/--cap-drop argument is the special name "ALL". The C code
+// used strcasecmp(); bwrap never calls setlocale(), so this is ASCII folding.
+fn cap_name_is_all(name: &CStr) -> bool {
+    name.to_bytes().eq_ignore_ascii_case(b"ALL")
 }
 
 // ---------------------------------------------------------------------------
@@ -194,23 +199,23 @@ struct NsInfo {
 // All of bubblewrap.c's file-scope mutable globals, gathered into one owned
 // struct that is threaded through the code by reference. Option flags are set
 // once during argument parsing and read widely; the setup-ops / lock-files /
-// seccomp-programs linked lists become owned `Vec`s. `char *` values are kept
-// as raw `*const c_char` pointers (leaked owned strings), matching the C code.
+// seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
+// owned `CString`s, with C's `NULL` spelled `None`.
 struct State {
     // Kept to avoid getuid(), since the uid/gid changes at runtime.
     real_uid: libc::uid_t,
     real_gid: libc::gid_t,
     overflow_uid: libc::uid_t,
     overflow_gid: libc::gid_t,
-    argv0: *const c_char,
-    host_tty_dev: *const c_char,
+    argv0: Option<CString>,
+    host_tty_dev: Option<CString>,
     proc_fd: c_int,
-    opt_exec_label: *const c_char,
-    opt_file_label: *const c_char,
+    opt_exec_label: Option<CString>,
+    opt_file_label: Option<CString>,
     opt_as_pid_1: bool,
 
-    opt_argv0: *const c_char,
-    opt_chdir_path: *const c_char,
+    opt_argv0: Option<CString>,
+    opt_chdir_path: Option<CString>,
     opt_assert_userns_disabled: bool,
     opt_disable_userns: bool,
     opt_unshare_user: bool,
@@ -232,8 +237,11 @@ struct State {
     opt_info_fd: c_int,
     opt_json_status_fd: c_int,
     opt_seccomp_fd: c_int,
-    opt_sandbox_hostname: *const c_char,
-    opt_args_data: *mut c_char, // owned (leaked)
+    opt_sandbox_hostname: Option<CString>,
+    // Owns the NUL-separated argument stream last read by `--args FD`; the
+    // arguments themselves are copied out of it, so it only has to outlive the
+    // read (C kept the buffer allocated for the process lifetime).
+    opt_args_data: Vec<u8>,
     opt_userns_fd: c_int,
     opt_userns2_fd: c_int,
     opt_pidns_fd: c_int,
@@ -261,15 +269,15 @@ impl State {
             real_gid: 0,
             overflow_uid: 0,
             overflow_gid: 0,
-            argv0: ptr::null(),
-            host_tty_dev: ptr::null(),
+            argv0: None,
+            host_tty_dev: None,
             proc_fd: -1,
-            opt_exec_label: ptr::null(),
-            opt_file_label: ptr::null(),
+            opt_exec_label: None,
+            opt_file_label: None,
             opt_as_pid_1: false,
 
-            opt_argv0: ptr::null(),
-            opt_chdir_path: ptr::null(),
+            opt_argv0: None,
+            opt_chdir_path: None,
             opt_assert_userns_disabled: false,
             opt_disable_userns: false,
             opt_unshare_user: false,
@@ -291,8 +299,8 @@ impl State {
             opt_info_fd: -1,
             opt_json_status_fd: -1,
             opt_seccomp_fd: -1,
-            opt_sandbox_hostname: ptr::null(),
-            opt_args_data: ptr::null_mut(),
+            opt_sandbox_hostname: None,
+            opt_args_data: Vec::new(),
             opt_userns_fd: -1,
             opt_userns2_fd: -1,
             opt_pidns_fd: -1,
@@ -397,11 +405,10 @@ bitflags::bitflags! {
 // The C linked list becomes `State::ops`; ops are referred to by their index in
 // that Vec (which grows only during argument parsing), so the `next` link is
 // gone.
-#[repr(C)]
 struct SetupOp {
-    typ: SetupOpType,
-    source: *const c_char,
-    dest: *const c_char,
+    kind: SetupOpType,
+    source: Option<CString>,
+    dest: Option<CString>,
     fd: c_int,
     flags: SetupOpFlags,
     perms: c_int,
@@ -411,11 +418,11 @@ struct SetupOp {
 // [spec:bubblewrap:def:bubblewrap.setup-op-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-new-fn]
 // Appends a fresh op to `state.ops` and returns its index.
-fn setup_op_new(st: &mut State, typ: SetupOpType) -> usize {
+fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
     st.ops.push(SetupOp {
-        typ,
-        source: ptr::null(),
-        dest: ptr::null(),
+        kind,
+        source: None,
+        dest: None,
         fd: -1,
         flags: SetupOpFlags::empty(),
         perms: 0,
@@ -429,15 +436,14 @@ fn setup_op_new(st: &mut State, typ: SetupOpType) -> usize {
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.lock-file]
 // The C linked list becomes `State::lock_files`.
-#[repr(C)]
 struct LockFile {
-    path: *const c_char,
+    path: CString,
     fd: c_int,
 }
 
 // [spec:bubblewrap:def:bubblewrap.lock-file-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.lock-file-new-fn]
-fn lock_file_new(st: &mut State, path: *const c_char) {
+fn lock_file_new(st: &mut State, path: CString) {
     st.lock_files.push(LockFile { path, fd: 0 });
 }
 
@@ -457,7 +463,12 @@ struct SeccompProgram {
 
 // [spec:bubblewrap:def:bubblewrap.seccomp-program-new-fn]
 // [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn]
-unsafe fn seccomp_program_new(st: &mut State, fd: *mut c_int) {
+/// # Safety
+///
+/// Takes ownership of the raw file descriptor in `*fd`: it is read to EOF and
+/// closed, and `*fd` is set to -1. The caller must pass a descriptor it owns
+/// and must not use it afterwards.
+unsafe fn seccomp_program_new(st: &mut State, fd: &mut c_int) {
     // load_file_data returns the buffer with an added trailing NUL; the C `len`
     // out-param is the byte count without that terminator.
     let data = load_file_data(*fd);
@@ -490,6 +501,13 @@ unsafe fn seccomp_program_new(st: &mut State, fd: *mut c_int) {
 
 // [spec:bubblewrap:def:bubblewrap.seccomp-programs-apply-fn]
 // [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn]
+/// # Safety
+///
+/// Hands each program's `sock_fprog` — which holds a raw pointer into the
+/// `SeccompProgram`'s BPF buffer — to `prctl(PR_SET_SECCOMP)`, so `st` must
+/// still own those buffers. Installing a filter irreversibly restricts the
+/// calling process, so this must only be called at the point in the setup
+/// sequence where no further syscalls of ours may be denied.
 unsafe fn seccomp_programs_apply(st: &State) {
     for program in &st.seccomp_programs {
         if libc::prctl(
@@ -515,11 +533,10 @@ unsafe fn seccomp_programs_apply(st: &State) {
 // ---------------------------------------------------------------------------
 // [spec:bubblewrap:def:bubblewrap.usage-fn]
 // [spec:bubblewrap:sem:bubblewrap.usage-fn]
-unsafe fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
-    let a0 = if st.argv0.is_null() {
-        "bwrap".to_string()
-    } else {
-        cstr(st.argv0).to_string_lossy().into_owned()
+fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
+    let a0 = match &st.argv0 {
+        None => "bwrap".to_string(),
+        Some(argv0) => argv0.to_string_lossy().into_owned(),
     };
 
     let header = format!("usage: {a0} [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
@@ -607,54 +624,69 @@ unsafe fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
 // to the current process when our parent dies.
 // [spec:bubblewrap:def:bubblewrap.handle-die-with-parent-fn]
 // [spec:bubblewrap:sem:bubblewrap.handle-die-with-parent-fn]
-unsafe fn handle_die_with_parent(st: &State) {
-    if st.opt_die_with_parent && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+fn handle_die_with_parent(st: &State) {
+    // SAFETY: prctl(PR_SET_PDEATHSIG) takes no pointers; it only arms a signal
+    // for the calling process.
+    if st.opt_die_with_parent
+        && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
+    {
         die_with_error("prctl");
     }
 }
 
 // [spec:bubblewrap:def:bubblewrap.block-sigchild-fn]
 // [spec:bubblewrap:sem:bubblewrap.block-sigchild-fn]
-unsafe fn block_sigchild() {
-    let mut mask: libc::sigset_t = mem::zeroed();
-    let mut status: c_int = 0;
+fn block_sigchild() {
+    // SAFETY: all pointers below are to locals of the right type; the zeroed
+    // sigset_t is immediately initialised by sigemptyset().
+    unsafe {
+        let mut mask: libc::sigset_t = mem::zeroed();
+        let mut status: c_int = 0;
 
-    libc::sigemptyset(&mut mask);
-    libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
 
-    if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
-        die_with_error("sigprocmask");
+        if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
+            die_with_error("sigprocmask");
+        }
+
+        // Reap any outstanding zombies that we may have inherited
+        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
     }
-
-    // Reap any outstanding zombies that we may have inherited
-    while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
 }
 
 // [spec:bubblewrap:def:bubblewrap.unblock-sigchild-fn]
 // [spec:bubblewrap:sem:bubblewrap.unblock-sigchild-fn]
-unsafe fn unblock_sigchild() {
-    let mut mask: libc::sigset_t = mem::zeroed();
+fn unblock_sigchild() {
+    // SAFETY: as in block_sigchild().
+    unsafe {
+        let mut mask: libc::sigset_t = mem::zeroed();
 
-    libc::sigemptyset(&mut mask);
-    libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
 
-    if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut()) == -1 {
-        die_with_error("sigprocmask");
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut()) == -1 {
+            die_with_error("sigprocmask");
+        }
     }
 }
 
 // Closes all fd:s except 0,1,2 and the passed in array of extra fds
 // [spec:bubblewrap:def:bubblewrap.close-extra-fds-fn]
 // [spec:bubblewrap:sem:bubblewrap.close-extra-fds-fn]
-unsafe fn close_extra_fds(data: *mut c_void, fd: c_int) -> c_int {
-    let extra_fds = data as *mut c_int;
-    let mut i = 0isize;
-
-    while *extra_fds.offset(i) != -1 {
-        if fd == *extra_fds.offset(i) {
+/// # Safety
+///
+/// Closes `fd`, which this process may not own; the caller must guarantee that
+/// no live wrapper (or later code) still uses the descriptors it hands over.
+/// `extra_fds` is a -1-terminated exemption list, as in C.
+unsafe fn close_extra_fds(extra_fds: &[c_int], fd: c_int) -> c_int {
+    for &keep in extra_fds {
+        if keep == -1 {
+            break;
+        }
+        if fd == keep {
             return 0;
         }
-        i += 1;
     }
 
     if fd <= 2 {
@@ -684,7 +716,7 @@ fn propagate_exit_status(status: c_int) -> c_int {
 
 // [spec:bubblewrap:def:bubblewrap.dump-info-fn]
 // [spec:bubblewrap:sem:bubblewrap.dump-info-fn]
-unsafe fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
+fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
     let bytes = output.to_bytes();
     if write_to_fd(fd, bytes) != 0 && exit_on_error {
         die_with_error("Write to info_fd");
@@ -693,6 +725,11 @@ unsafe fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.report-child-exit-status-fn]
 // [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn]
+/// # Safety
+///
+/// Reads from `setup_finished_fd` and closes both it and `st.opt_json_status_fd`
+/// on the way out; the caller must own those descriptors and not use them
+/// afterwards.
 unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_fd: c_int) {
     let mut data = [0u8; 2];
     if st.opt_json_status_fd == -1 || setup_finished_fd == -1 {
@@ -719,6 +756,12 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_
 // that exits it exits, propagating the exit status.
 // [spec:bubblewrap:def:bubblewrap.monitor-child-fn]
 // [spec:bubblewrap:sem:bubblewrap.monitor-child-fn]
+/// # Safety
+///
+/// Must run in the monitor process, after the sandbox has been cloned off: it
+/// closes every descriptor that is not `event_fd`, `setup_finished_fd` or
+/// `st.opt_json_status_fd` (see close_extra_fds), then takes ownership of those
+/// three. The caller must not use any of its descriptors afterwards.
 unsafe fn monitor_child(
     st: &mut State,
     event_fd: c_int,
@@ -750,8 +793,7 @@ unsafe fn monitor_child(
         j += 1;
     }
     assert!(j < dont_close.len());
-    let mut cb =
-        |fd: c_int| -> c_int { close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd) };
+    let mut cb = |fd: c_int| -> c_int { close_extra_fds(&dont_close, fd) };
     utils::fdwalk(st.proc_fd, &mut cb);
 
     libc::sigemptyset(&mut mask);
@@ -824,17 +866,26 @@ unsafe fn monitor_child(
 // process's exit status to the monitor.
 // [spec:bubblewrap:def:bubblewrap.do-init-fn]
 // [spec:bubblewrap:sem:bubblewrap.do-init-fn]
+/// # Safety
+///
+/// Must run as pid 1 of the sandbox's pid namespace: it reaps every child of
+/// the process and reports the initial child's status on `event_fd`, which it
+/// takes ownership of (as it does the lock-file descriptors it opens).
 unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
     let mut initial_exit_status = 1;
 
     let mut k = 0;
     while k < st.lock_files.len() {
-        let path = st.lock_files[k].path;
-        let fd = tfr_int(|| libc::open(path, libc::O_RDONLY | libc::O_CLOEXEC));
+        let fd = tfr_int(|| {
+            libc::open(
+                st.lock_files[k].path.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        });
         if fd == -1 {
             die_with_error(&format!(
                 "Unable to open lock file {}",
-                cstr(path).to_string_lossy()
+                st.lock_files[k].path.to_string_lossy()
             ));
         }
 
@@ -849,7 +900,7 @@ unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> 
         if tfr_int(|| libc::fcntl(fd, libc::F_SETLK, &l)) < 0 {
             die_with_error(&format!(
                 "Unable to lock file {}",
-                cstr(path).to_string_lossy()
+                st.lock_files[k].path.to_string_lossy()
             ));
         }
 
@@ -903,12 +954,12 @@ unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> 
 
 // [spec:bubblewrap:def:bubblewrap.drop-all-caps-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-all-caps-fn]
-unsafe fn drop_all_caps(st: &State, keep_requested_caps: bool) {
-    let hdr = cap_user_header {
+fn drop_all_caps(st: &State, keep_requested_caps: bool) {
+    let hdr = CapUserHeader {
         version: _LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+    let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
     if keep_requested_caps {
         // Avoid calling capset() unless we need to; systemd-nspawn is known to
@@ -924,7 +975,9 @@ unsafe fn drop_all_caps(st: &State, keep_requested_caps: bool) {
         data[1].inheritable = st.requested_caps[1];
     }
 
-    if capset(&hdr, data.as_ptr()) < 0 {
+    // SAFETY: capset() only reads the header and the two-element data array,
+    // both of which are locals of the layout the kernel expects (version 3).
+    if unsafe { capset(&hdr, data.as_ptr()) } < 0 {
         // We still try to drop privileges for the init process unconditionally.
         // Since due to the systemd seccomp filter that will fail, ignore it.
         if errno() == libc::EPERM && st.real_uid == 0 {
@@ -936,14 +989,16 @@ unsafe fn drop_all_caps(st: &State, keep_requested_caps: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.has-caps-fn]
 // [spec:bubblewrap:sem:bubblewrap.has-caps-fn]
-unsafe fn has_caps() -> bool {
-    let mut hdr = cap_user_header {
+fn has_caps() -> bool {
+    let mut hdr = CapUserHeader {
         version: _LINUX_CAPABILITY_VERSION_3,
         pid: 0,
     };
-    let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+    let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-    if capget(&mut hdr, data.as_mut_ptr()) < 0 {
+    // SAFETY: capget() fills in the two-element data array we pass, which has
+    // exactly the layout version 3 of the interface expects.
+    if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
         die_with_error("capget failed");
     }
 
@@ -954,35 +1009,39 @@ unsafe fn has_caps() -> bool {
 // and drop caps from the bounding set.
 // [spec:bubblewrap:def:bubblewrap.prctl-caps-fn]
 // [spec:bubblewrap:sem:bubblewrap.prctl-caps-fn]
-unsafe fn prctl_caps(caps: *const u32, do_cap_bounding: bool, do_set_ambient: bool) {
+fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
     // We ignore both EINVAL and EPERM, as we are actually relying on
     // PR_SET_NO_NEW_PRIVS to ensure the right capabilities are available.
     let mut cap: c_ulong = 0;
     while cap <= CAP_LAST_CAP {
         let mut keep = false;
         if cap < 32 {
-            if cap_to_mask_0(cap) & *caps.add(0) != 0 {
+            if cap_to_mask_0(cap) & caps[0] != 0 {
                 keep = true;
             }
-        } else if cap_to_mask_1(cap) & *caps.add(1) != 0 {
+        } else if cap_to_mask_1(cap) & caps[1] != 0 {
             keep = true;
         }
 
         if keep && do_set_ambient {
-            let res = libc::prctl(
-                libc::PR_CAP_AMBIENT,
-                libc::PR_CAP_AMBIENT_RAISE as c_ulong,
-                cap,
-                0,
-                0,
-            );
+            // SAFETY: this prctl() form takes only integer arguments.
+            let res = unsafe {
+                libc::prctl(
+                    libc::PR_CAP_AMBIENT,
+                    libc::PR_CAP_AMBIENT_RAISE as c_ulong,
+                    cap,
+                    0,
+                    0,
+                )
+            };
             if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
                 die_with_error(&format!("Adding ambient capability {cap}"));
             }
         }
 
         if !keep && do_cap_bounding {
-            let res = libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0);
+            // SAFETY: this prctl() form takes only integer arguments.
+            let res = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
             if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
                 die_with_error(&format!("Dropping capability {cap} from bounds"));
             }
@@ -994,24 +1053,24 @@ unsafe fn prctl_caps(caps: *const u32, do_cap_bounding: bool, do_set_ambient: bo
 
 // [spec:bubblewrap:def:bubblewrap.drop-cap-bounding-set-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-cap-bounding-set-fn]
-unsafe fn drop_cap_bounding_set(st: &State, drop_all: bool) {
+fn drop_cap_bounding_set(st: &State, drop_all: bool) {
     if !drop_all {
-        prctl_caps(st.requested_caps.as_ptr(), true, false);
+        prctl_caps(&st.requested_caps, true, false);
     } else {
         let no_caps: [u32; 2] = [0, 0];
-        prctl_caps(no_caps.as_ptr(), true, false);
+        prctl_caps(&no_caps, true, false);
     }
 }
 
 // [spec:bubblewrap:def:bubblewrap.set-ambient-capabilities-fn]
 // [spec:bubblewrap:sem:bubblewrap.set-ambient-capabilities-fn]
-unsafe fn set_ambient_capabilities(st: &State) {
-    prctl_caps(st.requested_caps.as_ptr(), false, true);
+fn set_ambient_capabilities(st: &State) {
+    prctl_caps(&st.requested_caps, false, true);
 }
 
 // [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
-unsafe fn acquire_privs(st: &mut State) {
+fn acquire_privs(st: &mut State) {
     let euid = rustix::process::geteuid().as_raw();
 
     // Are we setuid ?
@@ -1025,13 +1084,14 @@ unsafe fn acquire_privs(st: &mut State) {
     } else if st.real_uid == 0 {
         // If our uid is 0, default to inheriting all caps; the caller can drop
         // them via --cap-drop. This needs to happen before --cap-drop parsing.
-        let mut hdr = cap_user_header {
+        let mut hdr = CapUserHeader {
             version: _LINUX_CAPABILITY_VERSION_3,
             pid: 0,
         };
-        let mut data: [cap_user_data; 2] = [cap_user_data::default(); 2];
+        let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
-        if capget(&mut hdr, data.as_mut_ptr()) < 0 {
+        // SAFETY: as in has_caps().
+        if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
             die_with_error("capget (for uid == 0) failed");
         }
 
@@ -1045,7 +1105,7 @@ unsafe fn acquire_privs(st: &mut State) {
 // This is called once we're inside the namespace
 // [spec:bubblewrap:def:bubblewrap.switch-to-user-with-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.switch-to-user-with-privs-fn]
-unsafe fn switch_to_user_with_privs(st: &State) {
+fn switch_to_user_with_privs(st: &State) {
     // If we're in a new user namespace, we got back the bounding set, clear it.
     if st.opt_unshare_user || st.opt_userns_fd != -1 {
         drop_cap_bounding_set(st, false);
@@ -1053,11 +1113,13 @@ unsafe fn switch_to_user_with_privs(st: &State) {
 
     // If we switched to a new user namespace it may allow other uids/gids.
     if st.opt_userns_fd != -1 {
-        if st.opt_sandbox_uid != st.real_uid && libc::setuid(st.opt_sandbox_uid) < 0 {
+        // SAFETY: setuid()/setgid() take an id by value and change only this
+        // (single-threaded) process's credentials.
+        if st.opt_sandbox_uid != st.real_uid && unsafe { libc::setuid(st.opt_sandbox_uid) } < 0 {
             die_with_error(&format!("unable to switch to uid {}", st.opt_sandbox_uid));
         }
 
-        if st.opt_sandbox_gid != st.real_gid && libc::setgid(st.opt_sandbox_gid) < 0 {
+        if st.opt_sandbox_gid != st.real_gid && unsafe { libc::setgid(st.opt_sandbox_gid) } < 0 {
             die_with_error(&format!("unable to switch to gid {}", st.opt_sandbox_gid));
         }
     }
@@ -1066,19 +1128,23 @@ unsafe fn switch_to_user_with_privs(st: &State) {
 // Call setuid() and use capset() to adjust capabilities
 // [spec:bubblewrap:def:bubblewrap.drop-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.drop-privs-fn]
-unsafe fn drop_privs(st: &State, keep_requested_caps: bool) {
+fn drop_privs(st: &State, keep_requested_caps: bool) {
     drop_all_caps(st, keep_requested_caps);
 
     // We don't have any privs now, so mark us dumpable which makes /proc/self be
     // owned by the user instead of root.
-    if libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) != 0 {
+    // SAFETY: this prctl() form takes only integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
         die_with_error("can't set dumpable");
     }
 }
 
 // [spec:bubblewrap:def:bubblewrap.write-uid-gid-map-fn]
 // [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn]
-unsafe fn write_uid_gid_map(
+// Kept as a wide parameter list because it mirrors the C function's signature
+// one-for-one, and the ordering of its writes is security-critical.
+#[allow(clippy::too_many_arguments)]
+fn write_uid_gid_map(
     st: &State,
     sandbox_uid: libc::uid_t,
     parent_uid: libc::uid_t,
@@ -1094,7 +1160,9 @@ unsafe fn write_uid_gid_map(
         CString::new(format!("{pid}")).unwrap()
     };
 
-    let dir_fd = libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH);
+    // SAFETY: st.proc_fd is the process's own /proc handle and `dir` is a
+    // NUL-terminated local.
+    let dir_fd = unsafe { libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH) };
     if dir_fd < 0 {
         die_with_error(&format!("open /proc/{} failed", dir.to_string_lossy()));
     }
@@ -1136,25 +1204,21 @@ unsafe fn write_uid_gid_map(
         die_with_error("setting up gid map");
     }
 
-    libc::close(dir_fd);
+    // SAFETY: dir_fd was opened just above and is not used again.
+    unsafe { libc::close(dir_fd) };
 }
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
-unsafe fn setup_op_bind_mount(
-    st: &State,
-    options: BindOptions,
-    src: *const c_char,
-    dest: *const c_char,
-) {
+fn setup_op_bind_mount(st: &State, options: BindOptions, src: &CStr, dest: &CStr) {
     let mut failing_path: Option<CString> = None;
 
     // We always bind directories recursively, otherwise this would let us
     // access files that are otherwise covered on the host.
     let bind_result = bind_mount(
         st.proc_fd,
-        Some(cstr(src)),
-        cstr(dest),
+        Some(src),
+        dest,
         BindOptions::RECURSIVE | options,
         Some(&mut failing_path),
     );
@@ -1166,8 +1230,8 @@ unsafe fn setup_op_bind_mount(
             failing_path.as_deref(),
             &format!(
                 "Can't bind mount {} on {}",
-                cstr(src).to_string_lossy(),
-                cstr(dest).to_string_lossy()
+                src.to_string_lossy(),
+                dest.to_string_lossy()
             ),
         );
     }
@@ -1188,7 +1252,7 @@ fn octal_hash(v: u32) -> String {
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
-unsafe fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: *const c_char) {
+fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &CStr) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die_with_error(&format!(
@@ -1205,35 +1269,24 @@ unsafe fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest:
     let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt(st));
     if let Err(e) = mount(
         c"tmpfs",
-        cstr(dest),
+        dest,
         c"tmpfs",
         MountFlags::NOSUID | MountFlags::NODEV,
         opt_label.as_deref(),
     ) {
         set_errno_from(e);
-        die_with_mount_error(&format!(
-            "Can't mount tmpfs on {}",
-            cstr(dest).to_string_lossy()
-        ));
+        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.to_string_lossy()));
     }
 }
 
 // Helper: opt_file_label as Option<&CStr>.
-unsafe fn opt_file_label_opt(st: &State) -> Option<&CStr> {
-    if st.opt_file_label.is_null() {
-        None
-    } else {
-        Some(cstr(st.opt_file_label))
-    }
+fn opt_file_label_opt(st: &State) -> Option<&CStr> {
+    st.opt_file_label.as_deref()
 }
 
 // Helper: opt_exec_label as Option<&CStr>.
-unsafe fn opt_exec_label_opt(st: &State) -> Option<&CStr> {
-    if st.opt_exec_label.is_null() {
-        None
-    } else {
-        Some(cstr(st.opt_exec_label))
-    }
+fn opt_exec_label_opt(st: &State) -> Option<&CStr> {
+    st.opt_exec_label.as_deref()
 }
 
 // A local StringBuilder-equivalent for overlay option assembly. utils's
@@ -1254,58 +1307,68 @@ fn sb_append_escape_for_mount_options(sb: &mut Vec<u8>, s: &[u8]) {
 
 // [spec:bubblewrap:def:bubblewrap.setup-newroot-fn]
 // [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn]
-unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
+fn setup_newroot(st: &mut State, unshare_pid: bool) {
     let mut tmp_overlay_idx = 0;
 
     let mut i = 0usize;
     while i < st.ops.len() {
+        // The op's own source/dest (as given on the command line); `source` and
+        // `dest` below are the corresponding paths under /oldroot and /newroot.
+        // Copied out so the op can be mutated while they are in use.
+        let op_source = st.ops[i].source.clone();
+        let op_dest = st.ops[i].dest.clone();
         let mut source: Option<CString> = None;
         let mut dest: Option<CString> = None;
         let mut source_mode: c_int = 0;
 
-        if !st.ops[i].source.is_null() && st.ops[i].typ != MakeSymlink {
-            let s = get_oldroot_path(cstr(st.ops[i].source));
-            source_mode = get_file_mode(&s);
-            if source_mode < 0 {
-                if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST) && errno() == libc::ENOENT
-                {
-                    i += 1;
-                    continue; // Ignore and move on
+        if let Some(op_source) = op_source.as_deref() {
+            if st.ops[i].kind != MakeSymlink {
+                let s = get_oldroot_path(op_source);
+                source_mode = get_file_mode(&s);
+                if source_mode < 0 {
+                    if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
+                        && errno() == libc::ENOENT
+                    {
+                        i += 1;
+                        continue; // Ignore and move on
+                    }
+                    die_with_error(&format!(
+                        "Can't get type of source {}",
+                        op_source.to_string_lossy()
+                    ));
                 }
-                die_with_error(&format!(
-                    "Can't get type of source {}",
-                    cstr(st.ops[i].source).to_string_lossy()
-                ));
+                source = Some(s);
             }
-            source = Some(s);
         }
 
-        if !st.ops[i].dest.is_null() && !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST) {
-            let mut parent_mode: libc::mode_t = 0o755;
+        if let Some(op_dest) = op_dest.as_deref() {
+            if !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST) {
+                let mut parent_mode: libc::mode_t = 0o755;
 
-            // If we're creating a file that is inaccessible by the owning group,
-            // try to achieve least-astonishment by creating parents also
-            // inaccessible by that group.
-            if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o070) == 0 {
-                parent_mode &= !0o050;
-            }
+                // If we're creating a file that is inaccessible by the owning
+                // group, try to achieve least-astonishment by creating parents
+                // also inaccessible by that group.
+                if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o070) == 0 {
+                    parent_mode &= !0o050;
+                }
 
-            // The same, but for users other than the owner and group.
-            if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o007) == 0 {
-                parent_mode &= !0o005;
-            }
+                // The same, but for users other than the owner and group.
+                if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o007) == 0 {
+                    parent_mode &= !0o005;
+                }
 
-            let d = get_newroot_path(cstr(st.ops[i].dest));
-            if mkdir_with_parents(&d, parent_mode, false) != 0 {
-                die_with_error(&format!(
-                    "Can't mkdir parents for {}",
-                    cstr(st.ops[i].dest).to_string_lossy()
-                ));
+                let d = get_newroot_path(op_dest);
+                if mkdir_with_parents(&d, parent_mode, false) != 0 {
+                    die_with_error(&format!(
+                        "Can't mkdir parents for {}",
+                        op_dest.to_string_lossy()
+                    ));
+                }
+                dest = Some(d);
             }
-            dest = Some(d);
         }
 
-        match st.ops[i].typ {
+        match st.ops[i].kind {
             RoBindMount | DevBindMount | BindMount => {
                 let dest = dest.as_ref().unwrap();
                 let source = source.as_ref().unwrap();
@@ -1313,13 +1376,13 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     if ensure_dir(dest, 0o755) != 0 {
                         die_with_error(&format!(
                             "Can't mkdir {}",
-                            cstr(st.ops[i].dest).to_string_lossy()
+                            op_dest.as_ref().unwrap().to_string_lossy()
                         ));
                     }
                 } else if ensure_file(dest, 0o444) != 0 {
                     die_with_error(&format!(
                         "Can't create file at {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
@@ -1329,19 +1392,20 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     bind_flags |= BindOptions::FAIL_OPEN;
                 }
 
-                if st.ops[i].typ == RoBindMount {
+                if st.ops[i].kind == RoBindMount {
                     bind_flags |= BindOptions::READONLY;
                 }
 
-                if st.ops[i].typ == DevBindMount {
+                if st.ops[i].kind == DevBindMount {
                     bind_flags |= BindOptions::DEVICES;
                 }
 
-                setup_op_bind_mount(st, bind_flags, source.as_ptr(), dest.as_ptr());
+                setup_op_bind_mount(st, bind_flags, source, dest);
 
                 if st.ops[i].fd >= 0 {
                     // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
-                    let fd_st = match fstat(BorrowedFd::borrow_raw(st.ops[i].fd)) {
+                    // SAFETY: the fd is owned by the op and still open here.
+                    let fd_st = match fstat(unsafe { BorrowedFd::borrow_raw(st.ops[i].fd) }) {
                         Ok(s) => s,
                         Err(e) => {
                             set_errno_from(e);
@@ -1363,7 +1427,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         die_with_error("Race condition binding dirfd");
                     }
 
-                    libc::close(st.ops[i].fd);
+                    // SAFETY: the fd is owned by the op and is cleared below.
+                    unsafe { libc::close(st.ops[i].fd) };
                     st.ops[i].fd = -1;
                 }
             }
@@ -1376,18 +1441,20 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
-                if !st.ops[i].source.is_null() {
+                if let Some(op_source) = op_source.as_deref() {
                     sb_append(&mut sb, b"upperdir=/oldroot");
-                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, op_source.to_bytes());
                     sb_append(&mut sb, b",workdir=/oldroot");
                     i += 1;
-                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
+                    // The workdir lives in the OverlaySrc op that follows.
+                    let workdir = st.ops[i].source.as_deref().unwrap();
+                    sb_append_escape_for_mount_options(&mut sb, workdir.to_bytes());
                     sb_append(&mut sb, b",");
-                } else if st.ops[i].typ == TmpOverlayMount {
+                } else if st.ops[i].kind == TmpOverlayMount {
                     sb_append(
                         &mut sb,
                         format!(
@@ -1400,12 +1467,13 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
 
                 sb_append(&mut sb, b"lowerdir=/oldroot");
-                while i + 1 < st.ops.len() && st.ops[i + 1].typ == OverlaySrc {
+                while i + 1 < st.ops.len() && st.ops[i + 1].kind == OverlaySrc {
                     i += 1;
                     if multi_src {
                         sb_append(&mut sb, b":/oldroot");
                     }
-                    sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
+                    let src = st.ops[i].source.as_deref().unwrap();
+                    sb_append_escape_for_mount_options(&mut sb, src.to_bytes());
                     multi_src = true;
                 }
 
@@ -1469,7 +1537,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
@@ -1490,12 +1558,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     }
                 } else {
                     // Use system procfs, as we share pid namespace anyway
-                    setup_op_bind_mount(
-                        st,
-                        BindOptions::empty(),
-                        c"oldroot/proc".as_ptr(),
-                        dest.as_ptr(),
-                    );
+                    setup_op_bind_mount(st, BindOptions::empty(), c"oldroot/proc", dest);
                 }
 
                 // Cover weird old subdirs of /proc that could be problematic.
@@ -1515,12 +1578,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         die_with_error(&format!("Can't access {}", subdir.to_string_lossy()));
                     }
 
-                    setup_op_bind_mount(
-                        st,
-                        BindOptions::READONLY,
-                        subdir.as_ptr(),
-                        subdir.as_ptr(),
-                    );
+                    setup_op_bind_mount(st, BindOptions::READONLY, &subdir, &subdir);
                 }
             }
 
@@ -1529,11 +1587,11 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
-                setup_op_tmpfs_mount(st, 0o755, 0, dest.as_ptr());
+                setup_op_tmpfs_mount(st, 0o755, 0, dest);
 
                 let devnodes: [&CStr; 6] =
                     [c"null", c"zero", c"full", c"random", c"urandom", c"tty"];
@@ -1543,27 +1601,22 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     if create_file(&node_dest, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "Can't create file {}/{}",
-                            cstr(st.ops[i].dest).to_string_lossy(),
+                            op_dest.as_ref().unwrap().to_string_lossy(),
                             node.to_string_lossy()
                         ));
                     }
-                    setup_op_bind_mount(
-                        st,
-                        BindOptions::DEVICES,
-                        node_src.as_ptr(),
-                        node_dest.as_ptr(),
-                    );
+                    setup_op_bind_mount(st, BindOptions::DEVICES, &node_src, &node_dest);
                 }
 
                 let stdionodes: [&CStr; 3] = [c"stdin", c"stdout", c"stderr"];
-                for (i, node) in stdionodes.iter().enumerate() {
-                    let target = xasprintf(&format!("/proc/self/fd/{i}"));
+                for (fd_num, node) in stdionodes.iter().enumerate() {
+                    let target = xasprintf(&format!("/proc/self/fd/{fd_num}"));
                     let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
                     if let Err(e) = symlink(target.as_c_str(), node_dest.as_c_str()) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create symlink {}/{}",
-                            cstr(st.ops[i].dest).to_string_lossy(),
+                            op_dest.as_ref().unwrap().to_string_lossy(),
                             node.to_string_lossy()
                         ));
                     }
@@ -1600,7 +1653,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/shm",
-                            cstr(st.ops[i].dest).to_string_lossy()
+                            op_dest.as_ref().unwrap().to_string_lossy()
                         ));
                     }
 
@@ -1608,7 +1661,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/devpts",
-                            cstr(st.ops[i].dest).to_string_lossy()
+                            op_dest.as_ref().unwrap().to_string_lossy()
                         ));
                     }
 
@@ -1630,29 +1683,28 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't make symlink at {}/ptmx",
-                            cstr(st.ops[i].dest).to_string_lossy()
+                            op_dest.as_ref().unwrap().to_string_lossy()
                         ));
                     }
                 }
 
                 // If stdout is a tty, create a /dev/console pointing to it.
-                if !st.host_tty_dev.is_null() && *st.host_tty_dev != 0 {
-                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(cstr(st.host_tty_dev)));
+                let host_tty_dev = st
+                    .host_tty_dev
+                    .as_deref()
+                    .filter(|tty| !tty.to_bytes().is_empty());
+                if let Some(host_tty_dev) = host_tty_dev {
+                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(host_tty_dev));
                     let dest_console = strconcat(Some(dest), Some(c"/console"));
 
                     if create_file(&dest_console, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "creating {}/console",
-                            cstr(st.ops[i].dest).to_string_lossy()
+                            op_dest.as_ref().unwrap().to_string_lossy()
                         ));
                     }
 
-                    setup_op_bind_mount(
-                        st,
-                        BindOptions::DEVICES,
-                        src_tty_dev.as_ptr(),
-                        dest_console.as_ptr(),
-                    );
+                    setup_op_bind_mount(st, BindOptions::DEVICES, &src_tty_dev, &dest_console);
                 }
             }
 
@@ -1664,11 +1716,11 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
-                setup_op_tmpfs_mount(st, st.ops[i].perms as u32, st.ops[i].size, dest.as_ptr());
+                setup_op_tmpfs_mount(st, st.ops[i].perms as u32, st.ops[i].size, dest);
             }
 
             MountMqueue => {
@@ -1676,7 +1728,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
@@ -1703,16 +1755,16 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, st.ops[i].perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
             }
 
             Chmod => {
-                assert!(!st.ops[i].dest.is_null());
+                let op_dest = op_dest.as_ref().unwrap();
                 // We used NO_CREATE_DEST so we have to use get_newroot_path().
                 assert!(dest.is_none());
-                let d = get_newroot_path(cstr(st.ops[i].dest));
+                let d = get_newroot_path(op_dest);
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
@@ -1722,7 +1774,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     die_with_error(&format!(
                         "Can't chmod {} {}",
                         octal_hash(st.ops[i].perms as u32),
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
             }
@@ -1732,86 +1784,97 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                let dest_fd = libc::creat(dest.as_ptr(), st.ops[i].perms as libc::mode_t);
+                // SAFETY: `dest` is a NUL-terminated path we own.
+                let dest_fd =
+                    unsafe { libc::creat(dest.as_ptr(), st.ops[i].perms as libc::mode_t) };
                 if dest_fd == -1 {
                     die_with_error(&format!(
                         "Can't create file {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
                 if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
                     die_with_error(&format!(
                         "Can't write data to file {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.as_ref().unwrap().to_string_lossy()
                     ));
                 }
 
-                libc::close(st.ops[i].fd);
+                // SAFETY: both descriptors are owned here and not used again.
+                unsafe { libc::close(st.ops[i].fd) };
                 st.ops[i].fd = -1;
-                libc::close(dest_fd);
+                unsafe { libc::close(dest_fd) };
             }
 
             MakeBindFile | MakeRoBindFile => {
                 let dest = dest.as_ref().unwrap();
+                let op_dest = op_dest.as_ref().unwrap();
                 let mut tempfile = *b"/bindfileXXXXXX\0";
 
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                let dest_fd = libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char);
+                // SAFETY: mkstemp() rewrites the trailing XXXXXX of the local
+                // NUL-terminated template in place.
+                let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char) };
                 if dest_fd == -1 {
                     die_with_error(&format!(
                         "Can't create tmpfile for {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
 
-                if libc::fchmod(dest_fd, st.ops[i].perms as libc::mode_t) != 0 {
+                // SAFETY: dest_fd was just opened by mkstemp().
+                if unsafe { libc::fchmod(dest_fd, st.ops[i].perms as libc::mode_t) } != 0 {
                     die_with_error(&format!(
                         "Can't set mode {} on file to be used for {}",
                         octal_hash(st.ops[i].perms as u32),
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
 
                 if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
                     die_with_error(&format!(
                         "Can't write data to file {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
 
-                libc::close(st.ops[i].fd);
+                // SAFETY: both descriptors are owned here and not used again.
+                unsafe { libc::close(st.ops[i].fd) };
                 st.ops[i].fd = -1;
-                libc::close(dest_fd);
+                unsafe { libc::close(dest_fd) };
 
                 if ensure_file(dest, 0o444) != 0 {
                     die_with_error(&format!(
                         "Can't create file at {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
 
+                let tempfile = CStr::from_bytes_until_nul(&tempfile).unwrap();
                 setup_op_bind_mount(
                     st,
-                    if st.ops[i].typ == MakeRoBindFile {
+                    if st.ops[i].kind == MakeRoBindFile {
                         BindOptions::READONLY
                     } else {
                         BindOptions::empty()
                     },
-                    tempfile.as_ptr() as *const c_char,
-                    dest.as_ptr(),
+                    tempfile,
+                    dest,
                 );
 
                 // Remove the file so the app can't get to it in any other way.
-                let _ = unlink(CStr::from_bytes_until_nul(&tempfile).unwrap());
+                let _ = unlink(tempfile);
             }
 
             MakeSymlink => {
-                assert!(!st.ops[i].source.is_null()); // guaranteed by the constructor
+                // source is guaranteed by the constructor
+                let op_source = op_source.as_ref().unwrap();
+                let op_dest = op_dest.as_ref().unwrap();
                 let dest = dest.as_ref().unwrap();
-                if let Err(e) = symlink(cstr(st.ops[i].source), dest.as_c_str()) {
+                if let Err(e) = symlink(op_source.as_c_str(), dest.as_c_str()) {
                     set_errno_from(e);
                     if errno() == libc::EEXIST {
                         let existing = readlink_malloc(dest);
@@ -1820,53 +1883,53 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                                 if errno() == libc::EINVAL {
                                     die(&format!(
                                         "Can't make symlink at {}: destination exists and is not a symlink",
-                                        cstr(st.ops[i].dest).to_string_lossy()
+                                        op_dest.to_string_lossy()
                                     ));
                                 } else {
                                     die_with_error(&format!(
                                         "Can't make symlink at {}: destination exists, and cannot read symlink target",
-                                        cstr(st.ops[i].dest).to_string_lossy()
+                                        op_dest.to_string_lossy()
                                     ));
                                 }
                             }
                             Some(e) => e,
                         };
 
-                        if existing.as_bytes() == cstr(st.ops[i].source).to_bytes() {
+                        if existing.as_bytes() == op_source.to_bytes() {
                             i += 1;
                             continue;
                         }
 
                         die(&format!(
                             "Can't make symlink at {}: existing destination is {}",
-                            cstr(st.ops[i].dest).to_string_lossy(),
+                            op_dest.to_string_lossy(),
                             existing.to_string_lossy()
                         ));
                     }
                     die_with_error(&format!(
                         "Can't make symlink at {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
             }
 
             SetHostname => {
-                assert!(!st.ops[i].dest.is_null()); // guaranteed by the constructor
-                if st.ops[i].dest.is_null() {
+                // dest is guaranteed by the constructor
+                let Some(op_dest) = op_dest.as_ref() else {
                     die("Hostname argument is NULL");
-                }
-                if let Err(e) = rustix::system::sethostname(cstr(st.ops[i].dest).to_bytes()) {
+                };
+                if let Err(e) = rustix::system::sethostname(op_dest.to_bytes()) {
                     set_errno_from(e);
                     die_with_error(&format!(
                         "Can't set hostname to {}",
-                        cstr(st.ops[i].dest).to_string_lossy()
+                        op_dest.to_string_lossy()
                     ));
                 }
             }
 
             OverlaySrc => {
                 // handled by OverlayMount
-                die(&format!("Unexpected type {}", st.ops[i].typ as c_int));
+                die(&format!("Unexpected type {}", st.ops[i].kind as c_int));
             }
         }
 
@@ -1877,11 +1940,12 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
 // Do not leak file descriptors already used by setup_newroot(st, )
 // [spec:bubblewrap:def:bubblewrap.close-ops-fd-fn]
 // [spec:bubblewrap:sem:bubblewrap.close-ops-fd-fn]
-unsafe fn close_ops_fd(st: &mut State) {
+fn close_ops_fd(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
         if st.ops[i].fd != -1 {
-            libc::close(st.ops[i].fd);
+            // SAFETY: the descriptor is owned by the op and is cleared below.
+            unsafe { libc::close(st.ops[i].fd) };
             st.ops[i].fd = -1;
         }
         i += 1;
@@ -1891,24 +1955,29 @@ unsafe fn close_ops_fd(st: &mut State) {
 // We need to resolve relative symlinks in the sandbox before we chroot.
 // [spec:bubblewrap:def:bubblewrap.resolve-symlinks-in-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.resolve-symlinks-in-ops-fn]
-unsafe fn resolve_symlinks_in_ops(st: &mut State) {
+fn resolve_symlinks_in_ops(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
-        match st.ops[i].typ {
+        match st.ops[i].kind {
             RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
-                let old_source = st.ops[i].source;
-                st.ops[i].source = libc::realpath(old_source, ptr::null_mut());
-                if st.ops[i].source.is_null() {
-                    if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
-                        && errno() == libc::ENOENT
+                let old_source = st.ops[i].source.clone().unwrap();
+                // SAFETY: realpath() reads the NUL-terminated path we own and
+                // returns either NULL or a malloc'd string we copy and free.
+                let resolved = unsafe { libc::realpath(old_source.as_ptr(), ptr::null_mut()) };
+                if resolved.is_null() {
+                    // On failure C left op->source as it was.
+                    if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
+                        && errno() == libc::ENOENT)
                     {
-                        st.ops[i].source = old_source;
-                    } else {
                         die_with_error(&format!(
                             "Can't find source path {}",
-                            cstr(old_source).to_string_lossy()
+                            old_source.to_string_lossy()
                         ));
                     }
+                } else {
+                    let source = unsafe { CStr::from_ptr(resolved) }.to_owned();
+                    unsafe { libc::free(resolved as *mut c_void) };
+                    st.ops[i].source = Some(source);
                 }
             }
             _ => {}
@@ -1926,8 +1995,11 @@ fn print_version_and_exit() -> ! {
 
 // [spec:bubblewrap:def:bubblewrap.is-modifier-option-fn]
 // [spec:bubblewrap:sem:bubblewrap.is-modifier-option-fn]
-unsafe fn is_modifier_option(option: *const c_char) -> c_int {
-    (cstr(option) == c"--perms" || cstr(option) == c"--size") as c_int
+// Kept as a faithful port of the C helper; the clap front end applies the same
+// test by option name (see apply_matches), so nothing calls this.
+#[allow(dead_code)]
+fn is_modifier_option(option: &CStr) -> c_int {
+    (option == c"--perms" || option == c"--size") as c_int
 }
 
 // [spec:bubblewrap:def:bubblewrap.warn-only-last-option-fn]
@@ -1938,24 +2010,27 @@ fn warn_only_last_option(name: &str) {
 
 // [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
-unsafe fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<*const c_char>) {
+fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<CString>) {
     // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount
     // ops. The C code read the preceding --overlay-src values by walking argv
     // backwards (nearest first); here they were pushed to `pending` in the order
     // they appeared, so popping reproduces that nearest-first (reverse) order.
     while let Some(src) = pending.pop() {
         let op = setup_op_new(st, OverlaySrc);
-        st.ops[op].source = src;
+        st.ops[op].source = Some(src);
     }
     st.next_overlay_src_count = 0;
 }
 
-// Parse an fd/number argument like the C helper pattern; returns None if the
-// string is empty or not fully consumed.
-unsafe fn strtol_full(s: *const c_char, base: c_int) -> (libc::c_long, bool) {
+// Parse an fd/number argument like the C helper pattern; the flag is false if
+// the string is empty or was not fully consumed.
+fn strtol_full(s: &CStr, base: c_int) -> (libc::c_long, bool) {
     let mut endptr: *mut c_char = ptr::null_mut();
-    let v = libc::strtol(s, &mut endptr, base);
-    let valid = *s != 0 && *endptr == 0;
+    // SAFETY: `s` is NUL-terminated, and strtol() leaves `endptr` pointing
+    // inside it (at the terminator when the whole string was consumed).
+    let v = unsafe { libc::strtol(s.as_ptr(), &mut endptr, base) };
+    let consumed = endptr as usize - s.as_ptr() as usize;
+    let valid = !s.to_bytes().is_empty() && consumed == s.to_bytes().len();
     (v, valid)
 }
 
@@ -2100,16 +2175,10 @@ fn build_command() -> clap::Command {
     )
 }
 
-// Turn an owned CString value into a stable *const c_char (leaked for the
-// process lifetime, as the C code kept argv strings around).
-fn leak_value(c: &CStr) -> *const c_char {
-    leak_cstring(CString::new(c.to_bytes()).unwrap())
-}
-
 // Parse an fd argument exactly like the C parser (base-10, fully consumed,
 // non-negative), dying with the same diagnostic otherwise.
-unsafe fn parse_fd_arg(c: &CStr) -> c_int {
-    let (v, ok) = strtol_full(c.as_ptr(), 10);
+fn parse_fd_arg(c: &CStr) -> c_int {
+    let (v, ok) = strtol_full(c, 10);
     let fd = v as c_int;
     if !ok || fd < 0 {
         die(&format!("Invalid fd: {}", c.to_string_lossy()));
@@ -2132,13 +2201,12 @@ unsafe fn parse_fd_arg(c: &CStr) -> c_int {
 // discarded that fd's remainder (it recursed with a throwaway argv/argc and
 // then just advanced past the fd), so the command must live on the original
 // argv, not inside an fd.
-unsafe fn expand_args(
+fn expand_args(
     st: &mut State,
-    argc: c_int,
-    argv: *const *const c_char,
+    argv: &[CString],
     in_file: bool,
     total_parsed_argc: &mut c_int,
-    out: &mut Vec<*const c_char>,
+    out: &mut Vec<CString>,
 ) {
     // I can't imagine a case where someone wants more than this.
     const MAX_ARGS: c_int = 9000;
@@ -2147,10 +2215,10 @@ unsafe fn expand_args(
         die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
     }
 
-    let mut i: c_int = 0;
+    let argc = argv.len();
+    let mut i = 0usize;
     while i < argc {
-        let arg = *argv.offset(i as isize);
-        let a = cstr(arg);
+        let a = argv[i].as_c_str();
         let remaining = argc - i;
 
         if a == c"--help" {
@@ -2166,72 +2234,47 @@ unsafe fn expand_args(
                 die("--args takes an argument");
             }
 
-            let (the_fd_l, ok) = strtol_full(*argv.offset((i + 1) as isize), 10);
+            let (the_fd_l, ok) = strtol_full(&argv[i + 1], 10);
             let the_fd = the_fd_l as c_int;
             if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset((i + 1) as isize)).to_string_lossy()
-                ));
+                die(&format!("Invalid fd: {}", argv[i + 1].to_string_lossy()));
             }
 
-            // st.opt_args_data is a recursive argv array we must keep allocated
-            // until exit time.
+            // st.opt_args_data owns the raw stream the arguments are cut from.
             let data = load_file_data(the_fd);
             let data = match data {
                 Some(d) => d,
                 None => die_with_error("Can't read --args data"),
             };
+            // load_file_data always adds a nul terminator; `data_len` is the
+            // byte count without it.
             let data_len = data.len() - 1;
-            st.opt_args_data = Vec::leak(data).as_mut_ptr() as *mut c_char;
-            libc::close(the_fd);
+            st.opt_args_data = data;
+            // SAFETY: the fd came from the command line and we take it over,
+            // exactly as the C code did.
+            unsafe { libc::close(the_fd) };
 
-            let data_start = st.opt_args_data;
-            let data_end = data_start.add(data_len);
-            let mut data_argc = 0;
-
-            let mut p = data_start;
-            while !p.is_null() && p < data_end {
-                data_argc += 1;
+            // Cut the stream into NUL-separated arguments the way the C loop
+            // did: a token runs to the next NUL, and a final unterminated
+            // token is still an argument (the added terminator ends it), but a
+            // trailing NUL does not start an empty one.
+            let mut data_argv: Vec<CString> = Vec::new();
+            let data = &st.opt_args_data[..data_len];
+            let mut p = 0usize;
+            while p < data_len {
                 *total_parsed_argc += 1;
                 if *total_parsed_argc > MAX_ARGS {
                     die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
                 }
-                let rem = data_end.offset_from(p) as usize;
-                let found = libc::memchr(p as *const c_void, 0, rem);
-                p = if found.is_null() {
-                    ptr::null_mut()
-                } else {
-                    (found as *mut c_char).add(1)
-                };
+                let end = data[p..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .map_or(data_len, |k| p + k);
+                data_argv.push(CString::new(&data[p..end]).unwrap());
+                p = end + 1;
             }
 
-            let mut data_argv: Vec<*const c_char> = vec![ptr::null(); (data_argc + 1) as usize];
-
-            let mut k = 0usize;
-            let mut p = data_start;
-            while !p.is_null() && p < data_end {
-                // load_file_data always adds a nul terminator.
-                data_argv[k] = p;
-                k += 1;
-                let rem = data_end.offset_from(p) as usize;
-                let found = libc::memchr(p as *const c_void, 0, rem);
-                p = if found.is_null() {
-                    ptr::null_mut()
-                } else {
-                    (found as *mut c_char).add(1)
-                };
-            }
-
-            expand_args(
-                st,
-                data_argc,
-                data_argv.as_ptr(),
-                true,
-                total_parsed_argc,
-                out,
-            );
-            drop(data_argv);
+            expand_args(st, &data_argv, true, total_parsed_argc, out);
 
             i += 2;
             continue;
@@ -2240,37 +2283,25 @@ unsafe fn expand_args(
             // command (clap strips the leading `--`). Inside an arguments file
             // the C parser discarded the remainder instead of running it.
             if !in_file {
-                let mut j = i;
-                while j < argc {
-                    out.push(*argv.offset(j as isize));
-                    j += 1;
-                }
+                out.extend_from_slice(&argv[i..]);
             }
             return;
         } else if let Some(spec) = opt_spec(a) {
             // A known option: emit it together with its value tokens, grabbed by
             // count (verbatim, exactly like the C parser).
-            if remaining - 1 < spec.arity as c_int {
+            if remaining - 1 < spec.arity as usize {
                 die(spec.short_err);
             }
-            let mut j: c_int = 0;
-            while j <= spec.arity as c_int {
-                out.push(*argv.offset((i + j) as isize));
-                j += 1;
-            }
-            i += 1 + spec.arity as c_int;
+            out.extend_from_slice(&argv[i..=i + spec.arity as usize]);
+            i += 1 + spec.arity as usize;
             continue;
-        } else if *arg == b'-' as c_char {
+        } else if a.to_bytes().first() == Some(&b'-') {
             die(&format!("Unknown option {}", a.to_string_lossy()));
         } else {
             // A bare word: the command starts here. Inside an arguments file the
             // C parser discarded it instead.
             if !in_file {
-                let mut j = i;
-                while j < argc {
-                    out.push(*argv.offset(j as isize));
-                    j += 1;
-                }
+                out.extend_from_slice(&argv[i..]);
             }
             return;
         }
@@ -2281,12 +2312,7 @@ unsafe fn expand_args(
 // exact ordering-sensitive diagnostics) of the corresponding branch of the C
 // parser. `vals` holds the option's values as owned CStrings; `pending` carries
 // the not-yet-consumed --overlay-src sources.
-unsafe fn process_option(
-    st: &mut State,
-    name: &str,
-    vals: &[CString],
-    pending: &mut Vec<*const c_char>,
-) {
+fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<CString>) {
     match name {
         "level-prefix" => {
             BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
@@ -2319,41 +2345,41 @@ unsafe fn process_option(
         "not-a-security-boundary" => st.opt_not_a_security_boundary = true,
 
         "argv0" => {
-            if !st.opt_argv0.is_null() {
+            if st.opt_argv0.is_some() {
                 die("--argv0 used multiple times");
             }
-            st.opt_argv0 = leak_value(&vals[0]);
+            st.opt_argv0 = Some(vals[0].clone());
         }
         "chdir" => {
-            if !st.opt_chdir_path.is_null() {
+            if st.opt_chdir_path.is_some() {
                 warn_only_last_option("--chdir");
             }
-            st.opt_chdir_path = leak_value(&vals[0]);
+            st.opt_chdir_path = Some(vals[0].clone());
         }
         "remount-ro" => {
             let op = setup_op_new(st, RemountRoNoRecursive);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
         }
         "bind" | "bind-try" => {
             let op = setup_op_new(st, BindMount);
-            st.ops[op].source = leak_value(&vals[0]);
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].source = Some(vals[0].clone());
+            st.ops[op].dest = Some(vals[1].clone());
             if name == "bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
         }
         "ro-bind" | "ro-bind-try" => {
             let op = setup_op_new(st, RoBindMount);
-            st.ops[op].source = leak_value(&vals[0]);
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].source = Some(vals[0].clone());
+            st.ops[op].dest = Some(vals[1].clone());
             if name == "ro-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
         }
         "dev-bind" | "dev-bind-try" => {
             let op = setup_op_new(st, DevBindMount);
-            st.ops[op].source = leak_value(&vals[0]);
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].source = Some(vals[0].clone());
+            st.ops[op].dest = Some(vals[1].clone());
             if name == "dev-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
@@ -2365,23 +2391,23 @@ unsafe fn process_option(
             } else {
                 setup_op_new(st, BindMount)
             };
-            st.ops[op].source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
+            st.ops[op].source = Some(xasprintf(&format!("/proc/self/fd/{src_fd}")));
             st.ops[op].fd = src_fd;
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].dest = Some(vals[1].clone());
         }
         "overlay-src" => {
             st.next_overlay_src_count += 1;
-            pending.push(leak_value(&vals[0]));
+            pending.push(vals[0].clone());
         }
         "overlay" => {
             if st.next_overlay_src_count < 1 {
                 die("--overlay requires at least one --overlay-src");
             }
             let op = setup_op_new(st, OverlayMount);
-            st.ops[op].source = leak_value(&vals[0]);
+            st.ops[op].source = Some(vals[0].clone());
             let workdir_op = setup_op_new(st, OverlaySrc);
-            st.ops[workdir_op].source = leak_value(&vals[1]);
-            st.ops[op].dest = leak_value(&vals[2]);
+            st.ops[workdir_op].source = Some(vals[1].clone());
+            st.ops[op].dest = Some(vals[2].clone());
             make_setup_overlay_src_ops(st, pending);
         }
         "tmp-overlay" => {
@@ -2389,7 +2415,7 @@ unsafe fn process_option(
                 die("--tmp-overlay requires at least one --overlay-src");
             }
             let op = setup_op_new(st, TmpOverlayMount);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
             make_setup_overlay_src_ops(st, pending);
             st.opt_tmp_overlay_count += 1;
         }
@@ -2398,38 +2424,38 @@ unsafe fn process_option(
                 die("--ro-overlay requires at least two --overlay-src");
             }
             let op = setup_op_new(st, RoOverlayMount);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
             make_setup_overlay_src_ops(st, pending);
         }
         "proc" => {
             let op = setup_op_new(st, MountProc);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
         }
         "exec-label" => {
-            if !st.opt_exec_label.is_null() {
+            if st.opt_exec_label.is_some() {
                 warn_only_last_option("--exec-label");
             }
-            st.opt_exec_label = leak_value(&vals[0]);
-            utils::die_unless_label_valid(cstr(st.opt_exec_label));
+            st.opt_exec_label = Some(vals[0].clone());
+            utils::die_unless_label_valid(&vals[0]);
         }
         "file-label" => {
-            if !st.opt_file_label.is_null() {
+            if st.opt_file_label.is_some() {
                 warn_only_last_option("--file-label");
             }
-            st.opt_file_label = leak_value(&vals[0]);
-            utils::die_unless_label_valid(cstr(st.opt_file_label));
-            if utils::label_create_file(Some(cstr(st.opt_file_label))) != 0 {
+            st.opt_file_label = Some(vals[0].clone());
+            utils::die_unless_label_valid(&vals[0]);
+            if utils::label_create_file(Some(&vals[0])) != 0 {
                 die_with_error("--file-label setup failed");
             }
         }
         "dev" => {
             let op = setup_op_new(st, MountDev);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
             st.opt_needs_devpts = true;
         }
         "tmpfs" => {
             let op = setup_op_new(st, MountTmpfs);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
 
             // We historically hard-coded the mode of a tmpfs as 0755.
             if st.next_perms >= 0 {
@@ -2445,11 +2471,11 @@ unsafe fn process_option(
         }
         "mqueue" => {
             let op = setup_op_new(st, MountMqueue);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
         }
         "dir" => {
             let op = setup_op_new(st, MakeDir);
-            st.ops[op].dest = leak_value(&vals[0]);
+            st.ops[op].dest = Some(vals[0].clone());
 
             // We historically hard-coded the mode of a --dir as 0755.
             if st.next_perms >= 0 {
@@ -2463,7 +2489,7 @@ unsafe fn process_option(
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].dest = Some(vals[1].clone());
 
             // We historically hard-coded the mode of a --file as 0666.
             if st.next_perms >= 0 {
@@ -2477,7 +2503,7 @@ unsafe fn process_option(
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].dest = Some(vals[1].clone());
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
             if st.next_perms >= 0 {
@@ -2491,7 +2517,7 @@ unsafe fn process_option(
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeRoBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].dest = Some(vals[1].clone());
 
             if st.next_perms >= 0 {
                 st.ops[op].perms = st.next_perms;
@@ -2502,11 +2528,11 @@ unsafe fn process_option(
         }
         "symlink" => {
             let op = setup_op_new(st, MakeSymlink);
-            st.ops[op].source = leak_value(&vals[0]);
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].source = Some(vals[0].clone());
+            st.ops[op].dest = Some(vals[1].clone());
         }
         "lock-file" => {
-            lock_file_new(st, leak_value(&vals[0]));
+            lock_file_new(st, vals[0].clone());
         }
         "sync-fd" => {
             if st.opt_sync_fd != -1 {
@@ -2552,8 +2578,9 @@ unsafe fn process_option(
                 die("--add-seccomp-fd cannot be combined with --seccomp");
             }
             let mut the_fd = parse_fd_arg(&vals[0]);
-            // takes ownership of fd
-            seccomp_program_new(st, &mut the_fd);
+            // SAFETY: takes ownership of fd, which came from the command line
+            // and is not used here afterwards.
+            unsafe { seccomp_program_new(st, &mut the_fd) };
         }
         "userns" => {
             if st.opt_userns_fd != -1 {
@@ -2583,7 +2610,7 @@ unsafe fn process_option(
             if st.opt_sandbox_uid != libc::uid_t::MAX {
                 warn_only_last_option("--uid");
             }
-            let (the_uid_l, ok) = strtol_full(vals[0].as_ptr(), 10);
+            let (the_uid_l, ok) = strtol_full(&vals[0], 10);
             let the_uid = the_uid_l as c_int;
             if !ok || the_uid < 0 {
                 die(&format!("Invalid uid: {}", vals[0].to_string_lossy()));
@@ -2594,7 +2621,7 @@ unsafe fn process_option(
             if st.opt_sandbox_gid != libc::gid_t::MAX {
                 warn_only_last_option("--gid");
             }
-            let (the_gid_l, ok) = strtol_full(vals[0].as_ptr(), 10);
+            let (the_gid_l, ok) = strtol_full(&vals[0], 10);
             let the_gid = the_gid_l as c_int;
             if !ok || the_gid < 0 {
                 die(&format!("Invalid gid: {}", vals[0].to_string_lossy()));
@@ -2602,23 +2629,24 @@ unsafe fn process_option(
             st.opt_sandbox_gid = the_gid as libc::gid_t;
         }
         "hostname" => {
-            if !st.opt_sandbox_hostname.is_null() {
+            if st.opt_sandbox_hostname.is_some() {
                 warn_only_last_option("--hostname");
             }
             let op = setup_op_new(st, SetHostname);
-            let dest = leak_value(&vals[0]);
-            st.ops[op].dest = dest;
+            st.ops[op].dest = Some(vals[0].clone());
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
-            st.opt_sandbox_hostname = dest;
+            st.opt_sandbox_hostname = Some(vals[0].clone());
         }
         "cap-add" => {
             st.opt_cap_add_or_drop_used = true;
-            if libc::strcasecmp(vals[0].as_ptr(), c"ALL".as_ptr()) == 0 {
+            if cap_name_is_all(&vals[0]) {
                 st.requested_caps[0] = 0xFFFFFFFF;
                 st.requested_caps[1] = 0xFFFFFFFF;
             } else {
                 let mut cap: c_int = 0;
-                if cap_from_name(vals[0].as_ptr(), &mut cap) < 0 {
+                // SAFETY: see cap_from_name(); the libcap symbol resolved at
+                // runtime is assumed to have the documented signature.
+                if unsafe { cap_from_name(&vals[0], &mut cap) } < 0 {
                     die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
                 }
                 if cap < 32 {
@@ -2630,12 +2658,13 @@ unsafe fn process_option(
         }
         "cap-drop" => {
             st.opt_cap_add_or_drop_used = true;
-            if libc::strcasecmp(vals[0].as_ptr(), c"ALL".as_ptr()) == 0 {
+            if cap_name_is_all(&vals[0]) {
                 st.requested_caps[0] = 0;
                 st.requested_caps[1] = 0;
             } else {
                 let mut cap: c_int = 0;
-                if cap_from_name(vals[0].as_ptr(), &mut cap) < 0 {
+                // SAFETY: as in --cap-add above.
+                if unsafe { cap_from_name(&vals[0], &mut cap) } < 0 {
                     die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
                 }
                 if cap < 32 {
@@ -2650,8 +2679,13 @@ unsafe fn process_option(
                 die("--perms given twice for the same action");
             }
             let mut endptr: *mut c_char = ptr::null_mut();
-            let perms = libc::strtoul(vals[0].as_ptr(), &mut endptr, 8);
-            if *vals[0].as_ptr() == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+            // SAFETY: the value is NUL-terminated and endptr lands inside it.
+            let perms = unsafe { libc::strtoul(vals[0].as_ptr(), &mut endptr, 8) };
+            if vals[0].to_bytes().is_empty()
+                || endptr.is_null()
+                || unsafe { *endptr } != 0
+                || perms > 0o7777
+            {
                 die("--perms takes an octal argument <= 07777");
             }
             st.next_perms = perms as c_int;
@@ -2662,12 +2696,13 @@ unsafe fn process_option(
             }
             set_errno(0); // reset errno so we can detect ERANGE from strtoull
             let mut endptr: *mut c_char = ptr::null_mut();
-            let size = libc::strtoull(vals[0].as_ptr(), &mut endptr, 0);
+            // SAFETY: the value is NUL-terminated and endptr lands inside it.
+            let size = unsafe { libc::strtoull(vals[0].as_ptr(), &mut endptr, 0) };
             // isdigit: also guards against negative numbers or preceding spaces.
             if errno() != 0
-                || libc::isdigit(*vals[0].as_ptr() as c_int) == 0
+                || !vals[0].to_bytes().first().is_some_and(u8::is_ascii_digit)
                 || endptr.is_null()
-                || *endptr != 0
+                || unsafe { *endptr } != 0
                 || size == 0
             {
                 die("--size takes a non-zero number of bytes");
@@ -2681,14 +2716,19 @@ unsafe fn process_option(
         }
         "chmod" => {
             let mut endptr: *mut c_char = ptr::null_mut();
-            let perms = libc::strtoul(vals[0].as_ptr(), &mut endptr, 8);
-            if *vals[0].as_ptr() == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+            // SAFETY: the value is NUL-terminated and endptr lands inside it.
+            let perms = unsafe { libc::strtoul(vals[0].as_ptr(), &mut endptr, 8) };
+            if vals[0].to_bytes().is_empty()
+                || endptr.is_null()
+                || unsafe { *endptr } != 0
+                || perms > 0o7777
+            {
                 die("--chmod takes an octal argument <= 07777");
             }
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.ops[op].perms = perms as c_int;
-            st.ops[op].dest = leak_value(&vals[1]);
+            st.ops[op].dest = Some(vals[1].clone());
         }
         _ => unreachable!("unhandled option {name}"),
     }
@@ -2705,7 +2745,7 @@ struct OptEvent {
 // Walk the matched options in index order, rebuilding State.ops / flags exactly
 // as the C parser did (including the modifier/overlay-src adjacency checks that
 // ran after each option), and return the collected command as an owned vector.
-unsafe fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
+fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
     let mut events: Vec<OptEvent> = Vec::new();
 
     for o in OPTS {
@@ -2753,7 +2793,7 @@ unsafe fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
 
     events.sort_by_key(|e| e.idx);
 
-    let mut pending_overlay_src: Vec<*const c_char> = Vec::new();
+    let mut pending_overlay_src: Vec<CString> = Vec::new();
 
     for ev in &events {
         process_option(st, ev.name, &ev.vals, &mut pending_overlay_src);
@@ -2789,7 +2829,7 @@ unsafe fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
 // Translate a clap parse failure into the C parser's diagnostics. Unknown
 // options and too-few-values are already rejected by expand_args, so in
 // practice this only guards against unexpected clap errors.
-unsafe fn die_from_clap_error(e: &clap::Error) -> ! {
+fn die_from_clap_error(e: &clap::Error) -> ! {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 
     if e.kind() == ErrorKind::UnknownArgument {
@@ -2803,28 +2843,20 @@ unsafe fn die_from_clap_error(e: &clap::Error) -> ! {
 
 // [spec:bubblewrap:def:bubblewrap.parse-args-fn]
 // [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
-unsafe fn parse_args(st: &mut State, argcp: *mut c_int, argvp: *mut *mut *const c_char) {
-    let argc = *argcp;
-    let argv = *argvp;
-
+// Returns the trailing COMMAND [ARGS...], which the C code left behind in
+// *argvp / *argcp.
+fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     // Pre-pass: splice in any --args FD streams (the one construct clap cannot
     // model) to obtain a single flat token stream.
-    let mut total_parsed_argc = argc;
-    let mut flat: Vec<*const c_char> = Vec::new();
-    expand_args(
-        st,
-        argc,
-        argv as *const *const c_char,
-        false,
-        &mut total_parsed_argc,
-        &mut flat,
-    );
+    let mut total_parsed_argc = args.len() as c_int;
+    let mut flat: Vec<CString> = Vec::new();
+    expand_args(st, args, false, &mut total_parsed_argc, &mut flat);
 
     // Hand the flat stream to clap for option definitions, value grouping,
     // `--`/command handling, and validation.
     let os_args: Vec<std::ffi::OsString> = flat
         .iter()
-        .map(|&p| std::ffi::OsStr::from_bytes(cstr(p).to_bytes()).to_owned())
+        .map(|c| std::ffi::OsStr::from_bytes(c.to_bytes()).to_owned())
         .collect();
 
     let matches = match build_command().try_get_matches_from(&os_args) {
@@ -2840,28 +2872,22 @@ unsafe fn parse_args(st: &mut State, argcp: *mut c_int, argvp: *mut *mut *const 
         die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
     }
 
-    // Publish the command as a leaked, NUL-terminated C argv, matching the way
-    // the C code left *argvp pointing at the remaining command.
-    let mut cmd_ptrs: Vec<*const c_char> = cmd.iter().map(|c| leak_value(c)).collect();
-    let cmd_argc = cmd_ptrs.len() as c_int;
-    cmd_ptrs.push(ptr::null());
-    let leaked: &mut [*const c_char] = cmd_ptrs.leak();
-
-    *argcp = cmd_argc;
-    *argvp = leaked.as_mut_ptr();
+    cmd
 }
 
 // [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]
 // [spec:bubblewrap:sem:bubblewrap.read-overflowids-fn]
-unsafe fn read_overflowids(st: &mut State) {
+fn read_overflowids(st: &mut State) {
     let uid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowuid");
     let uid_data = match uid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
     };
 
-    st.overflow_uid =
-        libc::strtol(uid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::uid_t;
+    // SAFETY: load_file_at() always NUL-terminates the buffer it returns.
+    st.overflow_uid = unsafe {
+        libc::strtol(uid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::uid_t
+    };
     if st.overflow_uid == 0 {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
@@ -2872,8 +2898,10 @@ unsafe fn read_overflowids(st: &mut State) {
         None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
     };
 
-    st.overflow_gid =
-        libc::strtol(gid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::gid_t;
+    // SAFETY: as above.
+    st.overflow_gid = unsafe {
+        libc::strtol(gid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::gid_t
+    };
     if st.overflow_gid == 0 {
         die("Can't parse /proc/sys/kernel/overflowgid");
     }
@@ -2881,9 +2909,11 @@ unsafe fn read_overflowids(st: &mut State) {
 
 // [spec:bubblewrap:def:bubblewrap.namespace-ids-read-fn]
 // [spec:bubblewrap:sem:bubblewrap.namespace-ids-read-fn]
-unsafe fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
+fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     let dir = xasprintf(&format!("{pid}/ns"));
-    let ns_fd = tfr_int(|| libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH));
+    // SAFETY: st.proc_fd is the process's own /proc handle and `dir` is a
+    // NUL-terminated local.
+    let ns_fd = tfr_int(|| unsafe { libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH) });
 
     if ns_fd < 0 {
         die_with_error(&format!("open /proc/{}/ns failed", dir.to_string_lossy()));
@@ -2896,7 +2926,12 @@ unsafe fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         }
 
         let name = st.ns_infos[idx].name;
-        let stat_buf = statat(BorrowedFd::borrow_raw(ns_fd), name, AtFlags::empty());
+        // SAFETY: ns_fd was opened above and stays open for the whole loop.
+        let stat_buf = statat(
+            unsafe { BorrowedFd::borrow_raw(ns_fd) },
+            name,
+            AtFlags::empty(),
+        );
 
         // if we can't get the information, ignore it
         let stat_buf = match stat_buf {
@@ -2907,12 +2942,13 @@ unsafe fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         st.ns_infos[idx].id = stat_buf.st_ino;
     }
 
-    libc::close(ns_fd);
+    // SAFETY: ns_fd was opened above and is not used again.
+    unsafe { libc::close(ns_fd) };
 }
 
 // [spec:bubblewrap:def:bubblewrap.namespace-ids-write-fn]
 // [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
-unsafe fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
+fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
     for info in st.ns_infos.iter() {
         let nsid = info.id;
 
@@ -2935,13 +2971,18 @@ unsafe fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.main-fn]
 // [spec:bubblewrap:sem:bubblewrap.main-fn]
-pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
+/// # Safety
+///
+/// `argv` must be a C-style argument vector of at least `argc` valid, live,
+/// NUL-terminated strings (as handed to a C `main()`), and `argc` must be
+/// positive. The strings are copied out, so they only have to stay valid for
+/// the duration of the call.
+pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let mut clone_flags: c_int;
 
     let mut event_fd: c_int = -1;
 
     let mut setup_finished_pipe: [c_int; 2] = [-1, -1];
-    let mut new_cwd: *const c_char;
     let mut ns_uid: libc::uid_t;
     let mut ns_gid: libc::gid_t;
     let mut intermediate_pids_sockets: [c_int; 2] = [-1, -1];
@@ -2952,7 +2993,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
     let st = &mut state;
 
     // Handle --version early, before touching privileges.
-    if argc == 2 && cstr(*argv.offset(1)) == c"--version" {
+    if argc == 2 && CStr::from_ptr(*argv.add(1)) == c"--version" {
         print_version_and_exit();
     }
 
@@ -2977,23 +3018,30 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
     // The initial code runs with high permissions, so take lots of care.
     read_overflowids(st);
 
-    st.argv0 = *argv;
+    st.argv0 = Some(CStr::from_ptr(*argv).to_owned());
 
     if libc::isatty(1) != 0 {
-        st.host_tty_dev = libc::ttyname(1);
+        let tty = libc::ttyname(1);
+        if !tty.is_null() {
+            st.host_tty_dev = Some(CStr::from_ptr(tty).to_owned());
+        }
     }
 
-    argv = argv.add(1);
-    argc -= 1;
+    // Copy the C argv (minus argv[0]) into owned strings; from here on nothing
+    // reads the caller's array.
+    let args: Vec<CString> = (1..argc)
+        .map(|k| CStr::from_ptr(*argv.add(k as usize)).to_owned())
+        .collect();
 
-    if argc <= 0 {
+    if args.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
 
-    parse_args(st, &mut argc, &mut argv);
+    // The command left over after the options, as C left it in *argvp/*argcp.
+    let cmd = parse_args(st, &args);
 
-    // suck the args into a variable to control their lifecycle (leaked already)
-    st.opt_args_data = ptr::null_mut();
+    // suck the args into a variable to control their lifecycle
+    st.opt_args_data = Vec::new();
 
     if st.opt_userns_block_fd != -1 && !st.opt_unshare_user {
         die("--userns-block-fd requires --unshare-user");
@@ -3059,7 +3107,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
         }
     }
 
-    if argc <= 0 {
+    if cmd.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
 
@@ -3078,7 +3126,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
         die("Specifying --gid requires --unshare-user or --userns");
     }
 
-    if !st.opt_unshare_uts && !st.opt_sandbox_hostname.is_null() {
+    if !st.opt_unshare_uts && st.opt_sandbox_hostname.is_some() {
         die("Specifying --hostname requires --unshare-uts");
     }
 
@@ -3097,7 +3145,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
     }
 
     // We need *some* mountpoint where we can mount the root tmpfs.
-    let base_path: *const c_char = c"/tmp".as_ptr();
+    let base_path: &CStr = c"/tmp";
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
         event_fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
@@ -3359,7 +3407,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
     // Create a tmpfs which we will use as / in the namespace
     if let Err(e) = mount(
         c"tmpfs",
-        cstr(base_path),
+        base_path,
         c"tmpfs",
         MountFlags::NODEV | MountFlags::NOSUID,
         None::<&CStr>,
@@ -3368,10 +3416,21 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
         die_with_mount_error("Failed to mount tmpfs");
     }
 
-    let old_cwd: *mut c_char = get_current_dir_name();
+    // get_current_dir_name() returns a malloc'd string (or NULL); copy it out
+    // and release it here rather than at exit, as the C code did.
+    let old_cwd: Option<CString> = {
+        let p = get_current_dir_name();
+        if p.is_null() {
+            None
+        } else {
+            let s = CStr::from_ptr(p).to_owned();
+            libc::free(p as *mut c_void);
+            Some(s)
+        }
+    };
 
     // Chdir to the new root tmpfs mount.
-    if let Err(e) = rustix::process::chdir(cstr(base_path)) {
+    if let Err(e) = rustix::process::chdir(base_path) {
         set_errno_from(e);
         die_with_error("chdir base_path");
     }
@@ -3418,7 +3477,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
         i += 1;
     }
 
-    if pivot_root(cstr(base_path), c"oldroot") != 0 {
+    if pivot_root(base_path, c"oldroot") != 0 {
         die_with_error("pivot_root");
     }
 
@@ -3559,37 +3618,37 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
 
     libc::umask(old_umask);
 
-    new_cwd = c"/".as_ptr();
-    if !st.opt_chdir_path.is_null() {
-        if let Err(e) = rustix::process::chdir(cstr(st.opt_chdir_path)) {
+    let mut new_cwd: CString = c"/".to_owned();
+    if let Some(chdir_path) = &st.opt_chdir_path {
+        if let Err(e) = rustix::process::chdir(chdir_path.as_c_str()) {
             set_errno_from(e);
-            die_with_error(&format!(
-                "Can't chdir to {}",
-                cstr(st.opt_chdir_path).to_string_lossy()
-            ));
+            die_with_error(&format!("Can't chdir to {}", chdir_path.to_string_lossy()));
         }
-        new_cwd = st.opt_chdir_path;
-    } else if !old_cwd.is_null() && rustix::process::chdir(cstr(old_cwd)).is_ok() {
+        new_cwd = chdir_path.clone();
+    } else if old_cwd
+        .as_deref()
+        .is_some_and(|c| rustix::process::chdir(c).is_ok())
+    {
         // If the old cwd is mapped in the sandbox, go there
-        new_cwd = old_cwd;
+        new_cwd = old_cwd.unwrap();
     } else {
         // If the old cwd is not mapped, go to home
         let home = libc::getenv(c"HOME".as_ptr());
-        if !home.is_null() && rustix::process::chdir(cstr(home)).is_ok() {
-            new_cwd = home;
+        if !home.is_null() {
+            let home = CStr::from_ptr(home).to_owned();
+            if rustix::process::chdir(home.as_c_str()).is_ok() {
+                new_cwd = home;
+            }
         }
     }
-    utils::xsetenv(c"PWD", cstr(new_cwd), 1);
-    if !old_cwd.is_null() {
-        libc::free(old_cwd as *mut c_void);
-    }
+    utils::xsetenv(c"PWD", &new_cwd, 1);
 
     if st.opt_new_session && libc::setsid() == -1 {
         die_with_error("setsid");
     }
 
     if utils::label_exec(opt_exec_label_opt(st)) == -1 {
-        die_with_error(&format!("label_exec {}", cstr(*argv).to_string_lossy()));
+        die_with_error(&format!("label_exec {}", cmd[0].to_string_lossy()));
     }
 
     if !st.opt_as_pid_1 && (st.opt_unshare_pid || !st.lock_files.is_empty() || st.opt_sync_fd != -1)
@@ -3617,9 +3676,7 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
                 j += 1;
             }
             dont_close[j] = -1;
-            let mut cb = |fd: c_int| -> c_int {
-                close_extra_fds(dont_close.as_mut_ptr() as *mut c_void, fd)
-            };
+            let mut cb = |fd: c_int| -> c_int { close_extra_fds(&dont_close, fd) };
             utils::fdwalk(st.proc_fd, &mut cb);
 
             return do_init(st, event_fd, pid1);
@@ -3652,19 +3709,24 @@ pub unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int
         let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
     }
 
-    let exec_path: *const c_char = *argv;
-    if !st.opt_argv0.is_null() {
-        *argv = st.opt_argv0;
+    // Hand the command to execve() as a NUL-terminated C argv, the way the C
+    // code passed on the tail of its own argv.
+    let mut cmd_argv: Vec<*const c_char> = cmd.iter().map(|c| c.as_ptr()).collect();
+    cmd_argv.push(ptr::null());
+
+    let exec_path: *const c_char = cmd_argv[0];
+    if let Some(opt_argv0) = &st.opt_argv0 {
+        cmd_argv[0] = opt_argv0.as_ptr();
     }
 
-    if libc::execvp(exec_path, argv as *const *const c_char) == -1 {
+    if libc::execvp(exec_path, cmd_argv.as_ptr()) == -1 {
         if setup_finished_pipe[1] != -1 {
             let saved_errno = errno();
             let data: u8 = 0;
             let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
             set_errno(saved_errno);
         }
-        die_with_error(&format!("execvp {}", cstr(exec_path).to_string_lossy()));
+        die_with_error(&format!("execvp {}", cmd[0].to_string_lossy()));
     }
 
     0

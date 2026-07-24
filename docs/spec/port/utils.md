@@ -658,17 +658,6 @@
 > Returns 0 once all bytes are written. Sets errno on error; a zero-
 > length write is reported as ENOSPC.
 
-> [spec:bubblewrap:def:utils.xadd-fn]
-> static size_t xadd (size_t a, size_t b)
-
-> [spec:bubblewrap:sem:utils.xadd-fn]
-> Overflow-checked size_t addition. Returns a + b when it does not
-> overflow; if the sum would overflow SIZE_MAX, calls die_oom() (prints
-> "Out of memory" and exit(1)). On GCC >= 5 it uses
-> __builtin_add_overflow(a, b, &result), dying if that reports
-> overflow, else returning result. Otherwise it checks a > SIZE_MAX - b
-> (die_oom if so) and returns a + b.
-
 > [spec:bubblewrap:def:utils.xasprintf-fn]
 > char * xasprintf (const char *format, ...)
 
@@ -688,17 +677,6 @@
 > Clears the entire process environment. Calls clearenv(); if it
 > returns non-zero (failure), calls die_with_error("clearenv failed")
 > (appends strerror(errno) and exits 1). Otherwise returns normally.
-
-> [spec:bubblewrap:def:utils.xmul-fn]
-> static size_t xmul (size_t a, size_t b)
-
-> [spec:bubblewrap:sem:utils.xmul-fn]
-> Overflow-checked size_t multiplication. Returns a * b when it does
-> not overflow; otherwise calls die_oom() (exit 1). On GCC >= 5 uses
-> __builtin_mul_overflow(a, b, &result), dying on overflow else
-> returning result. Otherwise checks: if b != 0 and a > SIZE_MAX / b,
-> die_oom(); else returns a * b (a product with b == 0 is 0 and never
-> overflows).
 
 > [spec:bubblewrap:def:utils.xsetenv-fn]
 > void xsetenv (const char *name, const char *value, int overwrite)
