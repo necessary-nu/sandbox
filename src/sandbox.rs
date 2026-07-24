@@ -1,11 +1,19 @@
-// The bubblewrap sandbox implementation — a literal port of bubblewrap.c. Links
-// the shared library modules (utils, bind_mount, network) and carries the
-// sandbox setup, argument parsing, and child-monitoring logic. Syscalls go
-// through raw `libc` in `unsafe`, mirroring the C control flow, flags, and
-// ordering exactly. C's file-scope globals are gathered into an owned `State`
-// struct that is threaded through the code by `&`/`&mut` reference; C `char *`
-// values are carried as raw `*const c_char` pointers (leaked owned CStrings),
-// mirroring the C pointer graph faithfully.
+// The bubblewrap sandbox implementation — a port of bubblewrap.c. Links the
+// shared library modules (utils, bind_mount, network) and carries the sandbox
+// setup, argument parsing, and child-monitoring logic.
+//
+// Syscalls go through `rustix` where it can express them exactly; the raw
+// `clone`, seccomp, and capability calls stay on `libc` because their flag
+// words and status ints have no faithful typed equivalent. The C control flow,
+// mount flags, and ordering are mirrored exactly — the ordering of capability
+// drops, uid/gid map writes, and the pivot_root sequences is load-bearing.
+//
+// Arguments are parsed by a `clap` front end over an arity table, with a
+// pre-pass that splices `--args` fd streams; matched options are replayed in
+// command-line order so the sequential mount-op semantics are preserved. C's
+// file-scope globals are gathered into an owned `State` threaded by
+// `&`/`&mut`; C `char *` values are carried as raw `*const c_char` pointers
+// (leaked owned CStrings), mirroring the C pointer graph.
 
 #![allow(dead_code)]
 #![allow(clippy::missing_safety_doc)]

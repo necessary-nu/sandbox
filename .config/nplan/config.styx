@@ -24,10 +24,7 @@ adoption {
 
 quality {
     function-density {
-        max-per-file 100
-    }
-    complexity {
-        cyclomatic-error 250
+        max-per-file 70
     }
     trivial-function {
         allow-names (bwrap_log set_errno_from leak_value warn xstrdup has_prefix label_mount label_create_file label_exec handle_die_with_parent block_sigchild unblock_sigchild close_ops_fd cstr leak_cstring is_modifier_option warn_only_last_option sb_append nlmsg_data rta_data print_version_and_exit)
