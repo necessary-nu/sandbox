@@ -1,26 +1,18 @@
-// The `bwrap` binary. A thin entry point: it builds a C-style argv and hands
-// control to the sandbox implementation, which lives in the shared library
-// (`bubblewrap::sandbox`, a literal port of bubblewrap.c).
+// The `bwrap` binary. A thin entry point: it collects the process arguments and
+// hands control to the sandbox implementation, which lives in the shared
+// library (`bubblewrap::sandbox`, a literal port of bubblewrap.c).
 
-use std::ffi::{c_char, c_int, CString};
-use std::mem;
+use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::process;
-use std::ptr;
 
 fn main() {
-    // Build a C-style argv (leaked so the pointers stay valid for the process
-    // lifetime, mirroring the way argv is handed to a C main()).
-    let args: Vec<CString> = std::env::args_os()
+    // The sandbox wants the arguments as NUL-terminated bytes: they end up in
+    // execvp() and in paths handed to the kernel.
+    let argv: Vec<CString> = std::env::args_os()
         .map(|a| CString::new(a.as_bytes()).unwrap())
         .collect();
-    let mut ptrs: Vec<*const c_char> = args.iter().map(|c| c.as_ptr()).collect();
-    ptrs.push(ptr::null());
-    let argc = args.len() as c_int;
-    let argv = ptrs.as_mut_ptr();
-    mem::forget(args);
-    mem::forget(ptrs);
 
-    let code = unsafe { bubblewrap::sandbox::bwrap_main(argc, argv) };
+    let code = bubblewrap::sandbox::bwrap_main(&argv);
     process::exit(code);
 }

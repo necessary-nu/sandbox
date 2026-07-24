@@ -15,11 +15,13 @@
 // `&`/`&mut`; C `char *` values are carried as owned `CString`s (they feed
 // syscalls that need NUL-terminated bytes), `NULL` becoming `None`.
 //
-// `unsafe fn` is kept only where a caller has a contract to uphold — a raw
-// argv, ownership of a raw fd, a dlsym'd symbol's ABI, or a pointer handed to
-// the kernel that must stay alive; each such function documents it under
-// `# Safety`. Everything else is a safe function with the FFI calls contained
-// in `unsafe {}` blocks.
+// `unsafe fn` is kept only where a caller has a contract to uphold — ownership
+// of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
+// pointer handed to the kernel that must stay alive; each such function
+// documents it under `# Safety`. Everything else, `bwrap_main` included, is a
+// safe function with the FFI calls contained in `unsafe {}` blocks. Numbers
+// come off the command line through the `c_strtol`/`c_strtoul` helpers, which
+// reproduce what C's `strtol`/`strtoul` would have accepted.
 
 use crate::{bind_mount, network, utils};
 
@@ -139,8 +141,6 @@ struct CapUserData {
 extern "C" {
     fn capget(hdr: *mut CapUserHeader, data: *mut CapUserData) -> c_int;
     fn capset(hdr: *const CapUserHeader, data: *const CapUserData) -> c_int;
-    // GNU extension not exposed by the libc crate; returns a malloc'd string.
-    fn get_current_dir_name() -> *mut c_char;
 }
 
 // cap_from_name(const char *, cap_value_t *) -> int; cap_value_t is int.
@@ -2022,16 +2022,132 @@ fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<CString>) {
     st.next_overlay_src_count = 0;
 }
 
+// ---------------------------------------------------------------------------
+// C-compatible integer parsing
+// ---------------------------------------------------------------------------
+// The option parser accepts exactly what the C one did, so these mirror what
+// `strtol`/`strtoul` consume rather than what `str::parse` does: leading ASCII
+// whitespace, an optional sign, an optional base prefix, then digits, stopping
+// at the first character that does not fit. Each returns the number of bytes
+// consumed (C's `endptr - nptr`, zero when no conversion happened) so callers
+// can apply the same "the whole string had to be digits" check.
+
+// Scan the numeric prefix of `bytes`, returning (negative, digits, base,
+// consumed). `digits` is empty and `consumed` is zero when no conversion is
+// possible, matching strtol() leaving `endptr` at the start of the string.
+fn scan_c_int(bytes: &[u8], base: u32) -> (bool, &[u8], u32, usize) {
+    let mut i = 0;
+    while matches!(
+        bytes.get(i),
+        Some(b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+    ) {
+        i += 1;
+    }
+
+    let mut negative = false;
+    if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        negative = bytes[i] == b'-';
+        i += 1;
+    }
+
+    // Base 0 and base 16 take an optional "0x" prefix; base 0 otherwise infers
+    // octal from a leading "0" and decimal from anything else. A "0x" that is
+    // not followed by a hex digit is not a prefix: C converts just the "0" and
+    // stops at the "x".
+    let mut base = base;
+    if (base == 0 || base == 16)
+        && bytes.get(i) == Some(&b'0')
+        && matches!(bytes.get(i + 1), Some(b'x' | b'X'))
+        && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    {
+        base = 16;
+        i += 2;
+    } else if base == 0 {
+        base = if bytes.get(i) == Some(&b'0') { 8 } else { 10 };
+    }
+
+    let start = i;
+    while bytes.get(i).is_some_and(|b| (*b as char).is_digit(base)) {
+        i += 1;
+    }
+
+    if i == start {
+        return (negative, &bytes[..0], base, 0);
+    }
+    (negative, &bytes[start..i], base, i)
+}
+
+// Accumulate scanned digits, reporting C's ERANGE as an overflow flag.
+fn accumulate_digits(digits: &[u8], base: u32) -> (u64, bool) {
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    for b in digits {
+        let d = u64::from((*b as char).to_digit(base).unwrap());
+        match acc
+            .checked_mul(u64::from(base))
+            .and_then(|a| a.checked_add(d))
+        {
+            Some(a) => acc = a,
+            None => overflow = true,
+        }
+    }
+    (acc, overflow)
+}
+
+// `strtol()`: value saturated at the c_long bounds on overflow, plus the number
+// of bytes consumed.
+fn c_strtol(bytes: &[u8], base: u32) -> (i64, usize) {
+    let (negative, digits, base, consumed) = scan_c_int(bytes, base);
+    let (acc, overflow) = accumulate_digits(digits, base);
+    let limit = if negative {
+        1u64 << 63
+    } else {
+        i64::MAX as u64
+    };
+    let v = if overflow || acc > limit {
+        if negative {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    } else if negative {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    };
+    (v, consumed)
+}
+
+// `strtoul()`/`strtoull()`: value (wrapped for a leading "-", saturated at
+// u64::MAX on overflow, as C does), bytes consumed, and whether it overflowed.
+fn c_strtoul(bytes: &[u8], base: u32) -> (u64, usize, bool) {
+    let (negative, digits, base, consumed) = scan_c_int(bytes, base);
+    let (acc, overflow) = accumulate_digits(digits, base);
+    let v = if overflow {
+        u64::MAX
+    } else if negative {
+        acc.wrapping_neg()
+    } else {
+        acc
+    };
+    (v, consumed, overflow)
+}
+
 // Parse an fd/number argument like the C helper pattern; the flag is false if
 // the string is empty or was not fully consumed.
-fn strtol_full(s: &CStr, base: c_int) -> (libc::c_long, bool) {
-    let mut endptr: *mut c_char = ptr::null_mut();
-    // SAFETY: `s` is NUL-terminated, and strtol() leaves `endptr` pointing
-    // inside it (at the terminator when the whole string was consumed).
-    let v = unsafe { libc::strtol(s.as_ptr(), &mut endptr, base) };
-    let consumed = endptr as usize - s.as_ptr() as usize;
-    let valid = !s.to_bytes().is_empty() && consumed == s.to_bytes().len();
+fn strtol_full(s: &CStr, base: u32) -> (i64, bool) {
+    let bytes = s.to_bytes();
+    let (v, consumed) = c_strtol(bytes, base);
+    let valid = !bytes.is_empty() && consumed == bytes.len();
     (v, valid)
+}
+
+// As strtol_full(), for the unsigned parsers: (value, fully consumed, ERANGE).
+fn strtoul_full(s: &CStr, base: u32) -> (u64, bool, bool) {
+    let bytes = s.to_bytes();
+    let (v, consumed, overflow) = c_strtoul(bytes, base);
+    let valid = !bytes.is_empty() && consumed == bytes.len();
+    (v, valid, overflow)
 }
 
 // ---------------------------------------------------------------------------
@@ -2678,14 +2794,8 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             if st.next_perms != -1 {
                 die("--perms given twice for the same action");
             }
-            let mut endptr: *mut c_char = ptr::null_mut();
-            // SAFETY: the value is NUL-terminated and endptr lands inside it.
-            let perms = unsafe { libc::strtoul(vals[0].as_ptr(), &mut endptr, 8) };
-            if vals[0].to_bytes().is_empty()
-                || endptr.is_null()
-                || unsafe { *endptr } != 0
-                || perms > 0o7777
-            {
+            let (perms, ok, _) = strtoul_full(&vals[0], 8);
+            if !ok || perms > 0o7777 {
                 die("--perms takes an octal argument <= 07777");
             }
             st.next_perms = perms as c_int;
@@ -2694,15 +2804,12 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             if st.next_size_arg != 0 {
                 die("--size given twice for the same action");
             }
-            set_errno(0); // reset errno so we can detect ERANGE from strtoull
-            let mut endptr: *mut c_char = ptr::null_mut();
-            // SAFETY: the value is NUL-terminated and endptr lands inside it.
-            let size = unsafe { libc::strtoull(vals[0].as_ptr(), &mut endptr, 0) };
+            // `overflow` stands in for the ERANGE the C code read out of errno.
+            let (size, ok, overflow) = strtoul_full(&vals[0], 0);
             // isdigit: also guards against negative numbers or preceding spaces.
-            if errno() != 0
+            if overflow
                 || !vals[0].to_bytes().first().is_some_and(u8::is_ascii_digit)
-                || endptr.is_null()
-                || unsafe { *endptr } != 0
+                || !ok
                 || size == 0
             {
                 die("--size takes a non-zero number of bytes");
@@ -2715,14 +2822,8 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.next_size_arg = size as libc::size_t;
         }
         "chmod" => {
-            let mut endptr: *mut c_char = ptr::null_mut();
-            // SAFETY: the value is NUL-terminated and endptr lands inside it.
-            let perms = unsafe { libc::strtoul(vals[0].as_ptr(), &mut endptr, 8) };
-            if vals[0].to_bytes().is_empty()
-                || endptr.is_null()
-                || unsafe { *endptr } != 0
-                || perms > 0o7777
-            {
+            let (perms, ok, _) = strtoul_full(&vals[0], 8);
+            if !ok || perms > 0o7777 {
                 die("--chmod takes an octal argument <= 07777");
             }
             let op = setup_op_new(st, Chmod);
@@ -2884,10 +2985,9 @@ fn read_overflowids(st: &mut State) {
         None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
     };
 
-    // SAFETY: load_file_at() always NUL-terminates the buffer it returns.
-    st.overflow_uid = unsafe {
-        libc::strtol(uid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::uid_t
-    };
+    // As C's strtol(): the numeric prefix, ignoring the trailing newline, and 0
+    // for anything unparseable (which the check below rejects).
+    st.overflow_uid = c_strtol(&uid_data, 10).0 as libc::uid_t;
     if st.overflow_uid == 0 {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
@@ -2898,10 +2998,8 @@ fn read_overflowids(st: &mut State) {
         None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
     };
 
-    // SAFETY: as above.
-    st.overflow_gid = unsafe {
-        libc::strtol(gid_data.as_ptr() as *const c_char, ptr::null_mut(), 10) as libc::gid_t
-    };
+    // As above.
+    st.overflow_gid = c_strtol(&gid_data, 10).0 as libc::gid_t;
     if st.overflow_gid == 0 {
         die("Can't parse /proc/sys/kernel/overflowgid");
     }
@@ -2971,13 +3069,9 @@ fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
 
 // [spec:bubblewrap:def:bubblewrap.main-fn]
 // [spec:bubblewrap:sem:bubblewrap.main-fn]
-/// # Safety
-///
-/// `argv` must be a C-style argument vector of at least `argc` valid, live,
-/// NUL-terminated strings (as handed to a C `main()`), and `argc` must be
-/// positive. The strings are copied out, so they only have to stay valid for
-/// the duration of the call.
-pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
+/// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
+/// included, as a C `main()` would have received it.
+pub fn bwrap_main(argv: &[CString]) -> c_int {
     let mut clone_flags: c_int;
 
     let mut event_fd: c_int = -1;
@@ -2993,16 +3087,20 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let st = &mut state;
 
     // Handle --version early, before touching privileges.
-    if argc == 2 && CStr::from_ptr(*argv.add(1)) == c"--version" {
+    if argv.len() == 2 && argv[1].as_c_str() == c"--version" {
         print_version_and_exit();
     }
 
     // Reset SIGCHLD to SIG_DFL so signalfd works properly even if the parent
     // process had set SIGCHLD to SIG_IGN.
-    let mut sa: libc::sigaction = mem::zeroed();
-    libc::sigemptyset(&mut sa.sa_mask);
-    sa.sa_sigaction = libc::SIG_DFL;
-    libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
+    // SAFETY: sigaction is an all-zeroes-valid POD; the struct outlives the
+    // call and the kernel does not retain it.
+    unsafe {
+        let mut sa: libc::sigaction = mem::zeroed();
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_sigaction = libc::SIG_DFL;
+        libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
+    }
 
     st.real_uid = rustix::process::getuid().as_raw();
     st.real_gid = rustix::process::getgid().as_raw();
@@ -3011,34 +3109,36 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     acquire_privs(st);
 
     // Never gain any more privs during exec
-    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+    // SAFETY: PR_SET_NO_NEW_PRIVS takes no pointers.
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
         die_with_error("prctl(PR_SET_NO_NEW_PRIVS) failed");
     }
 
     // The initial code runs with high permissions, so take lots of care.
     read_overflowids(st);
 
-    st.argv0 = Some(CStr::from_ptr(*argv).to_owned());
+    st.argv0 = argv.first().cloned();
 
-    if libc::isatty(1) != 0 {
-        let tty = libc::ttyname(1);
-        if !tty.is_null() {
-            st.host_tty_dev = Some(CStr::from_ptr(tty).to_owned());
+    // SAFETY: ttyname() returns a pointer to a static buffer (or NULL); it is
+    // copied out before anything else can overwrite it.
+    unsafe {
+        if libc::isatty(1) != 0 {
+            let tty = libc::ttyname(1);
+            if !tty.is_null() {
+                st.host_tty_dev = Some(CStr::from_ptr(tty).to_owned());
+            }
         }
     }
 
-    // Copy the C argv (minus argv[0]) into owned strings; from here on nothing
-    // reads the caller's array.
-    let args: Vec<CString> = (1..argc)
-        .map(|k| CStr::from_ptr(*argv.add(k as usize)).to_owned())
-        .collect();
+    // Everything after argv[0] is what the option parser sees.
+    let args: &[CString] = argv.get(1..).unwrap_or_default();
 
     if args.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
 
     // The command left over after the options, as C left it in *argvp/*argcp.
-    let cmd = parse_args(st, &args);
+    let cmd = parse_args(st, args);
 
     // suck the args into a variable to control their lifecycle
     st.opt_args_data = Vec::new();
@@ -3139,7 +3239,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     }
 
     // Keep an fd to /proc open for the pivot_root dance, etc.
-    st.proc_fd = tfr_int(|| libc::open(c"/proc".as_ptr(), libc::O_PATH));
+    // SAFETY: the path is a NUL-terminated literal.
+    st.proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
     if st.proc_fd == -1 {
         die_with_error("Can't open /proc");
     }
@@ -3148,7 +3249,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     let base_path: &CStr = c"/tmp";
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
-        event_fd = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+        // SAFETY: eventfd() takes no pointers.
+        event_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if event_fd == -1 {
             die_with_error("eventfd()");
         }
@@ -3191,7 +3293,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         }
     }
 
-    let child_wait_fd: c_int = libc::eventfd(0, libc::EFD_CLOEXEC);
+    // SAFETY: eventfd() takes no pointers.
+    let child_wait_fd: c_int = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if child_wait_fd == -1 {
         die_with_error("eventfd()");
     }
@@ -3212,10 +3315,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     // Switch to the custom user ns before the clone.
     if st.opt_userns_fd != -1 {
-        if let Err(e) = move_into_link_name_space(
-            BorrowedFd::borrow_raw(st.opt_userns_fd),
-            Some(LinkNameSpaceType::User),
-        ) {
+        // SAFETY: opt_userns_fd was handed to us by --userns and stays open.
+        let userns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns_fd) };
+        if let Err(e) = move_into_link_name_space(userns_fd, Some(LinkNameSpaceType::User)) {
             if e == Errno::INVAL {
                 die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
             }
@@ -3227,11 +3329,14 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     // Set up code to pass the real pid down through intermediate pids.
     if st.opt_pidns_fd != -1 {
         // Mark us as a subreaper, so we can get exit status from grandchildren.
-        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        // SAFETY: PR_SET_CHILD_SUBREAPER takes no pointers.
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
         create_pid_socketpair(&mut intermediate_pids_sockets);
     }
 
-    let pid_raw = raw_clone(clone_flags as libc::c_ulong, ptr::null_mut());
+    // SAFETY: a clone() with a NULL child stack, i.e. a fork(): the child
+    // returns from it on its own stack. Both branches are handled below.
+    let pid_raw = unsafe { raw_clone(clone_flags as libc::c_ulong, ptr::null_mut()) };
     if pid_raw == -1 {
         if st.opt_unshare_user {
             if errno() == libc::EINVAL {
@@ -3257,19 +3362,22 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         let mut pid = pid;
 
         if intermediate_pids_sockets[0] != -1 {
-            libc::close(intermediate_pids_sockets[1]);
-            pid = read_pid_from_socket(intermediate_pids_sockets[0]);
-            libc::close(intermediate_pids_sockets[0]);
+            // SAFETY: this process owns both ends of the socketpair and uses
+            // neither after closing it.
+            unsafe {
+                libc::close(intermediate_pids_sockets[1]);
+                pid = read_pid_from_socket(intermediate_pids_sockets[0]);
+                libc::close(intermediate_pids_sockets[0]);
+            }
         }
 
         // Discover namespace ids before we drop privileges
         namespace_ids_read(st, pid);
 
         if st.opt_userns2_fd != -1 {
-            if let Err(e) = move_into_link_name_space(
-                BorrowedFd::borrow_raw(st.opt_userns2_fd),
-                Some(LinkNameSpaceType::User),
-            ) {
+            // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
+            let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
+            if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
                 set_errno_from(e);
                 die_with_error("Setting userns2 failed");
             }
@@ -3286,7 +3394,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
             dump_info(st.opt_info_fd, &output, true);
             namespace_ids_write(st, st.opt_info_fd, false);
             dump_info(st.opt_info_fd, c"\n}\n", true);
-            libc::close(st.opt_info_fd);
+            // SAFETY: opt_info_fd is ours and is not used again.
+            unsafe { libc::close(st.opt_info_fd) };
         }
         if st.opt_json_status_fd != -1 {
             let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
@@ -3297,25 +3406,36 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
         if st.opt_userns_block_fd != -1 {
             let mut b = [0u8; 1];
-            let _ =
-                tfr_ssize(|| libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
-            libc::close(st.opt_userns_block_fd);
+            // SAFETY: the read lands in `b`, which is big enough; the fd is
+            // ours and is not used after the close.
+            unsafe {
+                let _ = tfr_ssize(|| {
+                    libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1)
+                });
+                libc::close(st.opt_userns_block_fd);
+            }
         }
 
         // Let child run now that the uid maps are set up
         let val: u64 = 1;
-        let _res =
-            tfr_int(|| libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int);
-        libc::close(child_wait_fd);
+        // SAFETY: the eventfd write reads 8 bytes out of `val`; the fd is ours
+        // and is not used after the close.
+        unsafe {
+            let _res = tfr_int(|| {
+                libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int
+            });
+            libc::close(child_wait_fd);
+        }
 
-        return monitor_child(st, event_fd, pid, setup_finished_pipe[0]);
+        // SAFETY: this is the monitor process; the descriptors handed over are
+        // ours and are not touched again (we return its status directly).
+        return unsafe { monitor_child(st, event_fd, pid, setup_finished_pipe[0]) };
     }
 
     if st.opt_pidns_fd != -1 {
-        if let Err(e) = move_into_link_name_space(
-            BorrowedFd::borrow_raw(st.opt_pidns_fd),
-            Some(LinkNameSpaceType::ProcessID),
-        ) {
+        // SAFETY: opt_pidns_fd was handed to us by --pidns and stays open.
+        let pidns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_pidns_fd) };
+        if let Err(e) = move_into_link_name_space(pidns_fd, Some(LinkNameSpaceType::ProcessID)) {
             set_errno_from(e);
             die_with_error("Setting pidns failed");
         }
@@ -3325,7 +3445,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
         // We might both have --pidns *and* --unshare-pid.
         if st.opt_unshare_pid {
-            if let Err(e) = unshare_unsafe(UnshareFlags::NEWPID) {
+            // SAFETY: unsharing the pid ns only affects children forked after
+            // this point, and one is forked right below.
+            if let Err(e) = unsafe { unshare_unsafe(UnshareFlags::NEWPID) } {
                 set_errno_from(e);
                 die_with_error("unshare pid ns");
             }
@@ -3335,25 +3457,36 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         }
 
         // Message the actual pid to the monitor.
-        libc::close(intermediate_pids_sockets[0]);
-        send_pid_on_socket(intermediate_pids_sockets[1]);
-        libc::close(intermediate_pids_sockets[1]);
+        // SAFETY: both ends are ours and neither is used after its close.
+        unsafe {
+            libc::close(intermediate_pids_sockets[0]);
+            send_pid_on_socket(intermediate_pids_sockets[1]);
+            libc::close(intermediate_pids_sockets[1]);
+        }
     }
 
     // Child, in sandbox, privileged in the parent or in the user namespace.
 
-    if st.opt_info_fd != -1 {
-        libc::close(st.opt_info_fd);
-    }
+    // SAFETY: the sandbox side owns these copies of the descriptors and does
+    // not use them again.
+    unsafe {
+        if st.opt_info_fd != -1 {
+            libc::close(st.opt_info_fd);
+        }
 
-    if st.opt_json_status_fd != -1 {
-        libc::close(st.opt_json_status_fd);
+        if st.opt_json_status_fd != -1 {
+            libc::close(st.opt_json_status_fd);
+        }
     }
 
     // Wait for the parent to init uid/gid maps and drop caps
     let mut wval: u64 = 0;
-    let _res = libc::read(child_wait_fd, &mut wval as *mut u64 as *mut c_void, 8);
-    libc::close(child_wait_fd);
+    // SAFETY: the eventfd read lands in the 8 bytes of `wval`; the fd is ours
+    // and is not used after the close.
+    unsafe {
+        let _res = libc::read(child_wait_fd, &mut wval as *mut u64 as *mut c_void, 8);
+        libc::close(child_wait_fd);
+    }
 
     // At this point we can completely drop root uid, but retain the required
     // permitted caps. This allows full setup as the user uid (e.g. fuse).
@@ -3387,7 +3520,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         );
     }
 
-    let old_umask: libc::mode_t = libc::umask(0);
+    // SAFETY: umask() takes no pointers.
+    let old_umask: libc::mode_t = unsafe { libc::umask(0) };
 
     // Need to do this before the chroot, but after we're the real uid
     resolve_symlinks_in_ops(st);
@@ -3416,18 +3550,15 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         die_with_mount_error("Failed to mount tmpfs");
     }
 
-    // get_current_dir_name() returns a malloc'd string (or NULL); copy it out
-    // and release it here rather than at exit, as the C code did.
-    let old_cwd: Option<CString> = {
-        let p = get_current_dir_name();
-        if p.is_null() {
-            None
-        } else {
-            let s = CStr::from_ptr(p).to_owned();
-            libc::free(p as *mut c_void);
-            Some(s)
-        }
-    };
+    // The C used get_current_dir_name(); a failure there yielded NULL, which is
+    // None here, and the "no old cwd" path below. (glibc's get_current_dir_name()
+    // hands back $PWD when it names this directory, so a cwd reached through a
+    // symlink was reported by its symlinked path; getcwd() always reports the
+    // resolved one. Only the chdir target inside the sandbox differs, and the
+    // resolved path is the one the mounts were set up against.)
+    let old_cwd: Option<CString> = std::env::current_dir()
+        .ok()
+        .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
 
     // Chdir to the new root tmpfs mount.
     if let Err(e) = rustix::process::chdir(base_path) {
@@ -3446,13 +3577,17 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     // MS_BIND | MS_REC and offers no way to add the extra bits, and the generic
     // rustix::mount::mount() cannot express the NULL filesystemtype a bind uses.
     // Keeping it on libc preserves the exact flag word.
-    if libc::mount(
-        c"newroot".as_ptr(),
-        c"newroot".as_ptr(),
-        ptr::null(),
-        libc::MS_SILENT | libc::MS_MGC_VAL | libc::MS_BIND | libc::MS_REC,
-        ptr::null(),
-    ) < 0
+    // SAFETY: the paths are NUL-terminated literals; a bind takes no fs type
+    // or data.
+    if unsafe {
+        libc::mount(
+            c"newroot".as_ptr(),
+            c"newroot".as_ptr(),
+            ptr::null(),
+            libc::MS_SILENT | libc::MS_MGC_VAL | libc::MS_BIND | libc::MS_REC,
+            ptr::null(),
+        )
+    } < 0
     {
         die_with_mount_error("setting up newroot bind");
     }
@@ -3477,7 +3612,8 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         i += 1;
     }
 
-    if pivot_root(base_path, c"oldroot") != 0 {
+    // SAFETY: both paths are NUL-terminated and name directories that exist.
+    if unsafe { pivot_root(base_path, c"oldroot") } != 0 {
         die_with_error("pivot_root");
     }
 
@@ -3510,7 +3646,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     // Second pivot: make /newroot the real root and get rid of /oldroot.
     {
-        let oldrootfd = tfr_int(|| libc::open(c"/".as_ptr(), libc::O_DIRECTORY | libc::O_RDONLY));
+        // SAFETY: the path is a NUL-terminated literal.
+        let oldrootfd =
+            tfr_int(|| unsafe { libc::open(c"/".as_ptr(), libc::O_DIRECTORY | libc::O_RDONLY) });
         if oldrootfd < 0 {
             die_with_error("can't open /");
         }
@@ -3520,10 +3658,12 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         }
         // put_old may be the same directory as new_root; the kernel only checks
         // that old_root is accessible from new_root.
-        if pivot_root(c".", c".") != 0 {
+        // SAFETY: both paths are NUL-terminated literals.
+        if unsafe { pivot_root(c".", c".") } != 0 {
             die_with_error("pivot_root(/newroot)");
         }
-        if let Err(e) = rustix::process::fchdir(BorrowedFd::borrow_raw(oldrootfd)) {
+        // SAFETY: oldrootfd was opened just above and is still open.
+        if let Err(e) = rustix::process::fchdir(unsafe { BorrowedFd::borrow_raw(oldrootfd) }) {
             set_errno_from(e);
             die_with_error("fchdir to oldroot");
         }
@@ -3535,14 +3675,14 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
             set_errno_from(e);
             die_with_error("chdir /");
         }
-        libc::close(oldrootfd);
+        // SAFETY: oldrootfd is ours and is not used again.
+        unsafe { libc::close(oldrootfd) };
     }
 
     if st.opt_userns2_fd != -1 {
-        if let Err(e) = move_into_link_name_space(
-            BorrowedFd::borrow_raw(st.opt_userns2_fd),
-            Some(LinkNameSpaceType::User),
-        ) {
+        // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
+        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
+        if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
             set_errno_from(e);
             die_with_error("Setting userns2 failed");
         }
@@ -3554,7 +3694,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     {
         // Here we create a second level userns inside the first one.
         if st.opt_disable_userns {
-            let sysctl_fd = tfr_int(|| {
+            // SAFETY: proc_fd is this process's own /proc handle and the
+            // relative path is a NUL-terminated literal.
+            let sysctl_fd = tfr_int(|| unsafe {
                 libc::openat(
                     st.proc_fd,
                     c"sys/user/max_user_namespaces".as_ptr(),
@@ -3569,10 +3711,13 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
             if write_to_fd(sysctl_fd, b"1") < 0 {
                 die_with_error("sysctl user.max_user_namespaces = 1");
             }
-            libc::close(sysctl_fd);
+            // SAFETY: sysctl_fd is ours and is not used again.
+            unsafe { libc::close(sysctl_fd) };
         }
 
-        if let Err(e) = unshare_unsafe(UnshareFlags::NEWUSER) {
+        // SAFETY: this is the sandbox process, which does its remaining setup
+        // inside the new user namespace by design.
+        if let Err(e) = unsafe { unshare_unsafe(UnshareFlags::NEWUSER) } {
             set_errno_from(e);
             die_with_error("unshare user ns");
         }
@@ -3594,7 +3739,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     if st.opt_disable_userns || st.opt_assert_userns_disabled {
         // Verify that we can't make a new userns again
-        if unshare_unsafe(UnshareFlags::NEWUSER).is_ok() {
+        // SAFETY: this is expected to fail; if it does succeed we die below
+        // rather than continue in the namespace it made.
+        if unsafe { unshare_unsafe(UnshareFlags::NEWUSER) }.is_ok() {
             die("creation of new user namespaces was not disabled as requested");
         }
     }
@@ -3604,19 +3751,26 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     if st.opt_block_fd != -1 {
         let mut b = [0u8; 1];
-        let _ = tfr_ssize(|| libc::read(st.opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
-        libc::close(st.opt_block_fd);
+        // SAFETY: the read lands in `b`, which is big enough; the fd is ours
+        // and is not used after the close.
+        unsafe {
+            let _ = tfr_ssize(|| libc::read(st.opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            libc::close(st.opt_block_fd);
+        }
     }
 
     if st.opt_seccomp_fd != -1 {
         assert!(st.seccomp_programs.is_empty());
         // takes ownership of fd
         let mut fd = st.opt_seccomp_fd;
-        seccomp_program_new(st, &mut fd);
+        // SAFETY: --seccomp handed us this fd; it is consumed here and the
+        // -1 it leaves behind is stored back, so nothing else uses it.
+        unsafe { seccomp_program_new(st, &mut fd) };
         st.opt_seccomp_fd = fd;
     }
 
-    libc::umask(old_umask);
+    // SAFETY: umask() takes no pointers.
+    unsafe { libc::umask(old_umask) };
 
     let mut new_cwd: CString = c"/".to_owned();
     if let Some(chdir_path) = &st.opt_chdir_path {
@@ -3633,17 +3787,22 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         new_cwd = old_cwd.unwrap();
     } else {
         // If the old cwd is not mapped, go to home
-        let home = libc::getenv(c"HOME".as_ptr());
-        if !home.is_null() {
-            let home = CStr::from_ptr(home).to_owned();
-            if rustix::process::chdir(home.as_c_str()).is_ok() {
-                new_cwd = home;
+        // SAFETY: getenv() returns a pointer into the environment block (or
+        // NULL); it is copied out before anything can modify the environment.
+        unsafe {
+            let home = libc::getenv(c"HOME".as_ptr());
+            if !home.is_null() {
+                let home = CStr::from_ptr(home).to_owned();
+                if rustix::process::chdir(home.as_c_str()).is_ok() {
+                    new_cwd = home;
+                }
             }
         }
     }
     utils::xsetenv(c"PWD", &new_cwd, 1);
 
-    if st.opt_new_session && libc::setsid() == -1 {
+    // SAFETY: setsid() takes no pointers.
+    if st.opt_new_session && unsafe { libc::setsid() } == -1 {
         die_with_error("setsid");
     }
 
@@ -3655,7 +3814,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
     {
         // We have to have a pid 1 in the pid namespace to reap zombies, or
         // to own sync_fd / lock_files.
-        let pid1 = libc::fork();
+        // SAFETY: a plain fork(); both branches are handled below and the
+        // child only runs async-signal-safe work before its own exec/exit.
+        let pid1 = unsafe { libc::fork() };
         if pid1 == -1 {
             die_with_error("Can't fork for pid 1");
         }
@@ -3676,20 +3837,27 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
                 j += 1;
             }
             dont_close[j] = -1;
-            let mut cb = |fd: c_int| -> c_int { close_extra_fds(&dont_close, fd) };
+            // SAFETY: this is the pid-1 process; every descriptor it closes
+            // is a copy it owns and does not use again.
+            let mut cb = |fd: c_int| -> c_int { unsafe { close_extra_fds(&dont_close, fd) } };
             utils::fdwalk(st.proc_fd, &mut cb);
 
-            return do_init(st, event_fd, pid1);
+            // SAFETY: we are pid 1 of the sandbox's pid namespace here, and
+            // event_fd is ours (we return its result directly).
+            return unsafe { do_init(st, event_fd, pid1) };
         }
     }
 
-    if st.proc_fd != -1 {
-        libc::close(st.proc_fd);
-    }
+    // SAFETY: both descriptors are ours and neither is used again.
+    unsafe {
+        if st.proc_fd != -1 {
+            libc::close(st.proc_fd);
+        }
 
-    // If we are using --as-pid-1 leak the sync fd into the sandbox.
-    if !st.opt_as_pid_1 && st.opt_sync_fd != -1 {
-        libc::close(st.opt_sync_fd);
+        // If we are using --as-pid-1 leak the sync fd into the sandbox.
+        if !st.opt_as_pid_1 && st.opt_sync_fd != -1 {
+            libc::close(st.opt_sync_fd);
+        }
     }
 
     // We want sigchild in the child
@@ -3702,7 +3870,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
 
     // Should be the last thing before execve() so filters don't need to handle
     // anything above.
-    seccomp_programs_apply(st);
+    // SAFETY: `st` still owns the BPF buffers the sock_fprogs point at, and
+    // this is the last thing we do before execvp().
+    unsafe { seccomp_programs_apply(st) };
 
     if setup_finished_pipe[1] != -1 {
         let data: u8 = 0;
@@ -3719,7 +3889,9 @@ pub unsafe fn bwrap_main(argc: c_int, argv: *mut *const c_char) -> c_int {
         cmd_argv[0] = opt_argv0.as_ptr();
     }
 
-    if libc::execvp(exec_path, cmd_argv.as_ptr()) == -1 {
+    // SAFETY: `cmd_argv` is NULL-terminated and every pointer in it (plus
+    // `exec_path`) borrows a live CString in `cmd`/`st.opt_argv0`.
+    if unsafe { libc::execvp(exec_path, cmd_argv.as_ptr()) } == -1 {
         if setup_finished_pipe[1] != -1 {
             let saved_errno = errno();
             let data: u8 = 0;
