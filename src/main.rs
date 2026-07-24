@@ -1900,13 +1900,14 @@ fn warn_only_last_option(name: &str) {
 
 // [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
-unsafe fn make_setup_overlay_src_ops(st: &mut State, argv: *mut *const c_char) {
-    // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount ops.
-    let mut i = 1;
-    while i <= st.next_overlay_src_count {
+unsafe fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<*const c_char>) {
+    // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount
+    // ops. The C code read the preceding --overlay-src values by walking argv
+    // backwards (nearest first); here they were pushed to `pending` in the order
+    // they appeared, so popping reproduces that nearest-first (reverse) order.
+    while let Some(src) = pending.pop() {
         let op = setup_op_new(st, OverlaySrc);
-        st.ops[op].source = *argv.offset((1 - 2 * i) as isize);
-        i += 1;
+        st.ops[op].source = src;
     }
     st.next_overlay_src_count = 0;
 }
@@ -1920,27 +1921,199 @@ unsafe fn strtol_full(s: *const c_char, base: c_int) -> (libc::c_long, bool) {
     (v, valid)
 }
 
+// ---------------------------------------------------------------------------
+// clap front end
+// ---------------------------------------------------------------------------
+// The argument grammar is described declaratively via a small option table that
+// is the single source of truth for both the `clap` Command (which owns option
+// definitions, value grouping, and `--`/command handling) and the `--args`
+// expansion pre-pass (which `clap` cannot model). Because bubblewrap's options
+// are order-sensitive and stateful, the matched options are then walked in
+// left-to-right (index) order to build `State.ops`/flags exactly as the
+// hand-written parser did.
+
+// One row of the option table. `arity` is the number of values the option
+// consumes; `short_err` is the exact diagnostic the C parser printed when too
+// few values remained on the command line (preserved verbatim).
+struct OptSpec {
+    name: &'static str, // long name without the leading "--"
+    arity: u8,
+    short_err: &'static str,
+}
+
+const OPTS: &[OptSpec] = &[
+    // Flags (arity 0).
+    OptSpec { name: "level-prefix", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-all", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-user", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-user-try", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-ipc", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-pid", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-net", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-uts", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-cgroup", arity: 0, short_err: "" },
+    OptSpec { name: "unshare-cgroup-try", arity: 0, short_err: "" },
+    OptSpec { name: "share-net", arity: 0, short_err: "" },
+    OptSpec { name: "disable-userns", arity: 0, short_err: "" },
+    OptSpec { name: "assert-userns-disabled", arity: 0, short_err: "" },
+    OptSpec { name: "clearenv", arity: 0, short_err: "" },
+    OptSpec { name: "new-session", arity: 0, short_err: "" },
+    OptSpec { name: "die-with-parent", arity: 0, short_err: "" },
+    OptSpec { name: "as-pid-1", arity: 0, short_err: "" },
+    OptSpec { name: "not-a-security-boundary", arity: 0, short_err: "" },
+    // Single-value options.
+    OptSpec { name: "argv0", arity: 1, short_err: "--argv0 takes one argument" },
+    OptSpec { name: "chdir", arity: 1, short_err: "--chdir takes one argument" },
+    OptSpec { name: "remount-ro", arity: 1, short_err: "--remount-ro takes one argument" },
+    OptSpec {
+        name: "overlay-src",
+        arity: 1,
+        // No value at all means the trailing --overlay-src cannot be followed by
+        // a mount; the C parser reported this via its end-of-parse check.
+        short_err: "--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay",
+    },
+    OptSpec { name: "tmp-overlay", arity: 1, short_err: "--tmp-overlay takes an argument" },
+    OptSpec { name: "ro-overlay", arity: 1, short_err: "--ro-overlay takes an argument" },
+    OptSpec { name: "proc", arity: 1, short_err: "--proc takes an argument" },
+    OptSpec { name: "exec-label", arity: 1, short_err: "--exec-label takes an argument" },
+    OptSpec { name: "file-label", arity: 1, short_err: "--file-label takes an argument" },
+    OptSpec { name: "dev", arity: 1, short_err: "--dev takes an argument" },
+    OptSpec { name: "tmpfs", arity: 1, short_err: "--tmpfs takes an argument" },
+    OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument" },
+    OptSpec { name: "dir", arity: 1, short_err: "--dir takes an argument" },
+    OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument" },
+    OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument" },
+    OptSpec { name: "block-fd", arity: 1, short_err: "--block-fd takes an argument" },
+    OptSpec { name: "userns-block-fd", arity: 1, short_err: "--userns-block-fd takes an argument" },
+    OptSpec { name: "info-fd", arity: 1, short_err: "--info-fd takes an argument" },
+    OptSpec { name: "json-status-fd", arity: 1, short_err: "--json-status-fd takes an argument" },
+    OptSpec { name: "seccomp", arity: 1, short_err: "--seccomp takes an argument" },
+    OptSpec { name: "add-seccomp-fd", arity: 1, short_err: "--add-seccomp-fd takes an argument" },
+    OptSpec { name: "userns", arity: 1, short_err: "--userns takes an argument" },
+    OptSpec { name: "userns2", arity: 1, short_err: "--userns2 takes an argument" },
+    OptSpec { name: "pidns", arity: 1, short_err: "--pidns takes an argument" },
+    OptSpec { name: "unsetenv", arity: 1, short_err: "--unsetenv takes an argument" },
+    OptSpec { name: "uid", arity: 1, short_err: "--uid takes an argument" },
+    OptSpec { name: "gid", arity: 1, short_err: "--gid takes an argument" },
+    OptSpec { name: "hostname", arity: 1, short_err: "--hostname takes an argument" },
+    OptSpec { name: "cap-add", arity: 1, short_err: "--cap-add takes an argument" },
+    OptSpec { name: "cap-drop", arity: 1, short_err: "--cap-drop takes an argument" },
+    OptSpec { name: "perms", arity: 1, short_err: "--perms takes an argument" },
+    OptSpec { name: "size", arity: 1, short_err: "--size takes an argument" },
+    // Two-value options.
+    OptSpec { name: "bind", arity: 2, short_err: "--bind takes two arguments" },
+    OptSpec { name: "bind-try", arity: 2, short_err: "--bind-try takes two arguments" },
+    OptSpec { name: "ro-bind", arity: 2, short_err: "--ro-bind takes two arguments" },
+    OptSpec { name: "ro-bind-try", arity: 2, short_err: "--ro-bind-try takes two arguments" },
+    OptSpec { name: "dev-bind", arity: 2, short_err: "--dev-bind takes two arguments" },
+    OptSpec { name: "dev-bind-try", arity: 2, short_err: "--dev-bind-try takes two arguments" },
+    OptSpec { name: "bind-fd", arity: 2, short_err: "--bind-fd takes two arguments" },
+    OptSpec { name: "ro-bind-fd", arity: 2, short_err: "--bind-fd takes two arguments" },
+    OptSpec { name: "file", arity: 2, short_err: "--file takes two arguments" },
+    OptSpec { name: "bind-data", arity: 2, short_err: "--bind-data takes two arguments" },
+    OptSpec { name: "ro-bind-data", arity: 2, short_err: "--ro-bind-data takes two arguments" },
+    OptSpec { name: "symlink", arity: 2, short_err: "--symlink takes two arguments" },
+    OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments" },
+    OptSpec { name: "chmod", arity: 2, short_err: "--chmod takes two arguments" },
+    // Three-value options.
+    OptSpec { name: "overlay", arity: 3, short_err: "--overlay takes three arguments" },
+];
+
+// The identifier clap uses for the trailing COMMAND [ARGS...] positional.
+const COMMAND_ID: &str = "__command__";
+
+fn opt_spec(name: &CStr) -> Option<&'static OptSpec> {
+    let bytes = name.to_bytes();
+    let stripped = bytes.strip_prefix(b"--")?;
+    OPTS.iter().find(|o| o.name.as_bytes() == stripped)
+}
+
+// Build the clap Command from the option table. clap owns option definitions,
+// value arity/grouping, `--` handling, unknown-option rejection, and collection
+// of the trailing command. `--help`/`--version` are handled by the expansion
+// pre-pass (in strict left-to-right order, like the C parser), so they are not
+// registered here.
+fn build_command() -> clap::Command {
+    let mut cmd = clap::Command::new("bwrap")
+        .no_binary_name(true)
+        .disable_help_flag(true)
+        .disable_version_flag(true);
+
+    for o in OPTS {
+        let arg = clap::Arg::new(o.name).long(o.name);
+        let arg = if o.arity == 0 {
+            arg.action(clap::ArgAction::Count)
+        } else {
+            arg.action(clap::ArgAction::Append)
+                .num_args(o.arity as usize)
+                // The C parser consumes the next N tokens verbatim regardless of
+                // their spelling, so option-looking values must be accepted too.
+                .allow_hyphen_values(true)
+                .value_parser(clap::value_parser!(std::ffi::OsString))
+        };
+        cmd = cmd.arg(arg);
+    }
+
+    cmd.arg(
+        clap::Arg::new(COMMAND_ID)
+            .num_args(0..)
+            .trailing_var_arg(true)
+            .value_parser(clap::value_parser!(std::ffi::OsString)),
+    )
+}
+
+// Turn an owned CString value into a stable *const c_char (leaked for the
+// process lifetime, as the C code kept argv strings around).
+fn leak_value(c: &CStr) -> *const c_char {
+    leak_cstring(CString::new(c.to_bytes()).unwrap())
+}
+
+// Parse an fd argument exactly like the C parser (base-10, fully consumed,
+// non-negative), dying with the same diagnostic otherwise.
+unsafe fn parse_fd_arg(c: &CStr) -> c_int {
+    let (v, ok) = strtol_full(c.as_ptr(), 10);
+    let fd = v as c_int;
+    if !ok || fd < 0 {
+        die(&format!("Invalid fd: {}", c.to_string_lossy()));
+    }
+    fd
+}
+
 // [spec:bubblewrap:def:bubblewrap.parse-args-recurse-fn]
 // [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn]
-unsafe fn parse_args_recurse(
+// Expansion pre-pass: walk the raw argv left-to-right (arity-aware, mirroring
+// the C recursion) and splice in NUL-separated arguments read from any `--args
+// FD`, producing one flat token stream that is then handed to clap. This is the
+// one construct clap cannot model, so it stays sequential. `--help`/`--version`
+// are honoured here (in order), unknown options and too-few-values are rejected
+// here with the C parser's exact diagnostics, and the command boundary (`--` or
+// the first bare word) is where the remaining tokens are copied verbatim.
+//
+// Matching the C parser bug-for-bug: the command boundary is only honoured at
+// the top level. When it is reached inside an `--args` fd (in_file), the C code
+// discarded that fd's remainder (it recursed with a throwaway argv/argc and
+// then just advanced past the fd), so the command must live on the original
+// argv, not inside an fd.
+unsafe fn expand_args(
     st: &mut State,
-    argcp: *mut c_int,
-    argvp: *mut *mut *const c_char,
+    argc: c_int,
+    argv: *const *const c_char,
     in_file: bool,
-    total_parsed_argc_p: *mut c_int,
+    total_parsed_argc: &mut c_int,
+    out: &mut Vec<*const c_char>,
 ) {
-    let mut argc = *argcp;
-    let mut argv = *argvp;
     // I can't imagine a case where someone wants more than this.
-    const MAX_ARGS: i32 = 9000;
+    const MAX_ARGS: c_int = 9000;
 
-    if *total_parsed_argc_p > MAX_ARGS {
+    if *total_parsed_argc > MAX_ARGS {
         die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
     }
 
-    while argc > 0 {
-        let arg = *argv;
+    let mut i: c_int = 0;
+    while i < argc {
+        let arg = *argv.offset(i as isize);
         let a = cstr(arg);
+        let remaining = argc - i;
 
         if a == c"--help" {
             usage(st, EXIT_SUCCESS, true);
@@ -1951,16 +2124,16 @@ unsafe fn parse_args_recurse(
                 die("--args not supported in arguments file");
             }
 
-            if argc < 2 {
+            if remaining < 2 {
                 die("--args takes an argument");
             }
 
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
+            let (the_fd_l, ok) = strtol_full(*argv.offset((i + 1) as isize), 10);
             let the_fd = the_fd_l as c_int;
             if !ok || the_fd < 0 {
                 die(&format!(
                     "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
+                    cstr(*argv.offset((i + 1) as isize)).to_string_lossy()
                 ));
             }
 
@@ -1982,8 +2155,8 @@ unsafe fn parse_args_recurse(
             let mut p = data_start;
             while !p.is_null() && p < data_end {
                 data_argc += 1;
-                *total_parsed_argc_p += 1;
-                if *total_parsed_argc_p > MAX_ARGS {
+                *total_parsed_argc += 1;
+                if *total_parsed_argc > MAX_ARGS {
                     die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
                 }
                 let rem = data_end.offset_from(p) as usize;
@@ -1997,12 +2170,12 @@ unsafe fn parse_args_recurse(
 
             let mut data_argv: Vec<*const c_char> = vec![ptr::null(); (data_argc + 1) as usize];
 
-            let mut i = 0usize;
+            let mut k = 0usize;
             let mut p = data_start;
             while !p.is_null() && p < data_end {
                 // load_file_data always adds a nul terminator.
-                data_argv[i] = p;
-                i += 1;
+                data_argv[k] = p;
+                k += 1;
                 let rem = data_end.offset_from(p) as usize;
                 let found = libc::memchr(p as *const c_void, 0, rem);
                 p = if found.is_null() {
@@ -2012,34 +2185,75 @@ unsafe fn parse_args_recurse(
                 };
             }
 
-            let mut data_argv_copy = data_argv.as_ptr() as *mut *const c_char;
-            let mut data_argc_mut = data_argc;
-            parse_args_recurse(
+            expand_args(
                 st,
-                &mut data_argc_mut,
-                &mut data_argv_copy,
+                data_argc,
+                data_argv.as_ptr(),
                 true,
-                total_parsed_argc_p,
+                total_parsed_argc,
+                out,
             );
             drop(data_argv);
 
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--argv0" {
-            if argc < 2 {
-                die("--argv0 takes one argument");
+            i += 2;
+            continue;
+        } else if a == c"--" {
+            // End of options. At the top level everything after `--` is the
+            // command (clap strips the leading `--`). Inside an arguments file
+            // the C parser discarded the remainder instead of running it.
+            if !in_file {
+                let mut j = i;
+                while j < argc {
+                    out.push(*argv.offset(j as isize));
+                    j += 1;
+                }
             }
-
-            if !st.opt_argv0.is_null() {
-                die("--argv0 used multiple times");
+            return;
+        } else if let Some(spec) = opt_spec(a) {
+            // A known option: emit it together with its value tokens, grabbed by
+            // count (verbatim, exactly like the C parser).
+            if remaining - 1 < spec.arity as c_int {
+                die(spec.short_err);
             }
+            let mut j: c_int = 0;
+            while j <= spec.arity as c_int {
+                out.push(*argv.offset((i + j) as isize));
+                j += 1;
+            }
+            i += 1 + spec.arity as c_int;
+            continue;
+        } else if *arg == b'-' as c_char {
+            die(&format!("Unknown option {}", a.to_string_lossy()));
+        } else {
+            // A bare word: the command starts here. Inside an arguments file the
+            // C parser discarded it instead.
+            if !in_file {
+                let mut j = i;
+                while j < argc {
+                    out.push(*argv.offset(j as isize));
+                    j += 1;
+                }
+            }
+            return;
+        }
+    }
+}
 
-            st.opt_argv0 = *argv.offset(1);
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--level-prefix" {
+// Apply one matched option occurrence, reproducing the side effects (and the
+// exact ordering-sensitive diagnostics) of the corresponding branch of the C
+// parser. `vals` holds the option's values as owned CStrings; `pending` carries
+// the not-yet-consumed --overlay-src sources.
+unsafe fn process_option(
+    st: &mut State,
+    name: &str,
+    vals: &[CString],
+    pending: &mut Vec<*const c_char>,
+) {
+    match name {
+        "level-prefix" => {
             BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
-        } else if a == c"--unshare-all" {
+        }
+        "unshare-all" => {
             // Keep in order with the older (legacy) --unshare arguments; use the
             // --try variants of user and cgroup.
             st.opt_unshare_user_try = true;
@@ -2048,230 +2262,136 @@ unsafe fn parse_args_recurse(
             st.opt_unshare_uts = true;
             st.opt_unshare_cgroup_try = true;
             st.opt_unshare_net = true;
-        } else if a == c"--unshare-user" {
-            st.opt_unshare_user = true;
-        } else if a == c"--unshare-user-try" {
-            st.opt_unshare_user_try = true;
-        } else if a == c"--unshare-ipc" {
-            st.opt_unshare_ipc = true;
-        } else if a == c"--unshare-pid" {
-            st.opt_unshare_pid = true;
-        } else if a == c"--unshare-net" {
-            st.opt_unshare_net = true;
-        } else if a == c"--unshare-uts" {
-            st.opt_unshare_uts = true;
-        } else if a == c"--unshare-cgroup" {
-            st.opt_unshare_cgroup = true;
-        } else if a == c"--unshare-cgroup-try" {
-            st.opt_unshare_cgroup_try = true;
-        } else if a == c"--share-net" {
-            st.opt_unshare_net = false;
-        } else if a == c"--chdir" {
-            if argc < 2 {
-                die("--chdir takes one argument");
-            }
+        }
+        "unshare-user" => st.opt_unshare_user = true,
+        "unshare-user-try" => st.opt_unshare_user_try = true,
+        "unshare-ipc" => st.opt_unshare_ipc = true,
+        "unshare-pid" => st.opt_unshare_pid = true,
+        "unshare-net" => st.opt_unshare_net = true,
+        "unshare-uts" => st.opt_unshare_uts = true,
+        "unshare-cgroup" => st.opt_unshare_cgroup = true,
+        "unshare-cgroup-try" => st.opt_unshare_cgroup_try = true,
+        "share-net" => st.opt_unshare_net = false,
+        "disable-userns" => st.opt_disable_userns = true,
+        "assert-userns-disabled" => st.opt_assert_userns_disabled = true,
+        "clearenv" => utils::xclearenv(),
+        "new-session" => st.opt_new_session = true,
+        "die-with-parent" => st.opt_die_with_parent = true,
+        "as-pid-1" => st.opt_as_pid_1 = true,
+        "not-a-security-boundary" => st.opt_not_a_security_boundary = true,
 
+        "argv0" => {
+            if !st.opt_argv0.is_null() {
+                die("--argv0 used multiple times");
+            }
+            st.opt_argv0 = leak_value(&vals[0]);
+        }
+        "chdir" => {
             if !st.opt_chdir_path.is_null() {
                 warn_only_last_option("--chdir");
             }
-
-            st.opt_chdir_path = *argv.offset(1);
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--disable-userns" {
-            st.opt_disable_userns = true;
-        } else if a == c"--assert-userns-disabled" {
-            st.opt_assert_userns_disabled = true;
-        } else if a == c"--remount-ro" {
-            if argc < 2 {
-                die("--remount-ro takes one argument");
-            }
-
+            st.opt_chdir_path = leak_value(&vals[0]);
+        }
+        "remount-ro" => {
             let op = setup_op_new(st, RemountRoNoRecursive);
-            st.ops[op].dest = *argv.offset(1);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--bind" || a == c"--bind-try" {
-            if argc < 3 {
-                die(&format!("{} takes two arguments", a.to_string_lossy()));
-            }
-
+            st.ops[op].dest = leak_value(&vals[0]);
+        }
+        "bind" | "bind-try" => {
             let op = setup_op_new(st, BindMount);
-            st.ops[op].source = *argv.offset(1);
-            st.ops[op].dest = *argv.offset(2);
-            if a == c"--bind-try" {
+            st.ops[op].source = leak_value(&vals[0]);
+            st.ops[op].dest = leak_value(&vals[1]);
+            if name == "bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--ro-bind" || a == c"--ro-bind-try" {
-            if argc < 3 {
-                die(&format!("{} takes two arguments", a.to_string_lossy()));
-            }
-
+        }
+        "ro-bind" | "ro-bind-try" => {
             let op = setup_op_new(st, RoBindMount);
-            st.ops[op].source = *argv.offset(1);
-            st.ops[op].dest = *argv.offset(2);
-            if a == c"--ro-bind-try" {
+            st.ops[op].source = leak_value(&vals[0]);
+            st.ops[op].dest = leak_value(&vals[1]);
+            if name == "ro-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--dev-bind" || a == c"--dev-bind-try" {
-            if argc < 3 {
-                die(&format!("{} takes two arguments", a.to_string_lossy()));
-            }
-
+        }
+        "dev-bind" | "dev-bind-try" => {
             let op = setup_op_new(st, DevBindMount);
-            st.ops[op].source = *argv.offset(1);
-            st.ops[op].dest = *argv.offset(2);
-            if a == c"--dev-bind-try" {
+            st.ops[op].source = leak_value(&vals[0]);
+            st.ops[op].dest = leak_value(&vals[1]);
+            if name == "dev-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--bind-fd" || a == c"--ro-bind-fd" {
-            if argc < 3 {
-                die("--bind-fd takes two arguments");
-            }
-
-            let (src_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let src_fd = src_fd_l as c_int;
-            if !ok || src_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            let op = if a == c"--ro-bind-fd" {
+        }
+        "bind-fd" | "ro-bind-fd" => {
+            let src_fd = parse_fd_arg(&vals[0]);
+            let op = if name == "ro-bind-fd" {
                 setup_op_new(st, RoBindMount)
             } else {
                 setup_op_new(st, BindMount)
             };
             st.ops[op].source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
             st.ops[op].fd = src_fd;
-            st.ops[op].dest = *argv.offset(2);
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--overlay-src" {
+            st.ops[op].dest = leak_value(&vals[1]);
+        }
+        "overlay-src" => {
             st.next_overlay_src_count += 1;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--overlay" {
-            if argc < 4 {
-                die("--overlay takes three arguments");
-            }
-
+            pending.push(leak_value(&vals[0]));
+        }
+        "overlay" => {
             if st.next_overlay_src_count < 1 {
                 die("--overlay requires at least one --overlay-src");
             }
-
             let op = setup_op_new(st, OverlayMount);
-            st.ops[op].source = *argv.offset(1);
+            st.ops[op].source = leak_value(&vals[0]);
             let workdir_op = setup_op_new(st, OverlaySrc);
-            st.ops[workdir_op].source = *argv.offset(2);
-            st.ops[op].dest = *argv.offset(3);
-            make_setup_overlay_src_ops(st, argv);
-
-            argv = argv.add(3);
-            argc -= 3;
-        } else if a == c"--tmp-overlay" {
-            if argc < 2 {
-                die("--tmp-overlay takes an argument");
-            }
-
+            st.ops[workdir_op].source = leak_value(&vals[1]);
+            st.ops[op].dest = leak_value(&vals[2]);
+            make_setup_overlay_src_ops(st, pending);
+        }
+        "tmp-overlay" => {
             if st.next_overlay_src_count < 1 {
                 die("--tmp-overlay requires at least one --overlay-src");
             }
-
             let op = setup_op_new(st, TmpOverlayMount);
-            st.ops[op].dest = *argv.offset(1);
-            make_setup_overlay_src_ops(st, argv);
+            st.ops[op].dest = leak_value(&vals[0]);
+            make_setup_overlay_src_ops(st, pending);
             st.opt_tmp_overlay_count += 1;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--ro-overlay" {
-            if argc < 2 {
-                die("--ro-overlay takes an argument");
-            }
-
+        }
+        "ro-overlay" => {
             if st.next_overlay_src_count < 2 {
                 die("--ro-overlay requires at least two --overlay-src");
             }
-
             let op = setup_op_new(st, RoOverlayMount);
-            st.ops[op].dest = *argv.offset(1);
-            make_setup_overlay_src_ops(st, argv);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--proc" {
-            if argc < 2 {
-                die("--proc takes an argument");
-            }
-
+            st.ops[op].dest = leak_value(&vals[0]);
+            make_setup_overlay_src_ops(st, pending);
+        }
+        "proc" => {
             let op = setup_op_new(st, MountProc);
-            st.ops[op].dest = *argv.offset(1);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--exec-label" {
-            if argc < 2 {
-                die("--exec-label takes an argument");
-            }
-
+            st.ops[op].dest = leak_value(&vals[0]);
+        }
+        "exec-label" => {
             if !st.opt_exec_label.is_null() {
                 warn_only_last_option("--exec-label");
             }
-
-            st.opt_exec_label = *argv.offset(1);
+            st.opt_exec_label = leak_value(&vals[0]);
             utils::die_unless_label_valid(cstr(st.opt_exec_label));
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--file-label" {
-            if argc < 2 {
-                die("--file-label takes an argument");
-            }
-
+        }
+        "file-label" => {
             if !st.opt_file_label.is_null() {
                 warn_only_last_option("--file-label");
             }
-
-            st.opt_file_label = *argv.offset(1);
+            st.opt_file_label = leak_value(&vals[0]);
             utils::die_unless_label_valid(cstr(st.opt_file_label));
             if utils::label_create_file(Some(cstr(st.opt_file_label))) != 0 {
                 die_with_error("--file-label setup failed");
             }
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--dev" {
-            if argc < 2 {
-                die("--dev takes an argument");
-            }
-
+        }
+        "dev" => {
             let op = setup_op_new(st, MountDev);
-            st.ops[op].dest = *argv.offset(1);
+            st.ops[op].dest = leak_value(&vals[0]);
             st.opt_needs_devpts = true;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--tmpfs" {
-            if argc < 2 {
-                die("--tmpfs takes an argument");
-            }
-
+        }
+        "tmpfs" => {
             let op = setup_op_new(st, MountTmpfs);
-            st.ops[op].dest = *argv.offset(1);
+            st.ops[op].dest = leak_value(&vals[0]);
 
             // We historically hard-coded the mode of a tmpfs as 0755.
             if st.next_perms >= 0 {
@@ -2279,33 +2399,19 @@ unsafe fn parse_args_recurse(
             } else {
                 st.ops[op].perms = 0o755;
             }
-
             st.next_perms = -1;
 
             // If unset, st.next_size_arg is zero, which yields the default size.
             st.ops[op].size = st.next_size_arg;
-
             st.next_size_arg = 0;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--mqueue" {
-            if argc < 2 {
-                die("--mqueue takes an argument");
-            }
-
+        }
+        "mqueue" => {
             let op = setup_op_new(st, MountMqueue);
-            st.ops[op].dest = *argv.offset(1);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--dir" {
-            if argc < 2 {
-                die("--dir takes an argument");
-            }
-
+            st.ops[op].dest = leak_value(&vals[0]);
+        }
+        "dir" => {
             let op = setup_op_new(st, MakeDir);
-            st.ops[op].dest = *argv.offset(1);
+            st.ops[op].dest = leak_value(&vals[0]);
 
             // We historically hard-coded the mode of a --dir as 0755.
             if st.next_perms >= 0 {
@@ -2313,27 +2419,13 @@ unsafe fn parse_args_recurse(
             } else {
                 st.ops[op].perms = 0o755;
             }
-
             st.next_perms = -1;
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--file" {
-            if argc < 3 {
-                die("--file takes two arguments");
-            }
-
-            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let file_fd = file_fd_l as c_int;
-            if !ok || file_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
+        }
+        "file" => {
+            let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = *argv.offset(2);
+            st.ops[op].dest = leak_value(&vals[1]);
 
             // We historically hard-coded the mode of a --file as 0666.
             if st.next_perms >= 0 {
@@ -2341,27 +2433,13 @@ unsafe fn parse_args_recurse(
             } else {
                 st.ops[op].perms = 0o666;
             }
-
             st.next_perms = -1;
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--bind-data" {
-            if argc < 3 {
-                die("--bind-data takes two arguments");
-            }
-
-            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let file_fd = file_fd_l as c_int;
-            if !ok || file_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
+        }
+        "bind-data" => {
+            let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = *argv.offset(2);
+            st.ops[op].dest = leak_value(&vals[1]);
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
             if st.next_perms >= 0 {
@@ -2369,544 +2447,370 @@ unsafe fn parse_args_recurse(
             } else {
                 st.ops[op].perms = 0o600;
             }
-
             st.next_perms = -1;
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--ro-bind-data" {
-            if argc < 3 {
-                die("--ro-bind-data takes two arguments");
-            }
-
-            let (file_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let file_fd = file_fd_l as c_int;
-            if !ok || file_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
+        }
+        "ro-bind-data" => {
+            let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeRoBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = *argv.offset(2);
+            st.ops[op].dest = leak_value(&vals[1]);
 
             if st.next_perms >= 0 {
                 st.ops[op].perms = st.next_perms;
             } else {
                 st.ops[op].perms = 0o600;
             }
-
             st.next_perms = -1;
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--symlink" {
-            if argc < 3 {
-                die("--symlink takes two arguments");
-            }
-
+        }
+        "symlink" => {
             let op = setup_op_new(st, MakeSymlink);
-            st.ops[op].source = *argv.offset(1);
-            st.ops[op].dest = *argv.offset(2);
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--lock-file" {
-            if argc < 2 {
-                die("--lock-file takes an argument");
-            }
-
-            lock_file_new(st, *argv.offset(1));
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--sync-fd" {
-            if argc < 2 {
-                die("--sync-fd takes an argument");
-            }
-
+            st.ops[op].source = leak_value(&vals[0]);
+            st.ops[op].dest = leak_value(&vals[1]);
+        }
+        "lock-file" => {
+            lock_file_new(st, leak_value(&vals[0]));
+        }
+        "sync-fd" => {
             if st.opt_sync_fd != -1 {
                 warn_only_last_option("--sync-fd");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_sync_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--block-fd" {
-            if argc < 2 {
-                die("--block-fd takes an argument");
-            }
-
+            st.opt_sync_fd = parse_fd_arg(&vals[0]);
+        }
+        "block-fd" => {
             if st.opt_block_fd != -1 {
                 warn_only_last_option("--block-fd");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_block_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--userns-block-fd" {
-            if argc < 2 {
-                die("--userns-block-fd takes an argument");
-            }
-
+            st.opt_block_fd = parse_fd_arg(&vals[0]);
+        }
+        "userns-block-fd" => {
             if st.opt_userns_block_fd != -1 {
                 warn_only_last_option("--userns-block-fd");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_userns_block_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--info-fd" {
-            if argc < 2 {
-                die("--info-fd takes an argument");
-            }
-
+            st.opt_userns_block_fd = parse_fd_arg(&vals[0]);
+        }
+        "info-fd" => {
             if st.opt_info_fd != -1 {
                 warn_only_last_option("--info-fd");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_info_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--json-status-fd" {
-            if argc < 2 {
-                die("--json-status-fd takes an argument");
-            }
-
+            st.opt_info_fd = parse_fd_arg(&vals[0]);
+        }
+        "json-status-fd" => {
             if st.opt_json_status_fd != -1 {
                 warn_only_last_option("--json-status-fd");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_json_status_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--seccomp" {
-            if argc < 2 {
-                die("--seccomp takes an argument");
-            }
-
+            st.opt_json_status_fd = parse_fd_arg(&vals[0]);
+        }
+        "seccomp" => {
             if !st.seccomp_programs.is_empty() {
                 die("--seccomp cannot be combined with --add-seccomp-fd");
             }
-
             if st.opt_seccomp_fd != -1 {
                 warn_only_last_option("--seccomp");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_seccomp_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--add-seccomp-fd" {
-            if argc < 2 {
-                die("--add-seccomp-fd takes an argument");
-            }
-
+            st.opt_seccomp_fd = parse_fd_arg(&vals[0]);
+        }
+        "add-seccomp-fd" => {
             if st.opt_seccomp_fd != -1 {
                 die("--add-seccomp-fd cannot be combined with --seccomp");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let mut the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
+            let mut the_fd = parse_fd_arg(&vals[0]);
             // takes ownership of fd
             seccomp_program_new(st, &mut the_fd);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--userns" {
-            if argc < 2 {
-                die("--userns takes an argument");
-            }
-
+        }
+        "userns" => {
             if st.opt_userns_fd != -1 {
                 warn_only_last_option("--userns");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_userns_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--userns2" {
-            if argc < 2 {
-                die("--userns2 takes an argument");
-            }
-
+            st.opt_userns_fd = parse_fd_arg(&vals[0]);
+        }
+        "userns2" => {
             if st.opt_userns2_fd != -1 {
                 warn_only_last_option("--userns2");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_userns2_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--pidns" {
-            if argc < 2 {
-                die("--pidns takes an argument");
-            }
-
+            st.opt_userns2_fd = parse_fd_arg(&vals[0]);
+        }
+        "pidns" => {
             if st.opt_pidns_fd != -1 {
                 warn_only_last_option("--pidns");
             }
-
-            let (the_fd_l, ok) = strtol_full(*argv.offset(1), 10);
-            let the_fd = the_fd_l as c_int;
-            if !ok || the_fd < 0 {
-                die(&format!(
-                    "Invalid fd: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
-            }
-
-            st.opt_pidns_fd = the_fd;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--clearenv" {
-            utils::xclearenv();
-        } else if a == c"--setenv" {
-            if argc < 3 {
-                die("--setenv takes two arguments");
-            }
-
-            utils::xsetenv(cstr(*argv.offset(1)), cstr(*argv.offset(2)), 1);
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--unsetenv" {
-            if argc < 2 {
-                die("--unsetenv takes an argument");
-            }
-
-            utils::xunsetenv(cstr(*argv.offset(1)));
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--uid" {
-            if argc < 2 {
-                die("--uid takes an argument");
-            }
-
+            st.opt_pidns_fd = parse_fd_arg(&vals[0]);
+        }
+        "setenv" => {
+            utils::xsetenv(&vals[0], &vals[1], 1);
+        }
+        "unsetenv" => {
+            utils::xunsetenv(&vals[0]);
+        }
+        "uid" => {
             if st.opt_sandbox_uid != libc::uid_t::MAX {
                 warn_only_last_option("--uid");
             }
-
-            let (the_uid_l, ok) = strtol_full(*argv.offset(1), 10);
+            let (the_uid_l, ok) = strtol_full(vals[0].as_ptr(), 10);
             let the_uid = the_uid_l as c_int;
             if !ok || the_uid < 0 {
-                die(&format!(
-                    "Invalid uid: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
+                die(&format!("Invalid uid: {}", vals[0].to_string_lossy()));
             }
-
             st.opt_sandbox_uid = the_uid as libc::uid_t;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--gid" {
-            if argc < 2 {
-                die("--gid takes an argument");
-            }
-
+        }
+        "gid" => {
             if st.opt_sandbox_gid != libc::gid_t::MAX {
                 warn_only_last_option("--gid");
             }
-
-            let (the_gid_l, ok) = strtol_full(*argv.offset(1), 10);
+            let (the_gid_l, ok) = strtol_full(vals[0].as_ptr(), 10);
             let the_gid = the_gid_l as c_int;
             if !ok || the_gid < 0 {
-                die(&format!(
-                    "Invalid gid: {}",
-                    cstr(*argv.offset(1)).to_string_lossy()
-                ));
+                die(&format!("Invalid gid: {}", vals[0].to_string_lossy()));
             }
-
             st.opt_sandbox_gid = the_gid as libc::gid_t;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--hostname" {
-            if argc < 2 {
-                die("--hostname takes an argument");
-            }
-
+        }
+        "hostname" => {
             if !st.opt_sandbox_hostname.is_null() {
                 warn_only_last_option("--hostname");
             }
-
             let op = setup_op_new(st, SetHostname);
-            st.ops[op].dest = *argv.offset(1);
+            let dest = leak_value(&vals[0]);
+            st.ops[op].dest = dest;
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
-
-            st.opt_sandbox_hostname = *argv.offset(1);
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--new-session" {
-            st.opt_new_session = true;
-        } else if a == c"--die-with-parent" {
-            st.opt_die_with_parent = true;
-        } else if a == c"--as-pid-1" {
-            st.opt_as_pid_1 = true;
-        } else if a == c"--cap-add" {
-            if argc < 2 {
-                die("--cap-add takes an argument");
-            }
-
+            st.opt_sandbox_hostname = dest;
+        }
+        "cap-add" => {
             st.opt_cap_add_or_drop_used = true;
-
-            if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
+            if libc::strcasecmp(vals[0].as_ptr(), c"ALL".as_ptr()) == 0 {
                 st.requested_caps[0] = 0xFFFFFFFF;
                 st.requested_caps[1] = 0xFFFFFFFF;
             } else {
                 let mut cap: c_int = 0;
-                if cap_from_name(*argv.offset(1), &mut cap) < 0 {
-                    die(&format!(
-                        "unknown cap: {}",
-                        cstr(*argv.offset(1)).to_string_lossy()
-                    ));
+                if cap_from_name(vals[0].as_ptr(), &mut cap) < 0 {
+                    die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
                 }
-
                 if cap < 32 {
                     st.requested_caps[0] |= cap_to_mask_0(cap as c_ulong);
                 } else {
                     st.requested_caps[1] |= cap_to_mask_1(cap as c_ulong);
                 }
             }
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--cap-drop" {
-            if argc < 2 {
-                die("--cap-drop takes an argument");
-            }
-
+        }
+        "cap-drop" => {
             st.opt_cap_add_or_drop_used = true;
-
-            if libc::strcasecmp(*argv.offset(1), c"ALL".as_ptr()) == 0 {
+            if libc::strcasecmp(vals[0].as_ptr(), c"ALL".as_ptr()) == 0 {
                 st.requested_caps[0] = 0;
                 st.requested_caps[1] = 0;
             } else {
                 let mut cap: c_int = 0;
-                if cap_from_name(*argv.offset(1), &mut cap) < 0 {
-                    die(&format!(
-                        "unknown cap: {}",
-                        cstr(*argv.offset(1)).to_string_lossy()
-                    ));
+                if cap_from_name(vals[0].as_ptr(), &mut cap) < 0 {
+                    die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
                 }
-
                 if cap < 32 {
                     st.requested_caps[0] &= !cap_to_mask_0(cap as c_ulong);
                 } else {
                     st.requested_caps[1] &= !cap_to_mask_1(cap as c_ulong);
                 }
             }
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--perms" {
-            if argc < 2 {
-                die("--perms takes an argument");
-            }
-
+        }
+        "perms" => {
             if st.next_perms != -1 {
                 die("--perms given twice for the same action");
             }
-
             let mut endptr: *mut c_char = ptr::null_mut();
-            let perms = libc::strtoul(*argv.offset(1), &mut endptr, 8);
-
-            if *(*argv.offset(1)) == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+            let perms = libc::strtoul(vals[0].as_ptr(), &mut endptr, 8);
+            if *vals[0].as_ptr() == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
                 die("--perms takes an octal argument <= 07777");
             }
-
             st.next_perms = perms as c_int;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--size" {
-            if argc < 2 {
-                die("--size takes an argument");
-            }
-
+        }
+        "size" => {
             if st.next_size_arg != 0 {
                 die("--size given twice for the same action");
             }
-
             set_errno(0); // reset errno so we can detect ERANGE from strtoull
-
             let mut endptr: *mut c_char = ptr::null_mut();
-            let size = libc::strtoull(*argv.offset(1), &mut endptr, 0);
-
+            let size = libc::strtoull(vals[0].as_ptr(), &mut endptr, 0);
             // isdigit: also guards against negative numbers or preceding spaces.
             if errno() != 0
-                || libc::isdigit(*(*argv.offset(1)) as c_int) == 0
+                || libc::isdigit(*vals[0].as_ptr() as c_int) == 0
                 || endptr.is_null()
                 || *endptr != 0
                 || size == 0
             {
                 die("--size takes a non-zero number of bytes");
             }
-
             if size as usize > MAX_TMPFS_BYTES {
                 die(&format!(
                     "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
                 ));
             }
-
             st.next_size_arg = size as libc::size_t;
-
-            argv = argv.add(1);
-            argc -= 1;
-        } else if a == c"--chmod" {
-            if argc < 3 {
-                die("--chmod takes two arguments");
-            }
-
+        }
+        "chmod" => {
             let mut endptr: *mut c_char = ptr::null_mut();
-            let perms = libc::strtoul(*argv.offset(1), &mut endptr, 8);
-
-            if *(*argv.offset(1)) == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
+            let perms = libc::strtoul(vals[0].as_ptr(), &mut endptr, 8);
+            if *vals[0].as_ptr() == 0 || endptr.is_null() || *endptr != 0 || perms > 0o7777 {
                 die("--chmod takes an octal argument <= 07777");
             }
-
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.ops[op].perms = perms as c_int;
-            st.ops[op].dest = *argv.offset(2);
-
-            argv = argv.add(2);
-            argc -= 2;
-        } else if a == c"--not-a-security-boundary" {
-            st.opt_not_a_security_boundary = true;
-        } else if a == c"--" {
-            argv = argv.add(1);
-            argc -= 1;
-            break;
-        } else if *arg == b'-' as c_char {
-            die(&format!("Unknown option {}", a.to_string_lossy()));
-        } else {
-            break;
+            st.ops[op].dest = leak_value(&vals[1]);
         }
+        _ => unreachable!("unhandled option {name}"),
+    }
+}
+
+// One matched option occurrence, positioned by its clap value index so the
+// whole set can be replayed in exact left-to-right order.
+struct OptEvent {
+    idx: usize,
+    name: &'static str,
+    vals: Vec<CString>,
+}
+
+// Walk the matched options in index order, rebuilding State.ops / flags exactly
+// as the C parser did (including the modifier/overlay-src adjacency checks that
+// ran after each option), and return the collected command as an owned vector.
+unsafe fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
+    let mut events: Vec<OptEvent> = Vec::new();
+
+    for o in OPTS {
+        if o.arity == 0 {
+            // A flag carries no values. `indices_of` reports a (bogus) index even
+            // for absent Count flags, so presence must be tested via the count.
+            // clap also collapses repeated occurrences of the same flag to a
+            // single index; since every flag's effect is idempotent this only
+            // affects the (untested) adjacency diagnostics.
+            if m.get_count(o.name) == 0 {
+                continue;
+            }
+            let idxs: Vec<usize> = m
+                .indices_of(o.name)
+                .map(|i| i.collect())
+                .unwrap_or_default();
+            for &ix in &idxs {
+                events.push(OptEvent {
+                    idx: ix,
+                    name: o.name,
+                    vals: Vec::new(),
+                });
+            }
+        } else {
+            let Some(vals_iter) = m.get_many::<std::ffi::OsString>(o.name) else {
+                continue;
+            };
+            let vals: Vec<CString> = vals_iter
+                .map(|v| CString::new(v.as_bytes()).unwrap())
+                .collect();
+            let idxs: Vec<usize> = m
+                .indices_of(o.name)
+                .map(|i| i.collect())
+                .unwrap_or_default();
+            let a = o.arity as usize;
+            for (k, chunk) in vals.chunks(a).enumerate() {
+                events.push(OptEvent {
+                    idx: idxs[k * a],
+                    name: o.name,
+                    vals: chunk.to_vec(),
+                });
+            }
+        }
+    }
+
+    events.sort_by_key(|e| e.idx);
+
+    let mut pending_overlay_src: Vec<*const c_char> = Vec::new();
+
+    for ev in &events {
+        process_option(st, ev.name, &ev.vals, &mut pending_overlay_src);
 
         // If --perms was set but the current action didn't consume it, --perms
         // wasn't suitable for this action.
-        if is_modifier_option(arg) == 0 && st.next_perms >= 0 {
+        let is_modifier = ev.name == "perms" || ev.name == "size";
+        if !is_modifier && st.next_perms >= 0 {
             die("--perms must be followed by an option that creates a file");
         }
 
         // Similarly for --size.
-        if is_modifier_option(arg) == 0 && st.next_size_arg != 0 {
+        if !is_modifier && st.next_size_arg != 0 {
             die("--size must be followed by --tmpfs");
         }
 
         // Similarly for --overlay-src.
-        if cstr(arg) != c"--overlay-src" && st.next_overlay_src_count > 0 {
+        if ev.name != "overlay-src" && st.next_overlay_src_count > 0 {
             die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
         }
-
-        argv = argv.add(1);
-        argc -= 1;
     }
 
-    *argcp = argc;
-    *argvp = argv;
+    // Collect the trailing COMMAND [ARGS...].
+    let mut cmd: Vec<CString> = Vec::new();
+    if let Some(vals) = m.get_many::<std::ffi::OsString>(COMMAND_ID) {
+        for v in vals {
+            cmd.push(CString::new(v.as_bytes()).unwrap());
+        }
+    }
+    cmd
+}
+
+// Translate a clap parse failure into the C parser's diagnostics. Unknown
+// options and too-few-values are already rejected by expand_args, so in
+// practice this only guards against unexpected clap errors.
+unsafe fn die_from_clap_error(e: &clap::Error) -> ! {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+
+    if e.kind() == ErrorKind::UnknownArgument {
+        if let Some(ContextValue::String(s)) = e.get(ContextKind::InvalidArg) {
+            die(&format!("Unknown option {s}"));
+        }
+    }
+
+    die(&e.to_string());
 }
 
 // [spec:bubblewrap:def:bubblewrap.parse-args-fn]
 // [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
 unsafe fn parse_args(st: &mut State, argcp: *mut c_int, argvp: *mut *mut *const c_char) {
-    let mut total_parsed_argc = *argcp;
+    let argc = *argcp;
+    let argv = *argvp;
 
-    parse_args_recurse(st, argcp, argvp, false, &mut total_parsed_argc);
+    // Pre-pass: splice in any --args FD streams (the one construct clap cannot
+    // model) to obtain a single flat token stream.
+    let mut total_parsed_argc = argc;
+    let mut flat: Vec<*const c_char> = Vec::new();
+    expand_args(
+        st,
+        argc,
+        argv as *const *const c_char,
+        false,
+        &mut total_parsed_argc,
+        &mut flat,
+    );
+
+    // Hand the flat stream to clap for option definitions, value grouping,
+    // `--`/command handling, and validation.
+    let os_args: Vec<std::ffi::OsString> = flat
+        .iter()
+        .map(|&p| std::ffi::OsStr::from_bytes(cstr(p).to_bytes()).to_owned())
+        .collect();
+
+    let matches = match build_command().try_get_matches_from(&os_args) {
+        Ok(m) => m,
+        Err(e) => die_from_clap_error(&e),
+    };
+
+    // Replay the matched options in order, then the trailing check the C parser
+    // ran once parsing finished.
+    let cmd = apply_matches(st, &matches);
 
     if st.next_overlay_src_count > 0 {
         die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
     }
+
+    // Publish the command as a leaked, NUL-terminated C argv, matching the way
+    // the C code left *argvp pointing at the remaining command.
+    let mut cmd_ptrs: Vec<*const c_char> = cmd.iter().map(|c| leak_value(c)).collect();
+    let cmd_argc = cmd_ptrs.len() as c_int;
+    cmd_ptrs.push(ptr::null());
+    let leaked: &mut [*const c_char] = cmd_ptrs.leak();
+
+    *argcp = cmd_argc;
+    *argvp = leaked.as_mut_ptr();
 }
 
 // [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]

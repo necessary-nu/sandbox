@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 bitflags = "2"
+clap = { version = "4", default-features = false, features = ["std", "error-context"] }
 libc = "0.2"
