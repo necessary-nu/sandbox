@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 
-const BWRAP: &str = env!("CARGO_BIN_EXE_bwrap");
+const SANDBOX: &str = env!("CARGO_BIN_EXE_sandbox");
 
 /// Read a `/proc/<pid>/ns/<kind>` symlink target as a string, e.g.
 /// `"user:[4026531837]"`.
@@ -44,8 +44,8 @@ fn make_pipe() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
 }
 
-/// A long-lived `bwrap` sandbox that holds a set of namespaces open (its
-/// sandboxed process blocks on `cat` reading a pipe) so that another `bwrap`
+/// A long-lived `sandbox` sandbox that holds a set of namespaces open (its
+/// sandboxed process blocks on `cat` reading a pipe) so that another `sandbox`
 /// invocation can join those namespaces via `/proc/<pid>/ns/*`.
 struct Holder {
     child: Child,
@@ -59,14 +59,14 @@ struct Holder {
 }
 
 impl Holder {
-    /// Spawn a holder sandbox with the given extra bwrap args (before the
+    /// Spawn a holder sandbox with the given extra sandbox args (before the
     /// command). The sandbox runs `cat`, blocking until released.
     fn spawn(extra_args: &[&str]) -> Holder {
         let (info_r, info_w) = make_pipe();
         let (block_r, block_w) = make_pipe();
         let info_w_raw = info_w.as_raw_fd();
 
-        let mut cmd = Command::new(BWRAP);
+        let mut cmd = Command::new(SANDBOX);
         cmd.args(["--bind", "/", "/", "--info-fd", "42"])
             .args(extra_args)
             .args(["cat"])
@@ -76,7 +76,7 @@ impl Holder {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
-        // Move the info-fd write end onto fd 42 in the child so bwrap's
+        // Move the info-fd write end onto fd 42 in the child so sandbox's
         // `--info-fd 42` writes the child-pid JSON where we can read it.
         unsafe {
             cmd.pre_exec(move || {
@@ -87,7 +87,7 @@ impl Holder {
             });
         }
 
-        let child = cmd.spawn().expect("spawn holder bwrap");
+        let child = cmd.spawn().expect("spawn holder sandbox");
 
         // Parent keeps only info_r and block_w.
         drop(info_w);
@@ -102,7 +102,7 @@ impl Holder {
     }
 
     /// Open `/proc/<sandbox_pid>/ns/<kind>` as an fd suitable for passing to a
-    /// joining `bwrap` via `--userns`/`--pidns`.
+    /// joining `sandbox` via `--userns`/`--pidns`.
     fn ns_fd(&self, kind: &str) -> OwnedFd {
         let f = std::fs::File::open(format!("/proc/{}/ns/{kind}", self.sandbox_pid))
             .unwrap_or_else(|e| panic!("open ns fd {kind}: {e}"));
@@ -123,7 +123,7 @@ impl Drop for Holder {
     }
 }
 
-/// Read the `child-pid` value from a bwrap `--info-fd` JSON stream.
+/// Read the `child-pid` value from a sandbox `--info-fd` JSON stream.
 fn read_child_pid(info_r: OwnedFd) -> String {
     let mut reader = BufReader::new(std::fs::File::from(info_r));
     let mut line = String::new();
@@ -143,7 +143,7 @@ fn read_child_pid(info_r: OwnedFd) -> String {
     }
 }
 
-/// Run a joining `bwrap` that setns()es into the namespaces given as
+/// Run a joining `sandbox` that setns()es into the namespaces given as
 /// `(flag, fd)` pairs, then runs `readlink /proc/self/ns/<kind>`. Returns the
 /// readlink output (the joined namespace identity).
 fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &str) -> String {
@@ -163,7 +163,7 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
     args.push("readlink".into());
     args.push(format!("/proc/self/ns/{kind}"));
 
-    let mut cmd = Command::new(BWRAP);
+    let mut cmd = Command::new(SANDBOX);
     cmd.args(&args);
     unsafe {
         cmd.pre_exec(move || {
@@ -178,10 +178,10 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
 
     // The `ns_args` OwnedFds are borrowed by this call and stay open through
     // spawn (which happens inside `output()`), so the child can dup them.
-    let out = cmd.output().expect("spawn joiner bwrap");
+    let out = cmd.output().expect("spawn joiner sandbox");
     assert!(
         out.status.success(),
-        "joiner bwrap failed: status={:?} stderr={}",
+        "joiner sandbox failed: status={:?} stderr={}",
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
@@ -193,7 +193,7 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
 /// values passed via `--uid`/`--gid`.
 #[test]
 fn fresh_user_namespace() {
-    let out = Command::new(BWRAP)
+    let out = Command::new(SANDBOX)
         .args([
             "--bind",
             "/",
@@ -208,10 +208,10 @@ fn fresh_user_namespace() {
             "id -u; id -g; readlink /proc/self/ns/user",
         ])
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert!(
         out.status.success(),
-        "bwrap failed: {}",
+        "sandbox failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -235,7 +235,7 @@ fn fresh_user_namespace() {
 /// requested `--uid`/`--gid` are what the sandbox actually sees.
 #[test]
 fn fresh_user_namespace_custom_ids() {
-    let out = Command::new(BWRAP)
+    let out = Command::new(SANDBOX)
         .args([
             "--bind",
             "/",
@@ -250,10 +250,10 @@ fn fresh_user_namespace_custom_ids() {
             "id -u; id -g",
         ])
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert!(
         out.status.success(),
-        "bwrap failed: {}",
+        "sandbox failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -265,7 +265,7 @@ fn fresh_user_namespace_custom_ids() {
 /// command as pid 1 in a new pid namespace (distinct inode from the host).
 #[test]
 fn fresh_pid_namespace() {
-    let out = Command::new(BWRAP)
+    let out = Command::new(SANDBOX)
         .args([
             "--bind",
             "/",
@@ -280,10 +280,10 @@ fn fresh_pid_namespace() {
             "echo $$; readlink /proc/self/ns/pid",
         ])
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert!(
         out.status.success(),
-        "bwrap failed: {}",
+        "sandbox failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -305,7 +305,7 @@ fn fresh_pid_namespace() {
 /// Join an existing user namespace via `--userns FD`.
 ///
 /// Port of `tests/test-specifying-userns.sh`: a holder sandbox creates a fresh
-/// user namespace; a second bwrap joins it via the holder's
+/// user namespace; a second sandbox joins it via the holder's
 /// `/proc/<pid>/ns/user` fd and must land in the *same* user namespace.
 #[test]
 fn join_user_namespace() {
@@ -329,7 +329,7 @@ fn join_user_namespace() {
 /// Join an existing user + pid namespace via `--userns FD --pidns FD`.
 ///
 /// Port of `tests/test-specifying-pidns.sh`: a holder sandbox creates fresh
-/// user and pid namespaces; a second bwrap joins both via the holder's
+/// user and pid namespaces; a second sandbox joins both via the holder's
 /// `/proc/<pid>/ns/{user,pid}` fds and must land in the same pid namespace.
 #[test]
 fn join_pid_namespace() {

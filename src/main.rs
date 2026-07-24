@@ -1,6 +1,6 @@
-// The `bwrap` binary. A thin entry point: it collects the process arguments and
+// The `sandbox` binary. A thin entry point: it collects the process arguments and
 // hands control to the sandbox implementation, which lives in the shared
-// library (`bubblewrap::sandbox`, a literal port of bubblewrap.c).
+// library (`sandbox::core`).
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
@@ -13,6 +13,6 @@ fn main() {
         .map(|a| CString::new(a.as_bytes()).unwrap())
         .collect();
 
-    let code = bubblewrap::sandbox::bwrap_main(&argv);
+    let code = sandbox::core::run(&argv);
     process::exit(code);
 }

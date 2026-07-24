@@ -1,16 +1,16 @@
-// Integration tests for bubblewrap's seccomp support, ported from
+// Integration tests for seccomp support, ported from
 // tests/test-seccomp.py.
 //
 // The Python original uses the `seccomp` (libseccomp) Python bindings to build
 // BPF programs, exports them to a temporary file, and passes the file
-// descriptor to `bwrap` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
+// descriptor to `sandbox` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
 // runs the `try-syscall` helper inside the sandbox and asserts that each
 // syscall is either blocked (fails with a specific errno) or allowed (runs and
 // fails with its "natural" errno such as EFAULT/EBADF).
 //
 // We have no libseccomp dependency here, so instead we assemble the classic
-// BPF (`sock_filter`) programs by hand. This matches exactly what bwrap
-// consumes: bwrap reads the raw `struct sock_filter[]` bytes from the fd and
+// BPF (`sock_filter`) programs by hand. This matches exactly what sandbox
+// consumes: sandbox reads the raw `struct sock_filter[]` bytes from the fd and
 // hands them to `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` verbatim
 // (see `seccomp_program_new` / `seccomp_programs_apply` in src/main.rs).
 //
@@ -106,7 +106,7 @@ fn build_denylist(blocked: &[libc::c_long]) -> Vec<libc::sock_filter> {
     prog
 }
 
-/// Serialize a BPF program into the raw byte layout bwrap expects: a flat
+/// Serialize a BPF program into the raw byte layout sandbox expects: a flat
 /// array of `struct sock_filter`, i.e. exactly what libseccomp's `export_bpf`
 /// writes.
 fn program_bytes(prog: &[libc::sock_filter]) -> Vec<u8> {
@@ -121,7 +121,7 @@ fn program_bytes(prog: &[libc::sock_filter]) -> Vec<u8> {
 }
 
 /// A pipe whose read end is inheritable (no CLOEXEC) so it survives the exec of
-/// bwrap, holding the pre-written BPF bytes. Modeled on how the Python test
+/// sandbox, holding the pre-written BPF bytes. Modeled on how the Python test
 /// passes a temp-file fd via `pass_fds=`.
 struct SeccompPipe {
     read_fd: RawFd,
@@ -129,7 +129,7 @@ struct SeccompPipe {
 
 impl SeccompPipe {
     /// Create a pipe, write `bytes` into it, and close the write end so the
-    /// reader (bwrap) sees EOF once it has consumed everything.
+    /// reader (sandbox) sees EOF once it has consumed everything.
     fn new(bytes: &[u8]) -> SeccompPipe {
         let mut fds = [0 as RawFd; 2];
         let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
@@ -147,7 +147,7 @@ impl SeccompPipe {
         w.write_all(bytes).expect("write BPF program to pipe");
         drop(w); // closes write_fd -> reader gets EOF
 
-        // Clear CLOEXEC on the read end so it is inherited across bwrap's exec.
+        // Clear CLOEXEC on the read end so it is inherited across sandbox's exec.
         let flags = unsafe { libc::fcntl(read_fd, libc::F_GETFD) };
         assert!(flags >= 0, "fcntl F_GETFD failed");
         let rc = unsafe { libc::fcntl(read_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
@@ -163,14 +163,14 @@ impl Drop for SeccompPipe {
     }
 }
 
-/// Run `try_syscall <syscall>` inside a bwrap sandbox that has `filters`
+/// Run `try_syscall <syscall>` inside a sandbox sandbox that has `filters`
 /// applied, and return the exit code (0..255) of the helper.
 ///
 /// `use_add_fd`: when false, use `--seccomp FD` (single program, exercises the
 /// `--seccomp` parse path); when true, use one `--add-seccomp-fd FD` per filter
 /// (exercises stacking and the multi-program apply loop).
 fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscall: &str) -> i32 {
-    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+    let sandbox = env!("CARGO_BIN_EXE_sandbox");
     let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
 
     // Keep the pipes alive (and their fds open) until after the child exits.
@@ -179,7 +179,7 @@ fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscal
         .map(|f| SeccompPipe::new(&program_bytes(f)))
         .collect();
 
-    let mut cmd = Command::new(bwrap);
+    let mut cmd = Command::new(sandbox);
     cmd.arg("--ro-bind").arg("/").arg("/");
 
     if use_add_fd {
@@ -194,7 +194,7 @@ fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscal
     cmd.arg(try_syscall).arg(syscall);
     cmd.stdin(std::process::Stdio::null());
 
-    let status = cmd.status().expect("failed to spawn bwrap");
+    let status = cmd.status().expect("failed to spawn sandbox");
     drop(pipes);
 
     if let Some(code) = status.code() {
@@ -215,11 +215,11 @@ const EFAULT: i32 = libc::EFAULT;
 const EBADF: i32 = libc::EBADF;
 const ECONNREFUSED_I: i32 = libc::ECONNREFUSED;
 
-/// Sanity guard: confirm bwrap can create a user namespace here at all. If it
+/// Sanity guard: confirm sandbox can create a user namespace here at all. If it
 /// cannot, the seccomp assertions below would be meaningless. Returns true when
-/// the environment supports running bwrap.
-fn bwrap_usable() -> bool {
-    Command::new(env!("CARGO_BIN_EXE_bwrap"))
+/// the environment supports running sandbox.
+fn sandbox_usable() -> bool {
+    Command::new(env!("CARGO_BIN_EXE_sandbox"))
         .args(["--ro-bind", "/", "/", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -234,17 +234,17 @@ fn bwrap_usable() -> bool {
 // intentionally left unannotated.
 #[test]
 fn no_seccomp_baseline() {
-    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
 
-    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+    let sandbox = env!("CARGO_BIN_EXE_sandbox");
     let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
 
     let code = |syscall: &str| -> i32 {
-        Command::new(bwrap)
+        Command::new(sandbox)
             .args(["--ro-bind", "/", "/", try_syscall, syscall])
             .stdin(std::process::Stdio::null())
             .status()
-            .expect("spawn bwrap")
+            .expect("spawn sandbox")
             .code()
             .expect("try_syscall not killed by signal")
     };
@@ -263,7 +263,7 @@ fn no_seccomp_baseline() {
 // (seccomp_program_new) and applying it (seccomp_programs_apply).
 #[test]
 fn seccomp_denylist_single() {
-    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
 
     let denylist = build_denylist(&[SYS_CHMOD]);
 
@@ -296,7 +296,7 @@ fn seccomp_denylist_single() {
 // iterating over more than one program.
 #[test]
 fn seccomp_stacked_add_fd() {
-    assert!(bwrap_usable(), "bwrap cannot run in this environment");
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
 
     let deny_chmod = build_denylist(&[SYS_CHMOD]);
     let deny_listen = build_denylist(&[SYS_LISTEN]);
@@ -328,15 +328,15 @@ fn seccomp_stacked_add_fd() {
 // exercise the arg parser, not seccomp application, so they are not annotated.
 #[test]
 fn seccomp_invalid_args() {
-    assert!(bwrap_usable(), "bwrap cannot run in this environment");
-    let bwrap = env!("CARGO_BIN_EXE_bwrap");
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+    let sandbox = env!("CARGO_BIN_EXE_sandbox");
 
     // Negative fd.
-    let out = Command::new(bwrap)
+    let out = Command::new(sandbox)
         .args(["--ro-bind", "/", "/", "--add-seccomp-fd", "-1", "true"])
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("Invalid fd: -1"),
@@ -345,11 +345,11 @@ fn seccomp_invalid_args() {
     );
 
     // Non-numeric fd.
-    let out = Command::new(bwrap)
+    let out = Command::new(sandbox)
         .args(["--ro-bind", "/", "/", "--seccomp", "0a", "true"])
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("Invalid fd: 0a"),
@@ -362,7 +362,7 @@ fn seccomp_invalid_args() {
     let empty = build_denylist(&[]);
     let p_add = SeccompPipe::new(&program_bytes(&empty));
     let p_sec = SeccompPipe::new(&program_bytes(&empty));
-    let out = Command::new(bwrap)
+    let out = Command::new(sandbox)
         .args([
             "--ro-bind",
             "/",
@@ -375,7 +375,7 @@ fn seccomp_invalid_args() {
         ])
         .stdin(std::process::Stdio::null())
         .output()
-        .expect("spawn bwrap");
+        .expect("spawn sandbox");
     assert_eq!(out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&out.stderr)

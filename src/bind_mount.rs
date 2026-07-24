@@ -41,7 +41,7 @@ fn strerror(errsv: c_int) -> String {
     // for any int argument; it is copied out immediately.
     //
     // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
-    // renders as "Invalid argument (os error 22)", whereas bwrap's diagnostics
+    // renders as "Invalid argument (os error 22)", whereas this tool's diagnostics
     // must read exactly "Invalid argument".
     unsafe {
         CStr::from_ptr(libc::strerror(errsv))
@@ -793,7 +793,7 @@ pub fn die_with_bind_result(
         out.push_str(&format!("<{}>", libc::LOG_ERR));
     }
 
-    out.push_str("bwrap: ");
+    out.push_str("sandbox: ");
 
     out.push_str(message);
 

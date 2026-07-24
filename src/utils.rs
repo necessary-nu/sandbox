@@ -49,7 +49,7 @@ fn strerror(errsv: c_int) -> String {
     // copied out immediately.
     //
     // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
-    // renders as "Invalid argument (os error 22)", whereas bwrap's diagnostics
+    // renders as "Invalid argument (os error 22)", whereas this tool's diagnostics
     // (which the test suite matches on) must read exactly "Invalid argument".
     unsafe {
         CStr::from_ptr(libc::strerror(errsv))
@@ -67,12 +67,12 @@ fn set_errno_from(e: rustix::io::Errno) {
 
 pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 
-fn bwrap_logv(severity: c_int, message: &str, detail: Option<&str>) {
+fn log_message(severity: c_int, message: &str, detail: Option<&str>) {
     let mut line = String::new();
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
         line.push_str(&format!("<{severity}>"));
     }
-    line.push_str("bwrap: ");
+    line.push_str("sandbox: ");
     line.push_str(message);
     if let Some(detail) = detail {
         line.push_str(&format!(": {detail}"));
@@ -81,28 +81,28 @@ fn bwrap_logv(severity: c_int, message: &str, detail: Option<&str>) {
     eprint!("{line}");
 }
 
-pub fn bwrap_log(severity: c_int, message: &str) {
-    bwrap_logv(severity, message, None);
+pub fn log(severity: c_int, message: &str) {
+    log_message(severity, message, None);
 }
 
 pub fn warn(message: &str) {
-    bwrap_log(libc::LOG_WARNING, message);
+    log(libc::LOG_WARNING, message);
 }
 
 pub fn die_with_error(message: &str) -> ! {
     let errsv = errno();
-    bwrap_logv(libc::LOG_ERR, message, Some(&strerror(errsv)));
+    log_message(libc::LOG_ERR, message, Some(&strerror(errsv)));
     process::exit(1);
 }
 
 pub fn die_with_mount_error(message: &str) -> ! {
     let errsv = errno();
-    bwrap_logv(libc::LOG_ERR, message, Some(&mount_strerror(errsv)));
+    log_message(libc::LOG_ERR, message, Some(&mount_strerror(errsv)));
     process::exit(1);
 }
 
 pub fn die(message: &str) -> ! {
-    bwrap_logv(libc::LOG_ERR, message, None);
+    log_message(libc::LOG_ERR, message, None);
     process::exit(1);
 }
 
@@ -249,7 +249,7 @@ pub fn xclearenv() {
     // and the environment is not concurrently mutated here. Mutating the
     // environment is inherently racy against other threads reading it, which
     // is why std's own `set_var`/`remove_var` are being made `unsafe` too;
-    // bwrap is single-threaded at these call sites.
+    // The sandbox is single-threaded at these call sites.
     if unsafe { libc::clearenv() } != 0 {
         die_with_error("clearenv failed");
     }

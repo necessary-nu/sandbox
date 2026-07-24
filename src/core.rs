@@ -1,4 +1,4 @@
-// The bubblewrap sandbox implementation — a port of bubblewrap.c. Links the
+// The sandbox implementation. Links the
 // shared library modules (utils, bind_mount, network) and carries the sandbox
 // setup, argument parsing, and child-monitoring logic.
 //
@@ -18,7 +18,7 @@
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
 // of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
 // pointer handed to the kernel that must stay alive; each such function
-// documents it under `# Safety`. Everything else, `bwrap_main` included, is a
+// documents it under `# Safety`. Everything else, `run` included, is a
 // safe function with the FFI calls contained in `unsafe {}` blocks. Numbers
 // come off the command line through the `c_strtol`/`c_strtoul` helpers, which
 // reproduce what C's `strtol`/`strtoul` would have accepted.
@@ -95,8 +95,8 @@ fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
 }
 
 // Local constants not present in the libc crate.
-// PACKAGE_STRING comes from meson (project 'bubblewrap' version '0.12.0').
-const PACKAGE_STRING: &str = "bubblewrap 0.12.0";
+// Reported by --version; taken from Cargo.toml so the two cannot drift.
+const PACKAGE_STRING: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 // _LINUX_CAPABILITY_VERSION_3 from <linux/capability.h>.
 const _LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 // CAP_LAST_CAP from <sys/capability.h>; a compile-time value in the C build.
@@ -176,7 +176,7 @@ unsafe fn cap_from_name(name: &CStr, cap: &mut c_int) -> c_int {
 }
 
 // Whether a --cap-add/--cap-drop argument is the special name "ALL". The C code
-// used strcasecmp(); bwrap never calls setlocale(), so this is ASCII folding.
+// used strcasecmp(); this tool never calls setlocale(), so this is ASCII folding.
 fn cap_name_is_all(name: &CStr) -> bool {
     name.to_bytes().eq_ignore_ascii_case(b"ALL")
 }
@@ -195,7 +195,7 @@ struct NsInfo {
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
-// All of bubblewrap.c's file-scope mutable globals, gathered into one owned
+// The original's file-scope mutable globals, gathered into one owned
 // struct that is threaded through the code by reference. Option flags are set
 // once during argument parsing and read widely; the setup-ops / lock-files /
 // seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
@@ -519,7 +519,7 @@ unsafe fn seccomp_programs_apply(st: &State) {
 // ---------------------------------------------------------------------------
 fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
     let a0 = match &st.argv0 {
-        None => "bwrap".to_string(),
+        None => "sandbox".to_string(),
         Some(argv0) => argv0.to_string_lossy().into_owned(),
     };
 
@@ -586,7 +586,7 @@ fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
     --info-fd FD                 Write information about the running container to FD\n\
     --json-status-fd FD          Write container status to FD as multiple JSON documents\n\
     --new-session                Create a new terminal session\n\
-    --die-with-parent            Kills with SIGKILL child process (COMMAND) when bwrap or bwrap's parent dies.\n\
+    --die-with-parent            Kills with SIGKILL child process (COMMAND) when sandbox or its parent dies.\n\
     --as-pid-1                   Do not install a reaper process with PID=1\n\
     --cap-add CAP                Add cap CAP when running as privileged user\n\
     --cap-drop CAP                Drop cap CAP when running as privileged user\n\
@@ -1030,7 +1030,7 @@ fn acquire_privs(st: &mut State) {
     // Are we setuid ?
     if st.real_uid != euid {
         // Historically we supported this, but now we only do user namespaces
-        die("setuid use of bubblewrap is not supported");
+        die("setuid use of this sandbox is not supported");
     } else if st.real_uid != 0 && has_caps() {
         // We have some capabilities in the non-setuid case, which should not
         // happen. Probably caused by the binary being setcap instead of setuid.
@@ -2086,7 +2086,7 @@ fn strtoul_full(s: &CStr, base: u32) -> (u64, bool, bool) {
 // The argument grammar is described declaratively via a small option table that
 // is the single source of truth for both the `clap` Command (which owns option
 // definitions, value grouping, and `--`/command handling) and the `--args`
-// expansion pre-pass (which `clap` cannot model). Because bubblewrap's options
+// expansion pre-pass (which `clap` cannot model). Because the sandbox's options
 // are order-sensitive and stateful, the matched options are then walked in
 // left-to-right (index) order to build `State.ops`/flags exactly as the
 // hand-written parser did.
@@ -2193,7 +2193,7 @@ fn opt_spec(name: &CStr) -> Option<&'static OptSpec> {
 // pre-pass (in strict left-to-right order, like the C parser), so they are not
 // registered here.
 fn build_command() -> clap::Command {
-    let mut cmd = clap::Command::new("bwrap")
+    let mut cmd = clap::Command::new("sandbox")
         .no_binary_name(true)
         .disable_help_flag(true)
         .disable_version_flag(true);
@@ -2989,7 +2989,7 @@ fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
 
 /// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
 /// included, as a C `main()` would have received it.
-pub fn bwrap_main(argv: &[CString]) -> c_int {
+pub fn run(argv: &[CString]) -> c_int {
     let mut clone_flags: c_int;
 
     let mut event_fd: c_int = -1;

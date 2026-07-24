@@ -1,12 +1,12 @@
 [package]
-name = "bubblewrap"
+name = "sandbox"
 version = "0.1.0"
 edition = "2021"
 license = "LGPL-2.0-or-later"
-description = "Unprivileged sandboxing tool (Rust port of bubblewrap)"
+description = "Unprivileged sandboxing tool"
 
 [[bin]]
-name = "bwrap"
+name = "sandbox"
 path = "src/main.rs"
 
 [dependencies]

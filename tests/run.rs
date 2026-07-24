@@ -1,14 +1,14 @@
-//! Integration tests for the `bwrap` binary, ported from the upstream
+//! Integration tests for the `sandbox` binary, ported from the upstream
 //! behavioral suite `tests/test-run.sh`.
 //!
-//! Each test spawns the compiled `bwrap` binary (path via
-//! `env!("CARGO_BIN_EXE_bwrap")`) with an argument combination and asserts on
+//! Each test spawns the compiled `sandbox` binary (path via
+//! `env!("CARGO_BIN_EXE_sandbox")`) with an argument combination and asserts on
 //! stdout/stderr/exit status and, where the shell suite does, on filesystem
 //! effects observed from inside the sandbox.
 //!
-//! These tests run *unprivileged*: upstream's `$RUN` relies on a setuid bwrap
+//! These tests run *unprivileged*: upstream's `$RUN` relies on a setuid sandbox
 //! (which maps to root inside), but here we always add `--unshare-user`. To get
-//! a working command environment we leave bwrap's own tmpfs as the sandbox root
+//! a working command environment we leave sandbox's own tmpfs as the sandbox root
 //! (which the sandbox user owns and can write to) and bind the host's `/usr`,
 //! `/etc` read-only plus the merged-`/usr` compatibility symlinks. This host is
 //! a merged-`/usr` system (`/bin -> usr/bin`, etc.), which the base reflects.
@@ -19,13 +19,13 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-fn bwrap() -> &'static str {
-    env!("CARGO_BIN_EXE_bwrap")
+fn sandbox_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_sandbox")
 }
 
 /// The base sandbox: an unprivileged user namespace with a working read-only
 /// `/usr` (+ merged-usr symlinks), read-only `/etc`, and a fresh `/proc`. The
-/// sandbox root itself is bwrap's own writable tmpfs, so `--dir`/`--file`/
+/// sandbox root itself is sandbox's own writable tmpfs, so `--dir`/`--file`/
 /// `--symlink` targets can be created directly at `/`.
 fn base() -> Vec<&'static str> {
     vec![
@@ -53,37 +53,37 @@ fn base() -> Vec<&'static str> {
     ]
 }
 
-/// Run bwrap with the standard `base()` prefix plus `extra` args. Stdin is
+/// Run sandbox with the standard `base()` prefix plus `extra` args. Stdin is
 /// `/dev/null`.
 fn run(extra: &[&str]) -> Output {
-    Command::new(bwrap())
+    Command::new(sandbox_bin())
         .args(base())
         .args(extra)
         .stdin(Stdio::null())
         .output()
-        .expect("failed to spawn bwrap")
+        .expect("failed to spawn sandbox")
 }
 
-/// Run bwrap (base + extra) feeding `data` on the child's stdin (fd 0).
+/// Run sandbox (base + extra) feeding `data` on the child's stdin (fd 0).
 fn run_stdin(extra: &[&str], data: &[u8]) -> Output {
-    let mut child = Command::new(bwrap())
+    let mut child = Command::new(sandbox_bin())
         .args(base())
         .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to spawn bwrap");
+        .expect("failed to spawn sandbox");
     child
         .stdin
         .take()
         .unwrap()
         .write_all(data)
         .expect("write stdin");
-    child.wait_with_output().expect("wait bwrap")
+    child.wait_with_output().expect("wait sandbox")
 }
 
-/// Run bwrap (base + extra) with `data` readable on the given `fd` number
+/// Run sandbox (base + extra) with `data` readable on the given `fd` number
 /// inside the child. Used for `--args`/`--file` on non-stdin fds: we write the
 /// data to a temp file, then in a `pre_exec` hook `dup2` it onto `fd` (which
 /// clears close-on-exec so it survives the exec).
@@ -93,7 +93,7 @@ fn run_with_fd(extra: &[&str], fd: i32, data: &[u8]) -> Output {
     let file = std::fs::File::open(&path).unwrap();
     let raw = std::os::unix::io::AsRawFd::as_raw_fd(&file);
 
-    let mut cmd = Command::new(bwrap());
+    let mut cmd = Command::new(sandbox_bin());
     cmd.args(base())
         .args(extra)
         .stdin(Stdio::null())
@@ -113,7 +113,7 @@ fn run_with_fd(extra: &[&str], fd: i32, data: &[u8]) -> Output {
             Ok(())
         });
     }
-    let out = cmd.output().expect("failed to spawn bwrap");
+    let out = cmd.output().expect("failed to spawn sandbox");
     drop(file);
     let _ = std::fs::remove_file(&path);
     out
@@ -124,7 +124,7 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 /// A unique path under the system temp dir (not created).
 fn scratch_path(tag: &str) -> PathBuf {
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("bwrap-test-{}-{}-{}", std::process::id(), tag, n))
+    std::env::temp_dir().join(format!("sandbox-test-{}-{}-{}", std::process::id(), tag, n))
 }
 
 /// A freshly-created unique scratch directory.
@@ -148,10 +148,10 @@ fn stderr(o: &Output) -> String {
 // Ported from test-run.sh "Help works".
 #[test]
 fn help_works() {
-    let out = Command::new(bwrap())
+    let out = Command::new(sandbox_bin())
         .arg("--help")
         .output()
-        .expect("spawn bwrap --help");
+        .expect("spawn sandbox --help");
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let s = stdout(&out);
     assert!(s.contains("usage:"), "help output missing usage: {s}");
@@ -242,14 +242,16 @@ fn bind_writable() {
 }
 
 // Ported from test-run.sh "error prefixing": binding a nonexistent source
-// fails with a `bwrap:`-prefixed "Can't find source path" diagnostic.
+// fails with a `sandbox:`-prefixed "Can't find source path" diagnostic.
 #[test]
 fn bind_nonexistent_source_errors() {
     let out = run(&["--bind", "/source-enoent", "/dest", "true"]);
     assert!(!out.status.success());
     let e = stderr(&out);
     assert!(
-        e.contains("bwrap:") && e.contains("Can't find source path") && e.contains("source-enoent"),
+        e.contains("sandbox:")
+            && e.contains("Can't find source path")
+            && e.contains("source-enoent"),
         "stderr: {e}"
     );
 }
@@ -365,7 +367,7 @@ fn ro_bind_is_read_only() {
     let out = run(&[
         "/bin/sh",
         "-c",
-        "echo x > /etc/bwrap-test-should-fail 2>/proc/self/fd/2",
+        "echo x > /etc/sandbox-test-should-fail 2>/proc/self/fd/2",
     ]);
     assert!(
         !out.status.success(),
@@ -498,7 +500,7 @@ fn uid_gid_mapping() {
 // ---------------------------------------------------------------------------
 
 // Ported from test-run.sh json-status "exit-code" checks: a child that exits
-// with status N makes bwrap exit N.
+// with status N makes sandbox exit N.
 #[test]
 fn exit_code_propagates() {
     for code in [0, 1, 42, 17] {
@@ -512,7 +514,7 @@ fn exit_code_propagates() {
     }
 }
 
-// A child killed by signal N makes bwrap exit 128+N (bash convention).
+// A child killed by signal N makes sandbox exit 128+N (bash convention).
 #[test]
 fn killed_by_signal_exit_code() {
     // SIGKILL == 9 -> 137
@@ -554,19 +556,19 @@ fn die_with_parent_accepted() {
 }
 
 // Ported from test-run.sh "die with parent": when the process that spawned
-// bwrap is killed, `--die-with-parent` causes the sandboxed child to die too.
-// We start bwrap running `sleep`, kill *bwrap's parent* wrapper, and confirm
+// sandbox is killed, `--die-with-parent` causes the sandboxed child to die too.
+// We start sandbox running `sleep`, kill *sandbox's parent* wrapper, and confirm
 // the sandboxed sleep no longer exists.
 #[test]
 fn die_with_parent_kills_child() {
-    // Intermediary shell that execs bwrap; killing this shell's process (which
-    // becomes bwrap after exec) is the "parent dies" event we simulate by
-    // instead killing bwrap directly and confirming the grandchild sleep dies.
+    // Intermediary shell that execs sandbox; killing this shell's process (which
+    // becomes sandbox after exec) is the "parent dies" event we simulate by
+    // instead killing sandbox directly and confirming the grandchild sleep dies.
     // Marker file lets us find the descendant sleep.
     let marker = scratch_path("dwp");
     let marker_s = format!("{}", marker.display());
     // Run a long sleep inside the sandbox under --die-with-parent.
-    let mut child = Command::new(bwrap())
+    let mut child = Command::new(sandbox_bin())
         .args(base())
         .args([
             "--die-with-parent",
@@ -578,12 +580,12 @@ fn die_with_parent_kills_child() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn bwrap sleep");
+        .expect("spawn sandbox sleep");
 
     // Give the sandbox a moment to start the sleep.
     std::thread::sleep(std::time::Duration::from_millis(500));
 
-    // Count sleep-300 processes attributable to us before/after killing bwrap.
+    // Count sleep-300 processes attributable to us before/after killing sandbox.
     let count_sleeps = || {
         let o = Command::new("pgrep")
             .args(["-f", "sleep 300"])
@@ -594,7 +596,7 @@ fn die_with_parent_kills_child() {
     let before = count_sleeps();
     assert!(before >= 1, "sandboxed sleep did not start");
 
-    // Kill bwrap (the parent of the sandbox). die-with-parent must reap sleep.
+    // Kill sandbox (the parent of the sandbox). die-with-parent must reap sleep.
     let _ = child.kill();
     let _ = child.wait();
 
@@ -610,7 +612,7 @@ fn die_with_parent_kills_child() {
     let _ = std::fs::remove_file(format!("{marker_s}.child"));
     assert!(
         gone,
-        "sandboxed `sleep 300` survived bwrap death despite --die-with-parent"
+        "sandboxed `sleep 300` survived sandbox death despite --die-with-parent"
     );
 }
 
@@ -623,7 +625,7 @@ fn die_with_parent_kills_child() {
 #[test]
 fn environment_manipulation() {
     // --setenv wins over an inherited value.
-    let out = Command::new(bwrap())
+    let out = Command::new(sandbox_bin())
         .args(base())
         .args([
             "--setenv",
@@ -642,7 +644,7 @@ fn environment_manipulation() {
     assert_eq!(stdout(&out).trim(), "barbaz");
 
     // --unsetenv removes an inherited value.
-    let out = Command::new(bwrap())
+    let out = Command::new(sandbox_bin())
         .args(base())
         .args([
             "--unsetenv",
@@ -660,7 +662,7 @@ fn environment_manipulation() {
     assert_eq!(stdout(&out), "baz");
 
     // --clearenv wipes everything (env sets only PWD-ish defaults).
-    let out = Command::new(bwrap())
+    let out = Command::new(sandbox_bin())
         .args(base())
         .args(["--clearenv", "/usr/bin/env"])
         .env("FOO", "wrong")
@@ -698,7 +700,7 @@ fn redundant_chdir_warns() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let combined = format!("{}{}", stdout(&out), stderr(&out));
     assert!(
-        combined.contains("bwrap: Only the last --chdir option will take effect"),
+        combined.contains("sandbox: Only the last --chdir option will take effect"),
         "combined output: {combined}"
     );
 }
@@ -711,7 +713,7 @@ fn level_prefix() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     let combined = format!("{}{}", stdout(&out), stderr(&out));
     assert!(
-        combined.contains("<4>bwrap: Only the last --chdir option will take effect"),
+        combined.contains("<4>sandbox: Only the last --chdir option will take effect"),
         "combined output: {combined}"
     );
 }
