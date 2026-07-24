@@ -89,11 +89,14 @@ use BindMountResult::*;
 // [spec:bubblewrap:def:bind-mount.skip-token-fn]
 // [spec:bubblewrap:sem:bind-mount.skip-token-fn]
 fn skip_token(line: &[u8], mut i: usize, eat_whitespace: bool) -> usize {
-    while line[i] != b' ' && line[i] != b'\n' {
+    // The C relied on every field being terminated by a space or newline. A
+    // line lacking either ran off the end of the buffer; here the scan stops at
+    // the end of the slice instead.
+    while i < line.len() && line[i] != b' ' && line[i] != b'\n' {
         i += 1;
     }
 
-    if eat_whitespace && line[i] == b' ' {
+    if eat_whitespace && i < line.len() && line[i] == b' ' {
         i += 1;
     }
 
@@ -107,14 +110,18 @@ fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
     let res = start;
 
     let mut end = start;
-    while escaped[end] != 0 {
+    while end < escaped.len() && escaped[end] != 0 {
         end += 1;
     }
 
     let mut unescaped = start;
     let mut e = start;
     while e < end {
-        if escaped[e] == b'\\' {
+        // A backslash introduces a three-digit octal escape. The C read those
+        // three bytes unconditionally, running past the terminator on a
+        // truncated sequence; a sequence that would not fit is instead copied
+        // through literally.
+        if escaped[e] == b'\\' && e + 3 < end {
             escaped[unescaped] = (((escaped[e + 1] as i32 - b'0' as i32) << 6)
                 | ((escaped[e + 2] as i32 - b'0' as i32) << 3)
                 | ((escaped[e + 3] as i32 - b'0' as i32) << 0))
@@ -127,7 +134,12 @@ fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
             e += 1;
         }
     }
-    escaped[unescaped] = 0;
+    // Unescaping only ever shortens, so this re-terminates in place. It can sit
+    // at the very end of an unterminated buffer, in which case there is nothing
+    // to terminate.
+    if unescaped < escaped.len() {
+        escaped[unescaped] = 0;
+    }
     res
 }
 
@@ -242,7 +254,7 @@ fn count_lines(data: &[u8]) -> c_uint {
     let mut count: c_uint = 0;
     let mut p = 0usize;
 
-    while data[p] != 0 {
+    while p < data.len() && data[p] != 0 {
         if data[p] == b'\n' {
             count += 1;
         }
@@ -405,7 +417,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, us
 
 fn extract_cstring(data: &[u8], start: usize) -> CString {
     let mut e = start;
-    while data[e] != 0 {
+    while e < data.len() && data[e] != 0 {
         e += 1;
     }
     CString::new(&data[start..e]).unwrap()
@@ -426,16 +438,16 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
     let mut line = 0usize;
     let mut i = 0usize;
     let mut root: isize = -1;
-    while mountinfo[line] != 0 {
+    while line < mountinfo.len() && mountinfo[line] != 0 {
         assert!(i < n_lines as usize);
 
         // end = strchr (line, '\n')
         let mut end = line;
-        while mountinfo[end] != 0 && mountinfo[end] != b'\n' {
+        while end < mountinfo.len() && mountinfo[end] != 0 && mountinfo[end] != b'\n' {
             end += 1;
         }
         let next_line;
-        if mountinfo[end] == b'\n' {
+        if end < mountinfo.len() && mountinfo[end] == b'\n' {
             mountinfo[end] = 0;
             next_line = end + 1;
         } else {
@@ -850,7 +862,7 @@ mod tests {
     // used to inspect buffers mutated in place by unescape_inline.
     fn cstr_at(buf: &[u8], start: usize) -> &[u8] {
         let mut e = start;
-        while buf[e] != 0 {
+        while e < buf.len() && buf[e] != 0 {
             e += 1;
         }
         &buf[start..e]
@@ -1008,5 +1020,64 @@ mod tests {
         let mut want = true;
         bind_mount_result_to_string(ErrorFindDestMount, Some(&fp), Some(&mut want));
         assert!(!want);
+    }
+}
+
+/// Malformed-input regression tests.
+///
+/// The C parser assumed every buffer was NUL-terminated and every mountinfo
+/// field ended in a space or newline. Those assumptions read past the buffer in
+/// C and panicked here; these pin the bounded behavior.
+#[cfg(test)]
+mod malformed_input_tests {
+    use super::*;
+
+    #[test]
+    fn skip_token_stops_at_end_without_delimiter() {
+        assert_eq!(skip_token(b"abcdef", 0, false), 6);
+        assert_eq!(skip_token(b"abcdef", 0, true), 6);
+        assert_eq!(skip_token(b"", 0, false), 0);
+        // A delimiter still terminates the scan normally.
+        assert_eq!(skip_token(b"ab cd", 0, false), 2);
+        assert_eq!(skip_token(b"ab cd", 0, true), 3);
+    }
+
+    #[test]
+    fn unescape_inline_tolerates_truncated_escape() {
+        // A trailing backslash has no room for its three octal digits, so it is
+        // copied through literally rather than reading past the terminator.
+        let mut buf: Vec<u8> = b"a\\\0".to_vec();
+        unescape_inline(&mut buf, 0);
+        assert_eq!(&buf[..1], b"a");
+
+        // Partially-truncated escape, likewise literal.
+        let mut buf: Vec<u8> = b"x\\04\0".to_vec();
+        unescape_inline(&mut buf, 0);
+        assert_eq!(buf[0], b'x');
+
+        // A complete escape still decodes: \040 is a space.
+        let mut buf: Vec<u8> = b"a\\040b\0".to_vec();
+        unescape_inline(&mut buf, 0);
+        let end = buf.iter().position(|&c| c == 0).unwrap();
+        assert_eq!(&buf[..end], b"a b");
+    }
+
+    #[test]
+    fn unescape_inline_tolerates_unterminated_buffer() {
+        // No NUL anywhere: the scan stops at the slice end and there is no
+        // terminator slot to write.
+        let mut buf: Vec<u8> = b"abc".to_vec();
+        unescape_inline(&mut buf, 0);
+        assert_eq!(&buf[..], b"abc");
+    }
+
+    #[test]
+    fn count_lines_tolerates_unterminated_buffer() {
+        assert_eq!(count_lines(b"a\nb\n"), 2);
+        // Missing final newline still counts the last line.
+        assert_eq!(count_lines(b"a\nb"), 2);
+        // No NUL and no newline.
+        assert_eq!(count_lines(b"abc"), 1);
+        assert_eq!(count_lines(b""), 0);
     }
 }
