@@ -19,13 +19,17 @@ use rustix::net::{
     SendFlags, SocketFlags, SocketType,
 };
 
-// Bridge a rustix error back into the C-style errno that the surrounding code
-// (and die_with_error()) reads. The linux_raw backend does not touch the libc
-// errno, so we set it explicitly to preserve the -1/errno contract.
-fn set_errno_from(e: rustix::io::Errno) {
+// Set the C-style errno that the surrounding code (and die_with_error()) reads.
+fn set_errno(e: c_int) {
     // SAFETY: `__errno_location` returns a valid pointer to this thread's
     // errno slot for as long as the thread lives.
-    unsafe { *libc::__errno_location() = e.raw_os_error() }
+    unsafe { *libc::__errno_location() = e }
+}
+
+// Bridge a rustix error back into errno. The linux_raw backend does not touch
+// the libc errno, so we set it explicitly to preserve the -1/errno contract.
+fn set_errno_from(e: rustix::io::Errno) {
+    set_errno(e.raw_os_error());
 }
 
 // getpid(), matching the C calls in this file. `rustix` issues the raw syscall
@@ -238,24 +242,35 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: c_uint) -> c_int {
             }
             let nlmsg_type = read_u16(rheader, NLMSGHDR_TYPE_OFF);
             if nlmsg_type == libc::NLMSG_ERROR as u16 {
-                // NLMSG_DATA(rheader) as uint32_t *: the `error` field of
-                // struct nlmsgerr, tested raw against 0 exactly as the C does
-                // (not the conventional negated-errno check). A well-formed
-                // NLMSG_ERROR always carries this word; a truncated one would
-                // have made the C read past the buffer, and panics here.
-                let err = read_u32(rheader, NLMSG_DATA_OFF);
+                // The payload is a `struct nlmsgerr`, whose leading `error` is
+                // zero for an ACK and a negative errno otherwise. A truncated
+                // message carries no such word; the C read one anyway.
+                if remaining < (NLMSG_DATA_OFF + 4) as isize {
+                    set_errno(libc::EBADMSG);
+                    return -1;
+                }
+                let err = read_u32(rheader, NLMSG_DATA_OFF) as i32;
                 if err == 0 {
                     return 0;
                 }
 
+                // Surface why the request failed. The C discarded this, so
+                // callers could only report that something went wrong.
+                set_errno(err.saturating_neg());
                 return -1;
             }
             if nlmsg_type == libc::NLMSG_DONE as u16 {
                 return 0;
             }
 
-            // NLMSG_NEXT(rheader, received)
-            let aligned = nlmsg_align(nlmsg_len(rheader));
+            // NLMSG_NEXT(rheader, received). A header claiming a length
+            // shorter than itself would advance by zero and spin forever.
+            let claimed = nlmsg_len(rheader);
+            if claimed < NLMSG_HDRLEN {
+                set_errno(libc::EBADMSG);
+                return -1;
+            }
+            let aligned = nlmsg_align(claimed);
             offset += aligned;
             remaining -= aligned as isize;
         }
