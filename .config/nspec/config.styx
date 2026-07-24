@@ -1,13 +1,11 @@
-// Porting config — two impl blocks: source-impl (the original C,
-// impl-only) and target-impl (the Rust port, impl + tests). Each rule
-// is annotated at its source-impl site and, once ported, at its
-// target-impl site plus a /test facet. Narrow the include globs to the
-// real source/target roots as needed.
+// Spec config. The port-era corpus (which described the original C) was
+// retired once the port completed; the integration and unit tests are the
+// behavioural contract now. Rules added under docs/spec/ from here on describe
+// this project's own behaviour.
 specs ({
-    name bubblewrap,
+    name sandbox,
     include (docs/spec/**/*.md),
     impls (
-        {name source-impl, languages (@c), include (**/*.c **/*.h), mode @impl-only}
-        {name target-impl, languages (@rust), include (src/**/*.rs crates/**/*.rs tests/**/*.rs), exclude (target/**), mode @both}
+        {name main, languages (@rust), include (src/**/*.rs tests/**/*.rs), exclude (target/**), mode @both}
     )
 })

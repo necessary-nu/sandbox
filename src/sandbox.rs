@@ -184,7 +184,6 @@ fn cap_name_is_all(name: &CStr) -> bool {
 // ---------------------------------------------------------------------------
 // NsInfo
 // ---------------------------------------------------------------------------
-// [spec:bubblewrap:def:bubblewrap.ns-info]
 // The C code pairs each namespace with a pointer to the matching opt_unshare_*
 // global; here that decision is computed on demand from `State` (see
 // `ns_do_unshare`), so NsInfo only needs the name and the discovered id.
@@ -365,7 +364,6 @@ impl State {
 // ---------------------------------------------------------------------------
 // SetupOpType / SetupOpFlag / SetupOp
 // ---------------------------------------------------------------------------
-// [spec:bubblewrap:def:bubblewrap.setup-op-type]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 enum SetupOpType {
@@ -391,7 +389,6 @@ enum SetupOpType {
 }
 use SetupOpType::*;
 
-// [spec:bubblewrap:def:bubblewrap.setup-op-flag]
 bitflags::bitflags! {
     /// Flags on a setup operation.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -401,7 +398,6 @@ bitflags::bitflags! {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.setup-op]
 // The C linked list becomes `State::ops`; ops are referred to by their index in
 // that Vec (which grows only during argument parsing), so the `next` link is
 // gone.
@@ -415,8 +411,6 @@ struct SetupOp {
     size: libc::size_t, // number of bytes, zero means unset/default
 }
 
-// [spec:bubblewrap:def:bubblewrap.setup-op-new-fn]
-// [spec:bubblewrap:sem:bubblewrap.setup-op-new-fn]
 // Appends a fresh op to `state.ops` and returns its index.
 fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
     st.ops.push(SetupOp {
@@ -434,15 +428,12 @@ fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
 // ---------------------------------------------------------------------------
 // LockFile
 // ---------------------------------------------------------------------------
-// [spec:bubblewrap:def:bubblewrap.lock-file]
 // The C linked list becomes `State::lock_files`.
 struct LockFile {
     path: CString,
     fd: c_int,
 }
 
-// [spec:bubblewrap:def:bubblewrap.lock-file-new-fn]
-// [spec:bubblewrap:sem:bubblewrap.lock-file-new-fn]
 fn lock_file_new(st: &mut State, path: CString) {
     st.lock_files.push(LockFile { path, fd: 0 });
 }
@@ -450,7 +441,6 @@ fn lock_file_new(st: &mut State, path: CString) {
 // ---------------------------------------------------------------------------
 // SeccompProgram
 // ---------------------------------------------------------------------------
-// [spec:bubblewrap:def:bubblewrap.seccomp-program]
 // The C linked list becomes `State::seccomp_programs`.
 #[repr(C)]
 struct SeccompProgram {
@@ -461,8 +451,6 @@ struct SeccompProgram {
     _data: Vec<u8>,
 }
 
-// [spec:bubblewrap:def:bubblewrap.seccomp-program-new-fn]
-// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn]
 /// # Safety
 ///
 /// Takes ownership of the raw file descriptor in `*fd`: it is read to EOF and
@@ -499,8 +487,6 @@ unsafe fn seccomp_program_new(st: &mut State, fd: &mut c_int) {
     st.seccomp_programs[idx].program.filter = filter;
 }
 
-// [spec:bubblewrap:def:bubblewrap.seccomp-programs-apply-fn]
-// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn]
 /// # Safety
 ///
 /// Hands each program's `sock_fprog` — which holds a raw pointer into the
@@ -531,8 +517,6 @@ unsafe fn seccomp_programs_apply(st: &State) {
 // ---------------------------------------------------------------------------
 // usage
 // ---------------------------------------------------------------------------
-// [spec:bubblewrap:def:bubblewrap.usage-fn]
-// [spec:bubblewrap:sem:bubblewrap.usage-fn]
 fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
     let a0 = match &st.argv0 {
         None => "bwrap".to_string(),
@@ -622,8 +606,6 @@ fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
 // to the current process when our parent dies.
-// [spec:bubblewrap:def:bubblewrap.handle-die-with-parent-fn]
-// [spec:bubblewrap:sem:bubblewrap.handle-die-with-parent-fn]
 fn handle_die_with_parent(st: &State) {
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes no pointers; it only arms a signal
     // for the calling process.
@@ -634,8 +616,6 @@ fn handle_die_with_parent(st: &State) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.block-sigchild-fn]
-// [spec:bubblewrap:sem:bubblewrap.block-sigchild-fn]
 fn block_sigchild() {
     // SAFETY: all pointers below are to locals of the right type; the zeroed
     // sigset_t is immediately initialised by sigemptyset().
@@ -655,8 +635,6 @@ fn block_sigchild() {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.unblock-sigchild-fn]
-// [spec:bubblewrap:sem:bubblewrap.unblock-sigchild-fn]
 fn unblock_sigchild() {
     // SAFETY: as in block_sigchild().
     unsafe {
@@ -672,8 +650,6 @@ fn unblock_sigchild() {
 }
 
 // Closes all fd:s except 0,1,2 and the passed in array of extra fds
-// [spec:bubblewrap:def:bubblewrap.close-extra-fds-fn]
-// [spec:bubblewrap:sem:bubblewrap.close-extra-fds-fn]
 /// # Safety
 ///
 /// Closes `fd`, which this process may not own; the caller must guarantee that
@@ -697,8 +673,6 @@ unsafe fn close_extra_fds(extra_fds: &[c_int], fd: c_int) -> c_int {
     0
 }
 
-// [spec:bubblewrap:def:bubblewrap.propagate-exit-status-fn]
-// [spec:bubblewrap:sem:bubblewrap.propagate-exit-status-fn]
 fn propagate_exit_status(status: c_int) -> c_int {
     if libc::WIFEXITED(status) {
         return libc::WEXITSTATUS(status);
@@ -714,8 +688,6 @@ fn propagate_exit_status(status: c_int) -> c_int {
     255
 }
 
-// [spec:bubblewrap:def:bubblewrap.dump-info-fn]
-// [spec:bubblewrap:sem:bubblewrap.dump-info-fn]
 fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
     let bytes = output.to_bytes();
     if write_to_fd(fd, bytes) != 0 && exit_on_error {
@@ -723,8 +695,6 @@ fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.report-child-exit-status-fn]
-// [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn]
 /// # Safety
 ///
 /// Reads from `setup_finished_fd` and closes both it and `st.opt_json_status_fd`
@@ -754,8 +724,6 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_
 
 // This stays around for as long as the initial process in the app does and when
 // that exits it exits, propagating the exit status.
-// [spec:bubblewrap:def:bubblewrap.monitor-child-fn]
-// [spec:bubblewrap:sem:bubblewrap.monitor-child-fn]
 /// # Safety
 ///
 /// Must run in the monitor process, after the sandbox has been cloned off: it
@@ -864,8 +832,6 @@ unsafe fn monitor_child(
 
 // This is pid 1 in the app sandbox. It reaps zombies and reports the initial
 // process's exit status to the monitor.
-// [spec:bubblewrap:def:bubblewrap.do-init-fn]
-// [spec:bubblewrap:sem:bubblewrap.do-init-fn]
 /// # Safety
 ///
 /// Must run as pid 1 of the sandbox's pid namespace: it reaps every child of
@@ -952,8 +918,6 @@ unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> 
     initial_exit_status
 }
 
-// [spec:bubblewrap:def:bubblewrap.drop-all-caps-fn]
-// [spec:bubblewrap:sem:bubblewrap.drop-all-caps-fn]
 fn drop_all_caps(st: &State, keep_requested_caps: bool) {
     let hdr = CapUserHeader {
         version: _LINUX_CAPABILITY_VERSION_3,
@@ -987,8 +951,6 @@ fn drop_all_caps(st: &State, keep_requested_caps: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.has-caps-fn]
-// [spec:bubblewrap:sem:bubblewrap.has-caps-fn]
 fn has_caps() -> bool {
     let mut hdr = CapUserHeader {
         version: _LINUX_CAPABILITY_VERSION_3,
@@ -1007,8 +969,6 @@ fn has_caps() -> bool {
 
 // Most of the code here is used both to add caps to the ambient capabilities
 // and drop caps from the bounding set.
-// [spec:bubblewrap:def:bubblewrap.prctl-caps-fn]
-// [spec:bubblewrap:sem:bubblewrap.prctl-caps-fn]
 fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
     // We ignore both EINVAL and EPERM, as we are actually relying on
     // PR_SET_NO_NEW_PRIVS to ensure the right capabilities are available.
@@ -1051,8 +1011,6 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.drop-cap-bounding-set-fn]
-// [spec:bubblewrap:sem:bubblewrap.drop-cap-bounding-set-fn]
 fn drop_cap_bounding_set(st: &State, drop_all: bool) {
     if !drop_all {
         prctl_caps(&st.requested_caps, true, false);
@@ -1062,14 +1020,10 @@ fn drop_cap_bounding_set(st: &State, drop_all: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.set-ambient-capabilities-fn]
-// [spec:bubblewrap:sem:bubblewrap.set-ambient-capabilities-fn]
 fn set_ambient_capabilities(st: &State) {
     prctl_caps(&st.requested_caps, false, true);
 }
 
-// [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
-// [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
 fn acquire_privs(st: &mut State) {
     let euid = rustix::process::geteuid().as_raw();
 
@@ -1103,8 +1057,6 @@ fn acquire_privs(st: &mut State) {
 }
 
 // This is called once we're inside the namespace
-// [spec:bubblewrap:def:bubblewrap.switch-to-user-with-privs-fn]
-// [spec:bubblewrap:sem:bubblewrap.switch-to-user-with-privs-fn]
 fn switch_to_user_with_privs(st: &State) {
     // If we're in a new user namespace, we got back the bounding set, clear it.
     if st.opt_unshare_user || st.opt_userns_fd != -1 {
@@ -1126,8 +1078,6 @@ fn switch_to_user_with_privs(st: &State) {
 }
 
 // Call setuid() and use capset() to adjust capabilities
-// [spec:bubblewrap:def:bubblewrap.drop-privs-fn]
-// [spec:bubblewrap:sem:bubblewrap.drop-privs-fn]
 fn drop_privs(st: &State, keep_requested_caps: bool) {
     drop_all_caps(st, keep_requested_caps);
 
@@ -1139,8 +1089,6 @@ fn drop_privs(st: &State, keep_requested_caps: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.write-uid-gid-map-fn]
-// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn]
 // Kept as a wide parameter list because it mirrors the C function's signature
 // one-for-one, and the ordering of its writes is security-critical.
 #[allow(clippy::too_many_arguments)]
@@ -1208,8 +1156,6 @@ fn write_uid_gid_map(
     unsafe { libc::close(dir_fd) };
 }
 
-// [spec:bubblewrap:def:bubblewrap.setup-op-bind-mount-fn]
-// [spec:bubblewrap:sem:bubblewrap.setup-op-bind-mount-fn]
 fn setup_op_bind_mount(st: &State, options: BindOptions, src: &CStr, dest: &CStr) {
     let mut failing_path: Option<CString> = None;
 
@@ -1250,8 +1196,6 @@ fn octal_hash(v: u32) -> String {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.setup-op-tmpfs-mount-fn]
-// [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn]
 fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &CStr) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
@@ -1305,8 +1249,6 @@ fn sb_append_escape_for_mount_options(sb: &mut Vec<u8>, s: &[u8]) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.setup-newroot-fn]
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn]
 fn setup_newroot(st: &mut State, unshare_pid: bool) {
     let mut tmp_overlay_idx = 0;
 
@@ -1938,8 +1880,6 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 }
 
 // Do not leak file descriptors already used by setup_newroot(st, )
-// [spec:bubblewrap:def:bubblewrap.close-ops-fd-fn]
-// [spec:bubblewrap:sem:bubblewrap.close-ops-fd-fn]
 fn close_ops_fd(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
@@ -1953,8 +1893,6 @@ fn close_ops_fd(st: &mut State) {
 }
 
 // We need to resolve relative symlinks in the sandbox before we chroot.
-// [spec:bubblewrap:def:bubblewrap.resolve-symlinks-in-ops-fn]
-// [spec:bubblewrap:sem:bubblewrap.resolve-symlinks-in-ops-fn]
 fn resolve_symlinks_in_ops(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
@@ -1986,15 +1924,11 @@ fn resolve_symlinks_in_ops(st: &mut State) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.print-version-and-exit-fn]
-// [spec:bubblewrap:sem:bubblewrap.print-version-and-exit-fn]
 fn print_version_and_exit() -> ! {
     println!("{PACKAGE_STRING}");
     process::exit(0);
 }
 
-// [spec:bubblewrap:def:bubblewrap.is-modifier-option-fn]
-// [spec:bubblewrap:sem:bubblewrap.is-modifier-option-fn]
 // Kept as a faithful port of the C helper; the clap front end applies the same
 // test by option name (see apply_matches), so nothing calls this.
 #[allow(dead_code)]
@@ -2002,14 +1936,10 @@ fn is_modifier_option(option: &CStr) -> c_int {
     (option == c"--perms" || option == c"--size") as c_int
 }
 
-// [spec:bubblewrap:def:bubblewrap.warn-only-last-option-fn]
-// [spec:bubblewrap:sem:bubblewrap.warn-only-last-option-fn]
 fn warn_only_last_option(name: &str) {
     warn(&format!("Only the last {name} option will take effect"));
 }
 
-// [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
-// [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
 fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<CString>) {
     // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount
     // ops. The C code read the preceding --overlay-src values by walking argv
@@ -2302,8 +2232,6 @@ fn parse_fd_arg(c: &CStr) -> c_int {
     fd
 }
 
-// [spec:bubblewrap:def:bubblewrap.parse-args-recurse-fn]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn]
 // Expansion pre-pass: walk the raw argv left-to-right (arity-aware, mirroring
 // the C recursion) and splice in NUL-separated arguments read from any `--args
 // FD`, producing one flat token stream that is then handed to clap. This is the
@@ -2942,8 +2870,6 @@ fn die_from_clap_error(e: &clap::Error) -> ! {
     die(&e.to_string());
 }
 
-// [spec:bubblewrap:def:bubblewrap.parse-args-fn]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-fn]
 // Returns the trailing COMMAND [ARGS...], which the C code left behind in
 // *argvp / *argcp.
 fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
@@ -2976,8 +2902,6 @@ fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     cmd
 }
 
-// [spec:bubblewrap:def:bubblewrap.read-overflowids-fn]
-// [spec:bubblewrap:sem:bubblewrap.read-overflowids-fn]
 fn read_overflowids(st: &mut State) {
     let uid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowuid");
     let uid_data = match uid_data {
@@ -3005,8 +2929,6 @@ fn read_overflowids(st: &mut State) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.namespace-ids-read-fn]
-// [spec:bubblewrap:sem:bubblewrap.namespace-ids-read-fn]
 fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     let dir = xasprintf(&format!("{pid}/ns"));
     // SAFETY: st.proc_fd is the process's own /proc handle and `dir` is a
@@ -3044,8 +2966,6 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     unsafe { libc::close(ns_fd) };
 }
 
-// [spec:bubblewrap:def:bubblewrap.namespace-ids-write-fn]
-// [spec:bubblewrap:sem:bubblewrap.namespace-ids-write-fn]
 fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
     for info in st.ns_infos.iter() {
         let nsid = info.id;
@@ -3067,8 +2987,6 @@ fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
     }
 }
 
-// [spec:bubblewrap:def:bubblewrap.main-fn]
-// [spec:bubblewrap:sem:bubblewrap.main-fn]
 /// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
 /// included, as a C `main()` would have received it.
 pub fn bwrap_main(argv: &[CString]) -> c_int {

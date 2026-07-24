@@ -146,8 +146,6 @@ fn stderr(o: &Output) -> String {
 // ---------------------------------------------------------------------------
 
 // Ported from test-run.sh "Help works".
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn help_works() {
     let out = Command::new(bwrap())
@@ -161,7 +159,6 @@ fn help_works() {
 
 // Ported from test-run.sh error-handling: an unrecognized option must be
 // rejected with a diagnostic, not silently treated as the command.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn unknown_option_rejected() {
     let out = run(&["--this-is-not-an-option", "true"]);
@@ -174,8 +171,6 @@ fn unknown_option_rejected() {
 }
 
 // End-to-end smoke: a plain read-only-root sandbox runs a command and exits 0.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn ro_bind_runs_command() {
     let out = run(&["/bin/echo", "hello-sandbox"]);
@@ -185,7 +180,6 @@ fn ro_bind_runs_command() {
 
 // Ported from test-run.sh "we can run with --": everything after `--` is the
 // command, and option-looking argv0s are defanged.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn double_dash_defangs_options() {
     // `--dev-bind` after `--` must be treated as a (nonexistent) command name,
@@ -203,8 +197,6 @@ fn double_dash_defangs_options() {
 
 // Ported from test-run.sh "we can parse arguments from a fd": `--args FD`
 // reads NUL-separated arguments from the given file descriptor.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn args_from_fd() {
     // NUL-separated argument stream: `--dir DEST`.
@@ -226,7 +218,6 @@ fn args_from_fd() {
 // ---------------------------------------------------------------------------
 
 // --bind exposes a writable host directory; writes inside are visible.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn bind_writable() {
     let dir = scratch_dir("bind");
@@ -252,7 +243,6 @@ fn bind_writable() {
 
 // Ported from test-run.sh "error prefixing": binding a nonexistent source
 // fails with a `bwrap:`-prefixed "Can't find source path" diagnostic.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn bind_nonexistent_source_errors() {
     let out = run(&["--bind", "/source-enoent", "/dest", "true"]);
@@ -265,7 +255,6 @@ fn bind_nonexistent_source_errors() {
 }
 
 // --dev-bind can bind real device nodes into the sandbox.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn dev_bind_devices() {
     let out = run(&[
@@ -281,7 +270,6 @@ fn dev_bind_devices() {
 }
 
 // Ported from test-run.sh "can mount /proc": a fresh procfs is mounted.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn proc_mount() {
     let out = run(&["/usr/bin/test", "-f", "/proc/self/status"]);
@@ -290,7 +278,6 @@ fn proc_mount() {
 
 // Ported from test-run.sh "--symlink works": `--symlink` creates a symlink at
 // the destination pointing at the given target.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn symlink_creates_link() {
     let out = run(&[
@@ -306,7 +293,6 @@ fn symlink_creates_link() {
 
 // Ported from test-run.sh "--symlink doesn't overwrite a conflicting symlink":
 // two --symlink ops at the same dest with different targets is an error.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn symlink_conflict_errors() {
     let out = run(&[
@@ -328,7 +314,6 @@ fn symlink_conflict_errors() {
 
 // Ported from test-run.sh "--dir": `--dir` creates a directory (including
 // missing parents).
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn dir_creates_nested() {
     let out = run(&["--dir", "/a/b/c", "/usr/bin/test", "-d", "/a/b/c"]);
@@ -337,7 +322,6 @@ fn dir_creates_nested() {
 
 // Ported from test-run.sh "Directories created explicitly have expected
 // permissions": `--chmod` sets the mode of a just-created dir.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn chmod_sets_mode() {
     let out = run(&[
@@ -357,8 +341,6 @@ fn chmod_sets_mode() {
 
 // Ported from test-run.sh "Directories created explicitly...": `--perms`
 // applies to the following `--dir`.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn perms_dir_mode() {
     let out = run(&[
@@ -377,7 +359,6 @@ fn perms_dir_mode() {
 
 // Ported from test-run.sh read-only enforcement (the /etc/shadow cases): a
 // path mounted with `--ro-bind` cannot be written to from inside.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn ro_bind_is_read_only() {
     // /etc is bound read-only by base(); attempting to create a file fails.
@@ -403,8 +384,6 @@ fn ro_bind_is_read_only() {
 
 // Ported from test-run.sh "files have expected permissions": `--file FD DEST`
 // copies fd contents to DEST with default mode 0666.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn file_from_fd_default_perms() {
     let out = run_stdin(
@@ -424,8 +403,6 @@ fn file_from_fd_default_perms() {
 
 // Ported from test-run.sh "files have expected permissions": `--perms` before
 // `--file` overrides the default mode.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn file_from_fd_custom_perms() {
     let out = run_stdin(
@@ -448,7 +425,6 @@ fn file_from_fd_custom_perms() {
 
 // Ported from test-run.sh "files have expected permissions": `--bind-data FD
 // DEST` bind-mounts fd contents at DEST with default mode 0600.
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn bind_data_default_perms() {
     let out = run_stdin(
@@ -472,7 +448,6 @@ fn bind_data_default_perms() {
 
 // Ported from test-run.sh "can run as pid 1": `--unshare-pid --as-pid-1` makes
 // the child PID 1 in its own PID namespace.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn unshare_pid_as_pid_1() {
     let out = run(&["--unshare-pid", "--as-pid-1", "/bin/sh", "-c", "echo $$"]);
@@ -482,8 +457,6 @@ fn unshare_pid_as_pid_1() {
 
 // Ported from test-specifying-userns / hostname handling: `--unshare-uts
 // --hostname NAME` sets the hostname inside the new UTS namespace.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn unshare_uts_hostname() {
     let out = run(&[
@@ -497,7 +470,6 @@ fn unshare_uts_hostname() {
 }
 
 // `--hostname` without `--unshare-uts` is rejected during arg parsing.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn hostname_requires_unshare_uts() {
     let out = run(&["--hostname", "nope", "true"]);
@@ -510,8 +482,6 @@ fn hostname_requires_unshare_uts() {
 }
 
 // `--unshare-user --uid N` writes a uid map so the process sees uid N inside.
-// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn uid_gid_mapping() {
     let out = run(&["--uid", "0", "--gid", "0", "/bin/sh", "-c", "id -u; id -g"]);
@@ -529,8 +499,6 @@ fn uid_gid_mapping() {
 
 // Ported from test-run.sh json-status "exit-code" checks: a child that exits
 // with status N makes bwrap exit N.
-// [spec:bubblewrap:sem:bubblewrap.propagate-exit-status-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn/test]
 #[test]
 fn exit_code_propagates() {
     for code in [0, 1, 42, 17] {
@@ -545,8 +513,6 @@ fn exit_code_propagates() {
 }
 
 // A child killed by signal N makes bwrap exit 128+N (bash convention).
-// [spec:bubblewrap:sem:bubblewrap.propagate-exit-status-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.report-child-exit-status-fn/test]
 #[test]
 fn killed_by_signal_exit_code() {
     // SIGKILL == 9 -> 137
@@ -564,7 +530,6 @@ fn killed_by_signal_exit_code() {
 
 // Ported from test-run.sh "exec failure doesn't include exit-code": failing to
 // exec the command is an error exit (not a normal child exit code).
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn exec_failure_errors() {
     // "/" is a directory, not an executable.
@@ -580,7 +545,6 @@ fn exec_failure_errors() {
 // accepted and the sandbox still runs to completion (both with and without
 // --unshare-pid). The full parent-death propagation is exercised by
 // die_with_parent_kills_child below.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn die_with_parent_accepted() {
     let out = run(&["--die-with-parent", "true"]);
@@ -593,7 +557,6 @@ fn die_with_parent_accepted() {
 // bwrap is killed, `--die-with-parent` causes the sandboxed child to die too.
 // We start bwrap running `sleep`, kill *bwrap's parent* wrapper, and confirm
 // the sandboxed sleep no longer exists.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn die_with_parent_kills_child() {
     // Intermediary shell that execs bwrap; killing this shell's process (which
@@ -657,8 +620,6 @@ fn die_with_parent_kills_child() {
 
 // Ported from test-run.sh "environment manipulation": --setenv/--unsetenv/
 // --clearenv.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn environment_manipulation() {
     // --setenv wins over an inherited value.
@@ -715,8 +676,6 @@ fn environment_manipulation() {
 }
 
 // Ported from test-run.sh "argv0 manipulation": --argv0 overrides argv[0].
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn argv0_manipulation() {
     let out = run(&["/bin/sh", "-c", "echo $0"]);
@@ -733,7 +692,6 @@ fn argv0_manipulation() {
 // ---------------------------------------------------------------------------
 
 // Ported from test-run.sh "warning logged for redundant --chdir".
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn redundant_chdir_warns() {
     let out = run(&["--chdir", "/", "--chdir", "/", "true"]);
@@ -747,7 +705,6 @@ fn redundant_chdir_warns() {
 
 // Ported from test-run.sh "--level-prefix": messages gain a <N> syslog-level
 // prefix.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
 #[test]
 fn level_prefix() {
     let out = run(&["--level-prefix", "--chdir", "/", "--chdir", "/", "true"]);
@@ -760,8 +717,6 @@ fn level_prefix() {
 }
 
 // Ported from test-run.sh "Accepts --not-a-security-boundary".
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn accepts_not_a_security_boundary() {
     let out = run(&["--not-a-security-boundary", "true"]);
@@ -773,8 +728,6 @@ fn accepts_not_a_security_boundary() {
 // ---------------------------------------------------------------------------
 
 // Ported from test-run.sh "tmpfs has expected permissions".
-// [spec:bubblewrap:sem:bubblewrap.setup-op-tmpfs-mount-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn tmpfs_permissions() {
     let dir = scratch_dir("tmpfs");
@@ -795,7 +748,6 @@ fn tmpfs_permissions() {
 }
 
 // Ported from test-run.sh "all expected devices were created".
-// [spec:bubblewrap:sem:bubblewrap.setup-newroot-fn/test]
 #[test]
 fn dev_creates_expected_devices() {
     let out = run(&[

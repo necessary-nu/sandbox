@@ -67,8 +67,6 @@ fn set_errno_from(e: rustix::io::Errno) {
 
 pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 
-// [spec:bubblewrap:def:utils.bwrap-logv-fn]
-// [spec:bubblewrap:sem:utils.bwrap-logv-fn]
 fn bwrap_logv(severity: c_int, message: &str, detail: Option<&str>) {
     let mut line = String::new();
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
@@ -83,8 +81,6 @@ fn bwrap_logv(severity: c_int, message: &str, detail: Option<&str>) {
     eprint!("{line}");
 }
 
-// [spec:bubblewrap:def:utils.bwrap-log-fn]
-// [spec:bubblewrap:sem:utils.bwrap-log-fn]
 pub fn bwrap_log(severity: c_int, message: &str) {
     bwrap_logv(severity, message, None);
 }
@@ -93,46 +89,34 @@ pub fn warn(message: &str) {
     bwrap_log(libc::LOG_WARNING, message);
 }
 
-// [spec:bubblewrap:def:utils.die-with-error-fn]
-// [spec:bubblewrap:sem:utils.die-with-error-fn]
 pub fn die_with_error(message: &str) -> ! {
     let errsv = errno();
     bwrap_logv(libc::LOG_ERR, message, Some(&strerror(errsv)));
     process::exit(1);
 }
 
-// [spec:bubblewrap:def:utils.die-with-mount-error-fn]
-// [spec:bubblewrap:sem:utils.die-with-mount-error-fn]
 pub fn die_with_mount_error(message: &str) -> ! {
     let errsv = errno();
     bwrap_logv(libc::LOG_ERR, message, Some(&mount_strerror(errsv)));
     process::exit(1);
 }
 
-// [spec:bubblewrap:def:utils.die-fn]
-// [spec:bubblewrap:sem:utils.die-fn]
 pub fn die(message: &str) -> ! {
     bwrap_logv(libc::LOG_ERR, message, None);
     process::exit(1);
 }
 
-// [spec:bubblewrap:def:utils.die-unless-label-valid-fn]
-// [spec:bubblewrap:sem:utils.die-unless-label-valid-fn]
 pub fn die_unless_label_valid(_label: &CStr) {
     // Built without SELINUX support.
     die("labeling not supported on this system");
 }
 
-// [spec:bubblewrap:def:utils.die-oom-fn]
-// [spec:bubblewrap:sem:utils.die-oom-fn]
 pub fn die_oom() -> ! {
     eprintln!("Out of memory");
     process::exit(1);
 }
 
 // Fork, return in child, exiting the previous parent.
-// [spec:bubblewrap:def:utils.fork-intermediate-child-fn]
-// [spec:bubblewrap:sem:utils.fork-intermediate-child-fn]
 pub fn fork_intermediate_child() {
     // SAFETY: `fork` has no safe wrapper in std. It is unsafe in general
     // because the child may only run async-signal-safe code, which holds here:
@@ -148,8 +132,6 @@ pub fn fork_intermediate_child() {
     }
 }
 
-// [spec:bubblewrap:def:utils.xstrdup-fn]
-// [spec:bubblewrap:sem:utils.xstrdup-fn]
 pub fn xstrdup(str: &CStr) -> CString {
     CString::from(str)
 }
@@ -159,8 +141,6 @@ pub fn xstrdup(str: &CStr) -> CString {
 // the path elements, and secondly, if a prefix is matched that has to be an
 // entire path element. For instance /a/prefix matches /a/prefix/foo/bar, but
 // not /a/prefixfoo/bar.
-// [spec:bubblewrap:def:utils.has-path-prefix-fn]
-// [spec:bubblewrap:sem:utils.has-path-prefix-fn]
 pub fn has_path_prefix(str: &CStr, prefix: &CStr) -> bool {
     let str = str.to_bytes();
     let prefix = prefix.to_bytes();
@@ -210,8 +190,6 @@ pub fn has_path_prefix(str: &CStr, prefix: &CStr) -> bool {
     }
 }
 
-// [spec:bubblewrap:def:utils.path-equal-fn]
-// [spec:bubblewrap:sem:utils.path-equal-fn]
 pub fn path_equal(path1: &CStr, path2: &CStr) -> bool {
     let path1 = path1.to_bytes();
     let path2 = path2.to_bytes();
@@ -261,14 +239,10 @@ pub fn path_equal(path1: &CStr, path2: &CStr) -> bool {
     }
 }
 
-// [spec:bubblewrap:def:utils.has-prefix-fn]
-// [spec:bubblewrap:sem:utils.has-prefix-fn]
 pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
     str.to_bytes().starts_with(prefix.to_bytes())
 }
 
-// [spec:bubblewrap:def:utils.xclearenv-fn]
-// [spec:bubblewrap:sem:utils.xclearenv-fn]
 pub fn xclearenv() {
     // SAFETY: `clearenv` has no std equivalent (iterating `env::vars` and
     // removing each is a different operation, and would not report failure),
@@ -281,8 +255,6 @@ pub fn xclearenv() {
     }
 }
 
-// [spec:bubblewrap:def:utils.xsetenv-fn]
-// [spec:bubblewrap:sem:utils.xsetenv-fn]
 pub fn xsetenv(name: &CStr, value: &CStr, overwrite: c_int) {
     // SAFETY: same environment-mutation reasoning as `xclearenv`. `env::set_var`
     // is not usable here: it panics on an invalid name instead of reporting the
@@ -293,8 +265,6 @@ pub fn xsetenv(name: &CStr, value: &CStr, overwrite: c_int) {
     }
 }
 
-// [spec:bubblewrap:def:utils.xunsetenv-fn]
-// [spec:bubblewrap:sem:utils.xunsetenv-fn]
 pub fn xunsetenv(name: &CStr) {
     // SAFETY: same environment-mutation reasoning as `xclearenv`.
     // `env::remove_var` returns no status, so the C failure check could not be
@@ -304,8 +274,6 @@ pub fn xunsetenv(name: &CStr) {
     }
 }
 
-// [spec:bubblewrap:def:utils.strconcat-fn]
-// [spec:bubblewrap:sem:utils.strconcat-fn]
 pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
     if let Some(s1) = s1 {
@@ -317,8 +285,6 @@ pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     CString::new(res).unwrap()
 }
 
-// [spec:bubblewrap:def:utils.strconcat3-fn]
-// [spec:bubblewrap:sem:utils.strconcat3-fn]
 pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
     if let Some(s1) = s1 {
@@ -335,8 +301,6 @@ pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CS
 
 // C's varargs xasprintf: callers pre-format and pass the result; die_oom on an
 // embedded NUL (the C path can't produce one).
-// [spec:bubblewrap:def:utils.xasprintf-fn]
-// [spec:bubblewrap:sem:utils.xasprintf-fn]
 pub fn xasprintf(formatted: &str) -> CString {
     match CString::new(formatted) {
         Ok(s) => s,
@@ -344,8 +308,6 @@ pub fn xasprintf(formatted: &str) -> CString {
     }
 }
 
-// [spec:bubblewrap:def:utils.fdwalk-fn]
-// [spec:bubblewrap:sem:utils.fdwalk-fn]
 pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
     let mut res = 0;
 
@@ -426,8 +388,6 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-// [spec:bubblewrap:def:utils.write-to-fd-fn]
-// [spec:bubblewrap:sem:utils.write-to-fd-fn]
 pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
     let mut off = 0usize;
     let mut len = content.len();
@@ -456,8 +416,6 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-// [spec:bubblewrap:def:utils.write-file-at-fn]
-// [spec:bubblewrap:sem:utils.write-file-at-fn]
 pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
@@ -484,8 +442,6 @@ pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-// [spec:bubblewrap:def:utils.create-file-fn]
-// [spec:bubblewrap:sem:utils.create-file-fn]
 pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c_int {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = match retry_on_intr(|| {
@@ -514,8 +470,6 @@ pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c
     res
 }
 
-// [spec:bubblewrap:def:utils.ensure-file-fn]
-// [spec:bubblewrap:sem:utils.ensure-file-fn]
 pub fn ensure_file(path: &CStr, mode: libc::mode_t) -> c_int {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
@@ -538,8 +492,6 @@ pub fn ensure_file(path: &CStr, mode: libc::mode_t) -> c_int {
 const BUFSIZE: usize = 8192;
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-// [spec:bubblewrap:def:utils.copy-file-data-fn]
-// [spec:bubblewrap:sem:utils.copy-file-data-fn]
 pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
     let mut buffer = [0u8; BUFSIZE];
 
@@ -567,8 +519,6 @@ pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-// [spec:bubblewrap:def:utils.copy-file-fn]
-// [spec:bubblewrap:sem:utils.copy-file-fn]
 pub fn copy_file(src_path: &CStr, dst_path: &CStr, mode: libc::mode_t) -> c_int {
     let sfd = match retry_on_intr(|| {
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
@@ -607,8 +557,6 @@ pub fn copy_file(src_path: &CStr, dst_path: &CStr, mode: libc::mode_t) -> c_int 
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-// [spec:bubblewrap:def:utils.load-file-data-fn]
-// [spec:bubblewrap:sem:utils.load-file-data-fn]
 pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
     let mut data: Vec<u8> = Vec::new();
     let mut data_read: libc::ssize_t = 0;
@@ -651,8 +599,6 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-// [spec:bubblewrap:def:utils.load-file-at-fn]
-// [spec:bubblewrap:sem:utils.load-file-at-fn]
 pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
@@ -675,8 +621,6 @@ pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (< 0).
-// [spec:bubblewrap:def:utils.get-file-mode-fn]
-// [spec:bubblewrap:sem:utils.get-file-mode-fn]
 pub fn get_file_mode(pathname: &CStr) -> c_int {
     let buf = match rustix::fs::stat(pathname) {
         Ok(buf) => buf,
@@ -689,8 +633,6 @@ pub fn get_file_mode(pathname: &CStr) -> c_int {
     (buf.st_mode & libc::S_IFMT) as c_int
 }
 
-// [spec:bubblewrap:def:utils.ensure-dir-fn]
-// [spec:bubblewrap:sem:utils.ensure-dir-fn]
 pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
@@ -715,8 +657,6 @@ pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
 }
 
 // Sets errno on error (!= 0).
-// [spec:bubblewrap:def:utils.mkdir-with-parents-fn]
-// [spec:bubblewrap:sem:utils.mkdir-with-parents-fn]
 pub fn mkdir_with_parents(pathname: &CStr, mode: libc::mode_t, create_last: bool) -> c_int {
     if pathname.to_bytes().is_empty() {
         set_errno(libc::EINVAL);
@@ -773,8 +713,6 @@ pub fn mkdir_with_parents(pathname: &CStr, mode: libc::mode_t, create_last: bool
 
 // Send a ucred with current pid/uid/gid over a socket, read back with
 // read_pid_from_socket(); the kernel translates it between namespaces.
-// [spec:bubblewrap:def:utils.send-pid-on-socket-fn]
-// [spec:bubblewrap:sem:utils.send-pid-on-socket-fn]
 pub fn send_pid_on_socket(sockfd: c_int) {
     let buf = [0u8; 1];
     let iov = [IoSlice::new(&buf)];
@@ -795,8 +733,6 @@ pub fn send_pid_on_socket(sockfd: c_int) {
     }
 }
 
-// [spec:bubblewrap:def:utils.create-pid-socketpair-fn]
-// [spec:bubblewrap:sem:utils.create-pid-socketpair-fn]
 pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
     let (sock0, sock1) = match socketpair(
         AddressFamily::UNIX,
@@ -823,8 +759,6 @@ pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
     }
 }
 
-// [spec:bubblewrap:def:utils.read-pid-from-socket-fn]
-// [spec:bubblewrap:sem:utils.read-pid-from-socket-fn]
 pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
     let mut recv_buf = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut recv_buf)];
@@ -855,8 +789,6 @@ pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-// [spec:bubblewrap:def:utils.readlink-malloc-fn]
-// [spec:bubblewrap:sem:utils.readlink-malloc-fn]
 pub fn readlink_malloc(pathname: &CStr) -> Option<CString> {
     // rustix::fs::readlink grows its buffer internally and returns a NUL-
     // terminated CString of the link target (never containing an interior NUL).
@@ -869,8 +801,6 @@ pub fn readlink_malloc(pathname: &CStr) -> Option<CString> {
     }
 }
 
-// [spec:bubblewrap:def:utils.get-oldroot-path-fn]
-// [spec:bubblewrap:sem:utils.get-oldroot-path-fn]
 pub fn get_oldroot_path(path: &CStr) -> CString {
     let path = path.to_bytes();
     let mut i = 0;
@@ -881,8 +811,6 @@ pub fn get_oldroot_path(path: &CStr) -> CString {
     strconcat(Some(c"/oldroot/"), Some(&tail))
 }
 
-// [spec:bubblewrap:def:utils.get-newroot-path-fn]
-// [spec:bubblewrap:sem:utils.get-newroot-path-fn]
 pub fn get_newroot_path(path: &CStr) -> CString {
     let path = path.to_bytes();
     let mut i = 0;
@@ -911,8 +839,6 @@ pub fn get_newroot_path(path: &CStr) -> CString {
 /// - Because glibc's internal state (TLS, the pthread cache, malloc arenas) is
 ///   not updated, the child may only run async-signal-safe code until it execs
 ///   or exits.
-// [spec:bubblewrap:def:utils.raw-clone-fn]
-// [spec:bubblewrap:sem:utils.raw-clone-fn]
 pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int {
     // On s390 and cris the order of the first and second arguments of the raw
     // clone() system call is reversed.
@@ -936,36 +862,26 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int
 /// paths behind already-open descriptors that later code resolves via
 /// `/proc/self/fd`. The caller must have unshared its mount namespace and must
 /// be prepared for all absolute paths to change meaning on return.
-// [spec:bubblewrap:def:utils.pivot-root-fn]
-// [spec:bubblewrap:sem:utils.pivot-root-fn]
 pub unsafe fn pivot_root(new_root: &CStr, put_old: &CStr) -> c_int {
     libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) as c_int
 }
 
-// [spec:bubblewrap:def:utils.label-mount-fn]
-// [spec:bubblewrap:sem:utils.label-mount-fn]
 pub fn label_mount(opt: Option<&CStr>, _mount_label: Option<&CStr>) -> Option<CString> {
     // Built without SELINUX support.
     opt.map(CString::from)
 }
 
-// [spec:bubblewrap:def:utils.label-create-file-fn]
-// [spec:bubblewrap:sem:utils.label-create-file-fn]
 pub fn label_create_file(_file_label: Option<&CStr>) -> c_int {
     // Built without SELINUX support.
     0
 }
 
-// [spec:bubblewrap:def:utils.label-exec-fn]
-// [spec:bubblewrap:sem:utils.label-exec-fn]
 pub fn label_exec(_exec_label: Option<&CStr>) -> c_int {
     // Built without SELINUX support.
     0
 }
 
 // Like strerror(), but specialized for a failed mount(2) call.
-// [spec:bubblewrap:def:utils.mount-strerror-fn]
-// [spec:bubblewrap:sem:utils.mount-strerror-fn]
 pub fn mount_strerror(errsv: c_int) -> String {
     match errsv {
         libc::ENOSPC => {
@@ -984,7 +900,6 @@ pub fn mount_strerror(errsv: c_int) -> String {
 // `offset`, and every append does its own overflow-checked capacity
 // arithmetic. `Vec` owns the capacity, so only the buffer and the write
 // position remain.
-// [spec:bubblewrap:def:utils.string-builder]
 #[derive(Default)]
 pub struct StringBuilder {
     // Accumulated bytes followed by a NUL terminator, preserving the C
@@ -1006,22 +921,16 @@ impl StringBuilder {
     }
 }
 
-// [spec:bubblewrap:def:utils.strappend-fn]
-// [spec:bubblewrap:sem:utils.strappend-fn]
 pub fn strappend(dest: &mut StringBuilder, src: &CStr) {
     dest.append(src.to_bytes());
 }
 
 // C's varargs strappendf: callers pre-format and pass the result.
-// [spec:bubblewrap:def:utils.strappendf-fn]
-// [spec:bubblewrap:sem:utils.strappendf-fn]
 pub fn strappendf(dest: &mut StringBuilder, formatted: &str) {
     let src = CString::new(formatted).unwrap_or_else(|_| die_with_error("vsnprintf"));
     strappend(dest, &src);
 }
 
-// [spec:bubblewrap:def:utils.strappend-escape-for-mount-options-fn]
-// [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn]
 pub fn strappend_escape_for_mount_options(dest: &mut StringBuilder, src: &CStr) {
     // The C loop carries an `unescaped` flag: on hitting one of the three
     // special bytes it emits a backslash, clears the flag and *reprocesses the
@@ -1055,7 +964,6 @@ mod tests {
         &sb.str[..sb.offset]
     }
 
-    // [spec:bubblewrap:sem:utils.strconcat-fn/test]
     #[test]
     fn test_strconcat() {
         let a = cs("aaa");
@@ -1066,7 +974,6 @@ mod tests {
         assert_eq!(strconcat(None, None).to_bytes(), b"");
     }
 
-    // [spec:bubblewrap:sem:utils.strconcat3-fn/test]
     #[test]
     fn test_strconcat3() {
         let a = cs("aaa");
@@ -1080,7 +987,6 @@ mod tests {
         assert_eq!(strconcat3(None, None, None).to_bytes(), b"");
     }
 
-    // [spec:bubblewrap:sem:utils.has-prefix-fn/test]
     #[test]
     fn test_has_prefix() {
         assert!(has_prefix(&cs("foo"), &cs("foo")));
@@ -1093,7 +999,6 @@ mod tests {
         assert!(!has_prefix(&cs("yes"), &cs("no")));
     }
 
-    // [spec:bubblewrap:sem:utils.has-path-prefix-fn/test]
     #[test]
     fn test_has_path_prefix() {
         let cases: &[(&str, &str, bool)] = &[
@@ -1116,7 +1021,6 @@ mod tests {
         }
     }
 
-    // [spec:bubblewrap:sem:utils.path-equal-fn/test]
     #[test]
     fn test_path_equal() {
         assert!(path_equal(&cs("/a/b"), &cs("/a/b")));
@@ -1128,7 +1032,6 @@ mod tests {
         assert!(!path_equal(&cs("/a/bc"), &cs("/a/b")));
     }
 
-    // [spec:bubblewrap:sem:utils.mount-strerror-fn/test]
     #[test]
     fn test_mount_strerror() {
         // ENOSPC gets the special "limit exceeded" wording.
@@ -1139,9 +1042,6 @@ mod tests {
         assert_eq!(mount_strerror(libc::EINVAL), strerror(libc::EINVAL));
     }
 
-    // [spec:bubblewrap:sem:utils.strappend-fn/test]
-    // [spec:bubblewrap:sem:utils.strappendf-fn/test]
-    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
     #[test]
     fn test_string_builder() {
         let mut sb = StringBuilder::default();
@@ -1159,7 +1059,6 @@ mod tests {
         assert_eq!(content(&sb), b"aaabbbc9cx/path \\:\\,\\\\zzz");
     }
 
-    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
     #[test]
     fn test_string_builder_escape_plain() {
         // Nothing to escape: content is passed through unchanged.
@@ -1168,7 +1067,6 @@ mod tests {
         assert_eq!(content(&sb), b"aaa");
     }
 
-    // [spec:bubblewrap:sem:utils.strappend-escape-for-mount-options-fn/test]
     #[test]
     fn test_string_builder_escape_growth() {
         // A 64-byte input exercises buffer growth in the escape path.

@@ -171,8 +171,6 @@ fn set_nlmsg_len(msg: &mut [u8], len: usize) {
     write_u32(msg, NLMSGHDR_LEN_OFF, len as u32);
 }
 
-// [spec:bubblewrap:def:network.add-rta-fn]
-// [spec:bubblewrap:sem:network.add-rta-fn]
 //
 // Appends an rtattr to the message at the start of `buffer` and returns the
 // offset of the attribute payload within `buffer`.
@@ -193,8 +191,6 @@ fn add_rta(buffer: &mut [u8], type_: c_int, size: usize) -> usize {
     rta + RTA_DATA_OFF
 }
 
-// [spec:bubblewrap:def:network.rtnl-send-request-fn]
-// [spec:bubblewrap:sem:network.rtnl-send-request-fn]
 fn rtnl_send_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> c_int {
     // struct sockaddr_nl dst_addr = { AF_NETLINK, 0 }: the kernel, nl_pid 0.
     let dst_addr = SocketAddrNetlink::new(0, 0);
@@ -210,8 +206,6 @@ fn rtnl_send_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> c_int {
     }
 }
 
-// [spec:bubblewrap:def:network.rtnl-read-reply-fn]
-// [spec:bubblewrap:sem:network.rtnl-read-reply-fn]
 fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: c_uint) -> c_int {
     let mut buffer = [0u8; 1024];
 
@@ -277,8 +271,6 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: c_uint) -> c_int {
     }
 }
 
-// [spec:bubblewrap:def:network.rtnl-do-request-fn]
-// [spec:bubblewrap:sem:network.rtnl-do-request-fn]
 fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> c_int {
     if rtnl_send_request(rtnl_fd, buffer) != 0 {
         return -1;
@@ -291,8 +283,6 @@ fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> c_int {
     0
 }
 
-// [spec:bubblewrap:def:network.rtnl-setup-request-fn]
-// [spec:bubblewrap:sem:network.rtnl-setup-request-fn]
 //
 // Zeroes and initialises a netlink header at the start of `buffer`; the
 // payload begins at NLMSG_DATA_OFF.
@@ -318,8 +308,6 @@ fn rtnl_setup_request(buffer: &mut [u8], type_: c_int, flags: c_int, size: usize
     write_u32(buffer, NLMSGHDR_PID_OFF, getpid() as u32);
 }
 
-// [spec:bubblewrap:def:network.loopback-setup-fn]
-// [spec:bubblewrap:sem:network.loopback-setup-fn]
 pub fn loopback_setup() {
     let mut buffer = [0u8; 1024];
     // struct sockaddr_nl src_addr = { AF_NETLINK, 0 }; src_addr.nl_pid = getpid ();
@@ -438,7 +426,6 @@ mod tests {
         SEQ_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    // [spec:bubblewrap:sem:network.add-rta-fn/test]
     #[test]
     fn test_add_rta() {
         let mut buf = [0u8; 256];

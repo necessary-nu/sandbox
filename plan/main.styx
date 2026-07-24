@@ -1,7 +1,21 @@
 name bubblewrap
+
 source {
     url "git@github.com:necessary-nu/bubblewrap.git"
     ref main
 }
 
-children ()
+children (
+    {
+        id post-port
+        title "Post-port divergence: retire porting scaffolding and establish the project's own identity"
+        log (
+            {
+                at 2026-07-24T22:35:29.61579632Z
+                author "brendan@bbqsrc.net"
+                kind @status
+                text "Todo → Doing (nplan start)"
+            }
+        )
+    }
+)

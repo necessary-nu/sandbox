@@ -36,8 +36,6 @@ fn perror(s: &str) {
     eprintln!("{}: {}", s, strerror(errno()));
 }
 
-// [spec:bubblewrap:def:try-syscall.main-fn]
-// [spec:bubblewrap:sem:try-syscall.main-fn]
 fn main() {
     let mut errsv: c_int = 0;
 

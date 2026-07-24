@@ -261,8 +261,6 @@ fn no_seccomp_baseline() {
 // A single `--seccomp` program that denies chmod (-> ECONNREFUSED) and allows
 // everything else. Exercises the single-fd parse path plus reading the program
 // (seccomp_program_new) and applying it (seccomp_programs_apply).
-// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn/test]
 #[test]
 fn seccomp_denylist_single() {
     assert!(bwrap_usable(), "bwrap cannot run in this environment");
@@ -296,8 +294,6 @@ fn seccomp_denylist_single() {
 // filters and the more restrictive (ERRNO) action wins, so *both* syscalls end
 // up blocked. This exercises appending multiple programs and the apply loop
 // iterating over more than one program.
-// [spec:bubblewrap:sem:bubblewrap.seccomp-program-new-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.seccomp-programs-apply-fn/test]
 #[test]
 fn seccomp_stacked_add_fd() {
     assert!(bwrap_usable(), "bwrap cannot run in this environment");

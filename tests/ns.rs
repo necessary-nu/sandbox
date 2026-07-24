@@ -191,8 +191,6 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
 /// Fresh user namespace: `--unshare-user` puts the sandbox in a new user
 /// namespace (distinct inode from the host) with uid/gid mapped to the
 /// values passed via `--uid`/`--gid`.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn/test]
 #[test]
 fn fresh_user_namespace() {
     let out = Command::new(BWRAP)
@@ -235,8 +233,6 @@ fn fresh_user_namespace() {
 
 /// Fresh user namespace with a non-zero uid/gid mapping: verifies the
 /// requested `--uid`/`--gid` are what the sandbox actually sees.
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.write-uid-gid-map-fn/test]
 #[test]
 fn fresh_user_namespace_custom_ids() {
     let out = Command::new(BWRAP)
@@ -267,7 +263,6 @@ fn fresh_user_namespace_custom_ids() {
 
 /// Fresh pid namespace: `--unshare-pid` with `--as-pid-1` puts the sandboxed
 /// command as pid 1 in a new pid namespace (distinct inode from the host).
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn fresh_pid_namespace() {
     let out = Command::new(BWRAP)
@@ -312,8 +307,6 @@ fn fresh_pid_namespace() {
 /// Port of `tests/test-specifying-userns.sh`: a holder sandbox creates a fresh
 /// user namespace; a second bwrap joins it via the holder's
 /// `/proc/<pid>/ns/user` fd and must land in the *same* user namespace.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn join_user_namespace() {
     let holder = Holder::spawn(&["--unshare-user"]);
@@ -338,8 +331,6 @@ fn join_user_namespace() {
 /// Port of `tests/test-specifying-pidns.sh`: a holder sandbox creates fresh
 /// user and pid namespaces; a second bwrap joins both via the holder's
 /// `/proc/<pid>/ns/{user,pid}` fds and must land in the same pid namespace.
-// [spec:bubblewrap:sem:bubblewrap.parse-args-recurse-fn/test]
-// [spec:bubblewrap:sem:bubblewrap.main-fn/test]
 #[test]
 fn join_pid_namespace() {
     let holder = Holder::spawn(&["--unshare-user", "--unshare-pid"]);

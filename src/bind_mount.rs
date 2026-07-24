@@ -57,7 +57,6 @@ fn set_errno_from(e: rustix::io::Errno) {
     set_errno(e.raw_os_error());
 }
 
-// [spec:bubblewrap:def:bind-mount.bind-option-t]
 bitflags::bitflags! {
     /// Options controlling a bind mount. Callers combine flags; `bind_mount`
     /// tests individual bits.
@@ -70,7 +69,6 @@ bitflags::bitflags! {
     }
 }
 
-// [spec:bubblewrap:def:bind-mount.bind-mount-result]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub enum BindMountResult {
@@ -86,8 +84,6 @@ pub enum BindMountResult {
 
 use BindMountResult::*;
 
-// [spec:bubblewrap:def:bind-mount.skip-token-fn]
-// [spec:bubblewrap:sem:bind-mount.skip-token-fn]
 fn skip_token(line: &[u8], mut i: usize, eat_whitespace: bool) -> usize {
     // The C relied on every field being terminated by a space or newline. A
     // line lacking either ran off the end of the buffer; here the scan stops at
@@ -103,8 +99,6 @@ fn skip_token(line: &[u8], mut i: usize, eat_whitespace: bool) -> usize {
     i
 }
 
-// [spec:bubblewrap:def:bind-mount.unescape-inline-fn]
-// [spec:bubblewrap:sem:bind-mount.unescape-inline-fn]
 #[allow(clippy::identity_op)]
 fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
     let res = start;
@@ -143,8 +137,6 @@ fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
     res
 }
 
-// [spec:bubblewrap:def:bind-mount.match-token-fn]
-// [spec:bubblewrap:sem:bind-mount.match-token-fn]
 fn match_token(token: &[u8], str_: &[u8]) -> bool {
     // `token` is the C `[token, token_end)` range; `str_` is the C
     // NUL-terminated name (without its NUL). Reading past the end of `str_`
@@ -163,8 +155,6 @@ fn match_token(token: &[u8], str_: &[u8]) -> bool {
     }
 }
 
-// [spec:bubblewrap:def:bind-mount.decode-mountoptions-fn]
-// [spec:bubblewrap:sem:bind-mount.decode-mountoptions-fn]
 fn decode_mountoptions(options: &CStr) -> c_ulong {
     let options = options.to_bytes();
     // The C table is terminated by a { 0, NULL } sentinel; here the sentinel is
@@ -208,27 +198,21 @@ fn decode_mountoptions(options: &CStr) -> c_ulong {
     flags
 }
 
-// [spec:bubblewrap:def:bind-mount.mount-info]
 struct MountInfo {
     mountpoint: Option<CString>,
     options: c_ulong,
 }
 
-// [spec:bubblewrap:def:bind-mount.mount-tab]
 // A NULL-mountpoint sentinel entry is kept as the final element (its
 // `mountpoint` is `None`) to mirror the C array terminator.
 type MountTab = Vec<MountInfo>;
 
-// [spec:bubblewrap:def:bind-mount.mount-tab-free-fn]
-// [spec:bubblewrap:sem:bind-mount.mount-tab-free-fn]
 fn mount_tab_free(tab: MountTab) {
     // A MountTab owns its MountInfo entries (each with an owned mountpoint
     // CString); dropping the Vec frees them, matching the C free() loop.
     drop(tab);
 }
 
-// [spec:bubblewrap:def:bind-mount.cleanup-mount-tabp-fn]
-// [spec:bubblewrap:sem:bind-mount.cleanup-mount-tabp-fn]
 fn cleanup_mount_tabp(p: Option<MountTab>) {
     // Scope-exit handler; in Rust ownership/Drop covers this. A present table
     // is freed via mount_tab_free; a None is left untouched.
@@ -237,7 +221,6 @@ fn cleanup_mount_tabp(p: Option<MountTab>) {
     }
 }
 
-// [spec:bubblewrap:def:bind-mount.mount-info-line]
 struct MountInfoLine {
     mountpoint: CString,
     options: CString,
@@ -248,8 +231,6 @@ struct MountInfoLine {
     next_sibling: Option<usize>,
 }
 
-// [spec:bubblewrap:def:bind-mount.count-lines-fn]
-// [spec:bubblewrap:sem:bind-mount.count-lines-fn]
 fn count_lines(data: &[u8]) -> c_uint {
     let mut count: c_uint = 0;
     let mut p = 0usize;
@@ -269,8 +250,6 @@ fn count_lines(data: &[u8]) -> c_uint {
     count
 }
 
-// [spec:bubblewrap:def:bind-mount.count-mounts-fn]
-// [spec:bubblewrap:sem:bind-mount.count-mounts-fn]
 fn count_mounts(lines: &[MountInfoLine], line: usize) -> c_int {
     let mut res = 0;
 
@@ -287,8 +266,6 @@ fn count_mounts(lines: &[MountInfoLine], line: usize) -> c_int {
     res
 }
 
-// [spec:bubblewrap:def:bind-mount.collect-mounts-fn]
-// [spec:bubblewrap:sem:bind-mount.collect-mounts-fn]
 fn collect_mounts(info: &mut MountTab, lines: &[MountInfoLine], line: usize) {
     // The C version writes into a pre-sized array and returns the pointer just
     // past the last entry written; here entries are pushed onto `info` and the
@@ -423,8 +400,6 @@ fn extract_cstring(data: &[u8], start: usize) -> CString {
     CString::new(&data[start..e]).unwrap()
 }
 
-// [spec:bubblewrap:def:bind-mount.parse-mountinfo-fn]
-// [spec:bubblewrap:sem:bind-mount.parse-mountinfo-fn]
 fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
     let mut mountinfo = match load_file_at(proc_fd, c"self/mountinfo") {
         Some(m) => m,
@@ -582,8 +557,6 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
     mount_tab
 }
 
-// [spec:bubblewrap:def:bind-mount.bind-mount-fn]
-// [spec:bubblewrap:sem:bind-mount.bind-mount-fn]
 pub fn bind_mount(
     proc_fd: c_int,
     src: Option<&CStr>,
@@ -758,8 +731,6 @@ pub fn bind_mount(
 /// Return a string representing BindMountResult, like strerror().
 /// If want_errno_p is non-None, *want_errno_p is used to indicate whether
 /// it would make sense to print strerror(saved_errno).
-// [spec:bubblewrap:def:bind-mount.bind-mount-result-to-string-fn]
-// [spec:bubblewrap:sem:bind-mount.bind-mount-result-to-string-fn]
 pub fn bind_mount_result_to_string(
     res: BindMountResult,
     failing_path: Option<&CStr>,
@@ -808,8 +779,6 @@ pub fn bind_mount_result_to_string(
     string
 }
 
-// [spec:bubblewrap:def:bind-mount.die-with-bind-result-fn]
-// [spec:bubblewrap:sem:bind-mount.die-with-bind-result-fn]
 // C's varargs prefix (`format`/`...`) is pre-formatted by the caller and passed
 // as `message`, matching the `die`-family house style.
 pub fn die_with_bind_result(
@@ -868,7 +837,6 @@ mod tests {
         &buf[start..e]
     }
 
-    // [spec:bubblewrap:sem:bind-mount.decode-mountoptions-fn/test]
     #[test]
     fn test_decode_mountoptions() {
         let d = |s: &str| decode_mountoptions(&CString::new(s).unwrap());
@@ -903,7 +871,6 @@ mod tests {
         assert_eq!(d(""), 0);
     }
 
-    // [spec:bubblewrap:sem:bind-mount.match-token-fn/test]
     #[test]
     fn test_match_token() {
         // Exact match of the whole token range against the name.
@@ -920,7 +887,6 @@ mod tests {
         assert!(!match_token(b"", b"ro"));
     }
 
-    // [spec:bubblewrap:sem:bind-mount.skip-token-fn/test]
     #[test]
     fn test_skip_token() {
         // Stops at the first space; without eat_whitespace the index is the
@@ -934,7 +900,6 @@ mod tests {
         assert_eq!(skip_token(b"abc def\n", 4, false), 7);
     }
 
-    // [spec:bubblewrap:sem:bind-mount.count-lines-fn/test]
     #[test]
     fn test_count_lines() {
         // Trailing newline: each '\n' counts once.
@@ -947,7 +912,6 @@ mod tests {
         assert_eq!(count_lines(b"\0"), 0);
     }
 
-    // [spec:bubblewrap:sem:bind-mount.unescape-inline-fn/test]
     #[test]
     fn test_unescape_inline() {
         // Octal escape \040 decodes to a space.
@@ -974,7 +938,6 @@ mod tests {
         assert_eq!(&buf[0..2], b"xy");
     }
 
-    // [spec:bubblewrap:sem:bind-mount.bind-mount-result-to-string-fn/test]
     #[test]
     fn test_bind_mount_result_to_string() {
         let fp = CString::new("/some/path").unwrap();
