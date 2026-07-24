@@ -9,8 +9,6 @@
 
 #![allow(dead_code)]
 #![allow(clippy::missing_safety_doc)]
-#![allow(non_upper_case_globals)]
-#![allow(non_camel_case_types)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::missing_transmute_annotations)]
 // The C code assigns ns_uid/ns_gid right after clone() and again in the child
@@ -341,35 +339,37 @@ impl State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C)]
 enum SetupOpType {
-    SETUP_BIND_MOUNT,
-    SETUP_RO_BIND_MOUNT,
-    SETUP_DEV_BIND_MOUNT,
-    SETUP_OVERLAY_MOUNT,
-    SETUP_TMP_OVERLAY_MOUNT,
-    SETUP_RO_OVERLAY_MOUNT,
-    SETUP_OVERLAY_SRC,
-    SETUP_MOUNT_PROC,
-    SETUP_MOUNT_DEV,
-    SETUP_MOUNT_TMPFS,
-    SETUP_MOUNT_MQUEUE,
-    SETUP_MAKE_DIR,
-    SETUP_MAKE_FILE,
-    SETUP_MAKE_BIND_FILE,
-    SETUP_MAKE_RO_BIND_FILE,
-    SETUP_MAKE_SYMLINK,
-    SETUP_REMOUNT_RO_NO_RECURSIVE,
-    SETUP_SET_HOSTNAME,
-    SETUP_CHMOD,
+    BindMount,
+    RoBindMount,
+    DevBindMount,
+    OverlayMount,
+    TmpOverlayMount,
+    RoOverlayMount,
+    OverlaySrc,
+    MountProc,
+    MountDev,
+    MountTmpfs,
+    MountMqueue,
+    MakeDir,
+    MakeFile,
+    MakeBindFile,
+    MakeRoBindFile,
+    MakeSymlink,
+    RemountRoNoRecursive,
+    SetHostname,
+    Chmod,
 }
 use SetupOpType::*;
 
 // [spec:bubblewrap:def:bubblewrap.setup-op-flag]
-// C's `typedef enum` is used as a bitmask (values are OR'd together and the
-// flags field is also assigned 0), so it is ported as an integer type with
-// named bit constants rather than a Rust `enum`.
-type SetupOpFlag = c_int;
-const NO_CREATE_DEST: SetupOpFlag = 1 << 0;
-const ALLOW_NOTEXIST: SetupOpFlag = 1 << 1;
+bitflags::bitflags! {
+    /// Flags on a setup operation.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    struct SetupOpFlags: c_int {
+        const NO_CREATE_DEST = 1 << 0;
+        const ALLOW_NOTEXIST = 1 << 1;
+    }
+}
 
 // [spec:bubblewrap:def:bubblewrap.setup-op]
 // The C linked list becomes `State::ops`; ops are referred to by their index in
@@ -381,7 +381,7 @@ struct SetupOp {
     source: *const c_char,
     dest: *const c_char,
     fd: c_int,
-    flags: SetupOpFlag,
+    flags: SetupOpFlags,
     perms: c_int,
     size: libc::size_t, // number of bytes, zero means unset/default
 }
@@ -395,7 +395,7 @@ fn setup_op_new(st: &mut State, typ: SetupOpType) -> usize {
         source: ptr::null(),
         dest: ptr::null(),
         fd: -1,
-        flags: 0,
+        flags: SetupOpFlags::empty(),
         perms: 0,
         size: 0,
     });
@@ -1245,11 +1245,12 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
         let mut dest: Option<CString> = None;
         let mut source_mode: c_int = 0;
 
-        if !st.ops[i].source.is_null() && st.ops[i].typ != SETUP_MAKE_SYMLINK {
+        if !st.ops[i].source.is_null() && st.ops[i].typ != MakeSymlink {
             let s = get_oldroot_path(cstr(st.ops[i].source));
             source_mode = get_file_mode(&s);
             if source_mode < 0 {
-                if st.ops[i].flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST) && errno() == libc::ENOENT
+                {
                     i += 1;
                     continue; // Ignore and move on
                 }
@@ -1261,7 +1262,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
             source = Some(s);
         }
 
-        if !st.ops[i].dest.is_null() && (st.ops[i].flags & NO_CREATE_DEST) == 0 {
+        if !st.ops[i].dest.is_null() && !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST) {
             let mut parent_mode: libc::mode_t = 0o755;
 
             // If we're creating a file that is inaccessible by the owning group,
@@ -1287,7 +1288,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
         }
 
         match st.ops[i].typ {
-            SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT => {
+            RoBindMount | DevBindMount | BindMount => {
                 let dest = dest.as_ref().unwrap();
                 let source = source.as_ref().unwrap();
                 if source_mode == libc::S_IFDIR as c_int {
@@ -1310,11 +1311,11 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     bind_flags |= BindOptions::FAIL_OPEN;
                 }
 
-                if st.ops[i].typ == SETUP_RO_BIND_MOUNT {
+                if st.ops[i].typ == RoBindMount {
                     bind_flags |= BindOptions::READONLY;
                 }
 
-                if st.ops[i].typ == SETUP_DEV_BIND_MOUNT {
+                if st.ops[i].typ == DevBindMount {
                     bind_flags |= BindOptions::DEVICES;
                 }
 
@@ -1341,7 +1342,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_OVERLAY_MOUNT | SETUP_RO_OVERLAY_MOUNT | SETUP_TMP_OVERLAY_MOUNT => {
+            OverlayMount | RoOverlayMount | TmpOverlayMount => {
                 let dest = dest.as_ref().unwrap();
                 let mut sb: Vec<u8> = Vec::new();
                 let mut multi_src = false;
@@ -1360,7 +1361,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     i += 1;
                     sb_append_escape_for_mount_options(&mut sb, cstr(st.ops[i].source).to_bytes());
                     sb_append(&mut sb, b",");
-                } else if st.ops[i].typ == SETUP_TMP_OVERLAY_MOUNT {
+                } else if st.ops[i].typ == TmpOverlayMount {
                     sb_append(
                         &mut sb,
                         format!(
@@ -1373,7 +1374,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
 
                 sb_append(&mut sb, b"lowerdir=/oldroot");
-                while i + 1 < st.ops.len() && st.ops[i + 1].typ == SETUP_OVERLAY_SRC {
+                while i + 1 < st.ops.len() && st.ops[i + 1].typ == OverlaySrc {
                     i += 1;
                     if multi_src {
                         sb_append(&mut sb, b":/oldroot");
@@ -1412,7 +1413,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_REMOUNT_RO_NO_RECURSIVE => {
+            RemountRoNoRecursive => {
                 let dest = dest.as_ref().unwrap();
                 let mut failing_path: Option<CString> = None;
 
@@ -1436,7 +1437,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 assert!(failing_path.is_none()); // otherwise we would have died
             }
 
-            SETUP_MOUNT_PROC => {
+            MountProc => {
                 let dest = dest.as_ref().unwrap();
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
@@ -1495,7 +1496,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_MOUNT_DEV => {
+            MountDev => {
                 let dest = dest.as_ref().unwrap();
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
@@ -1621,7 +1622,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_MOUNT_TMPFS => {
+            MountTmpfs => {
                 let dest = dest.as_ref().unwrap();
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
@@ -1636,7 +1637,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 setup_op_tmpfs_mount(st, st.ops[i].perms as u32, st.ops[i].size, dest.as_ptr());
             }
 
-            SETUP_MOUNT_MQUEUE => {
+            MountMqueue => {
                 let dest = dest.as_ref().unwrap();
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
@@ -1660,7 +1661,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_MAKE_DIR => {
+            MakeDir => {
                 let dest = dest.as_ref().unwrap();
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
@@ -1673,7 +1674,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_CHMOD => {
+            Chmod => {
                 assert!(!st.ops[i].dest.is_null());
                 // We used NO_CREATE_DEST so we have to use get_newroot_path().
                 assert!(dest.is_none());
@@ -1690,7 +1691,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_MAKE_FILE => {
+            MakeFile => {
                 let dest = dest.as_ref().unwrap();
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
@@ -1715,7 +1716,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 libc::close(dest_fd);
             }
 
-            SETUP_MAKE_BIND_FILE | SETUP_MAKE_RO_BIND_FILE => {
+            MakeBindFile | MakeRoBindFile => {
                 let dest = dest.as_ref().unwrap();
                 let mut tempfile = *b"/bindfileXXXXXX\0";
 
@@ -1758,7 +1759,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
                 setup_op_bind_mount(
                     st,
-                    if st.ops[i].typ == SETUP_MAKE_RO_BIND_FILE {
+                    if st.ops[i].typ == MakeRoBindFile {
                         BindOptions::READONLY
                     } else {
                         BindOptions::empty()
@@ -1771,7 +1772,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 libc::unlink(tempfile.as_ptr() as *const c_char);
             }
 
-            SETUP_MAKE_SYMLINK => {
+            MakeSymlink => {
                 assert!(!st.ops[i].source.is_null()); // guaranteed by the constructor
                 let dest = dest.as_ref().unwrap();
                 if libc::symlink(st.ops[i].source, dest.as_ptr()) != 0 {
@@ -1812,7 +1813,7 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_SET_HOSTNAME => {
+            SetHostname => {
                 assert!(!st.ops[i].dest.is_null()); // guaranteed by the constructor
                 if st.ops[i].dest.is_null() {
                     die("Hostname argument is NULL");
@@ -1825,8 +1826,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
             }
 
-            SETUP_OVERLAY_SRC => {
-                // handled by SETUP_OVERLAY_MOUNT
+            OverlaySrc => {
+                // handled by OverlayMount
                 die(&format!("Unexpected type {}", st.ops[i].typ as c_int));
             }
         }
@@ -1856,12 +1857,13 @@ unsafe fn resolve_symlinks_in_ops(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
         match st.ops[i].typ {
-            SETUP_RO_BIND_MOUNT | SETUP_DEV_BIND_MOUNT | SETUP_BIND_MOUNT | SETUP_OVERLAY_SRC
-            | SETUP_OVERLAY_MOUNT => {
+            RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
                 let old_source = st.ops[i].source;
                 st.ops[i].source = libc::realpath(old_source, ptr::null_mut());
                 if st.ops[i].source.is_null() {
-                    if st.ops[i].flags & ALLOW_NOTEXIST != 0 && errno() == libc::ENOENT {
+                    if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
+                        && errno() == libc::ENOENT
+                    {
                         st.ops[i].source = old_source;
                     } else {
                         die_with_error(&format!(
@@ -1899,10 +1901,10 @@ fn warn_only_last_option(name: &str) {
 // [spec:bubblewrap:def:bubblewrap.make-setup-overlay-src-ops-fn]
 // [spec:bubblewrap:sem:bubblewrap.make-setup-overlay-src-ops-fn]
 unsafe fn make_setup_overlay_src_ops(st: &mut State, argv: *mut *const c_char) {
-    // SETUP_OVERLAY_SRC ops hold data for SETUP_{,TMP_,RO_}OVERLAY_MOUNT ops.
+    // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount ops.
     let mut i = 1;
     while i <= st.next_overlay_src_count {
-        let op = setup_op_new(st, SETUP_OVERLAY_SRC);
+        let op = setup_op_new(st, OverlaySrc);
         st.ops[op].source = *argv.offset((1 - 2 * i) as isize);
         i += 1;
     }
@@ -2085,7 +2087,7 @@ unsafe fn parse_args_recurse(
                 die("--remount-ro takes one argument");
             }
 
-            let op = setup_op_new(st, SETUP_REMOUNT_RO_NO_RECURSIVE);
+            let op = setup_op_new(st, RemountRoNoRecursive);
             st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
@@ -2095,11 +2097,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(st, SETUP_BIND_MOUNT);
+            let op = setup_op_new(st, BindMount);
             st.ops[op].source = *argv.offset(1);
             st.ops[op].dest = *argv.offset(2);
             if a == c"--bind-try" {
-                st.ops[op].flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2109,11 +2111,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(st, SETUP_RO_BIND_MOUNT);
+            let op = setup_op_new(st, RoBindMount);
             st.ops[op].source = *argv.offset(1);
             st.ops[op].dest = *argv.offset(2);
             if a == c"--ro-bind-try" {
-                st.ops[op].flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2123,11 +2125,11 @@ unsafe fn parse_args_recurse(
                 die(&format!("{} takes two arguments", a.to_string_lossy()));
             }
 
-            let op = setup_op_new(st, SETUP_DEV_BIND_MOUNT);
+            let op = setup_op_new(st, DevBindMount);
             st.ops[op].source = *argv.offset(1);
             st.ops[op].dest = *argv.offset(2);
             if a == c"--dev-bind-try" {
-                st.ops[op].flags = ALLOW_NOTEXIST;
+                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
 
             argv = argv.add(2);
@@ -2147,9 +2149,9 @@ unsafe fn parse_args_recurse(
             }
 
             let op = if a == c"--ro-bind-fd" {
-                setup_op_new(st, SETUP_RO_BIND_MOUNT)
+                setup_op_new(st, RoBindMount)
             } else {
-                setup_op_new(st, SETUP_BIND_MOUNT)
+                setup_op_new(st, BindMount)
             };
             st.ops[op].source = leak_cstring(xasprintf(&format!("/proc/self/fd/{src_fd}")));
             st.ops[op].fd = src_fd;
@@ -2171,9 +2173,9 @@ unsafe fn parse_args_recurse(
                 die("--overlay requires at least one --overlay-src");
             }
 
-            let op = setup_op_new(st, SETUP_OVERLAY_MOUNT);
+            let op = setup_op_new(st, OverlayMount);
             st.ops[op].source = *argv.offset(1);
-            let workdir_op = setup_op_new(st, SETUP_OVERLAY_SRC);
+            let workdir_op = setup_op_new(st, OverlaySrc);
             st.ops[workdir_op].source = *argv.offset(2);
             st.ops[op].dest = *argv.offset(3);
             make_setup_overlay_src_ops(st, argv);
@@ -2189,7 +2191,7 @@ unsafe fn parse_args_recurse(
                 die("--tmp-overlay requires at least one --overlay-src");
             }
 
-            let op = setup_op_new(st, SETUP_TMP_OVERLAY_MOUNT);
+            let op = setup_op_new(st, TmpOverlayMount);
             st.ops[op].dest = *argv.offset(1);
             make_setup_overlay_src_ops(st, argv);
             st.opt_tmp_overlay_count += 1;
@@ -2205,7 +2207,7 @@ unsafe fn parse_args_recurse(
                 die("--ro-overlay requires at least two --overlay-src");
             }
 
-            let op = setup_op_new(st, SETUP_RO_OVERLAY_MOUNT);
+            let op = setup_op_new(st, RoOverlayMount);
             st.ops[op].dest = *argv.offset(1);
             make_setup_overlay_src_ops(st, argv);
 
@@ -2216,7 +2218,7 @@ unsafe fn parse_args_recurse(
                 die("--proc takes an argument");
             }
 
-            let op = setup_op_new(st, SETUP_MOUNT_PROC);
+            let op = setup_op_new(st, MountProc);
             st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
@@ -2257,7 +2259,7 @@ unsafe fn parse_args_recurse(
                 die("--dev takes an argument");
             }
 
-            let op = setup_op_new(st, SETUP_MOUNT_DEV);
+            let op = setup_op_new(st, MountDev);
             st.ops[op].dest = *argv.offset(1);
             st.opt_needs_devpts = true;
 
@@ -2268,7 +2270,7 @@ unsafe fn parse_args_recurse(
                 die("--tmpfs takes an argument");
             }
 
-            let op = setup_op_new(st, SETUP_MOUNT_TMPFS);
+            let op = setup_op_new(st, MountTmpfs);
             st.ops[op].dest = *argv.offset(1);
 
             // We historically hard-coded the mode of a tmpfs as 0755.
@@ -2292,7 +2294,7 @@ unsafe fn parse_args_recurse(
                 die("--mqueue takes an argument");
             }
 
-            let op = setup_op_new(st, SETUP_MOUNT_MQUEUE);
+            let op = setup_op_new(st, MountMqueue);
             st.ops[op].dest = *argv.offset(1);
 
             argv = argv.add(1);
@@ -2302,7 +2304,7 @@ unsafe fn parse_args_recurse(
                 die("--dir takes an argument");
             }
 
-            let op = setup_op_new(st, SETUP_MAKE_DIR);
+            let op = setup_op_new(st, MakeDir);
             st.ops[op].dest = *argv.offset(1);
 
             // We historically hard-coded the mode of a --dir as 0755.
@@ -2329,7 +2331,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(st, SETUP_MAKE_FILE);
+            let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = file_fd;
             st.ops[op].dest = *argv.offset(2);
 
@@ -2357,7 +2359,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(st, SETUP_MAKE_BIND_FILE);
+            let op = setup_op_new(st, MakeBindFile);
             st.ops[op].fd = file_fd;
             st.ops[op].dest = *argv.offset(2);
 
@@ -2385,7 +2387,7 @@ unsafe fn parse_args_recurse(
                 ));
             }
 
-            let op = setup_op_new(st, SETUP_MAKE_RO_BIND_FILE);
+            let op = setup_op_new(st, MakeRoBindFile);
             st.ops[op].fd = file_fd;
             st.ops[op].dest = *argv.offset(2);
 
@@ -2403,7 +2405,7 @@ unsafe fn parse_args_recurse(
                 die("--symlink takes two arguments");
             }
 
-            let op = setup_op_new(st, SETUP_MAKE_SYMLINK);
+            let op = setup_op_new(st, MakeSymlink);
             st.ops[op].source = *argv.offset(1);
             st.ops[op].dest = *argv.offset(2);
 
@@ -2716,9 +2718,9 @@ unsafe fn parse_args_recurse(
                 warn_only_last_option("--hostname");
             }
 
-            let op = setup_op_new(st, SETUP_SET_HOSTNAME);
+            let op = setup_op_new(st, SetHostname);
             st.ops[op].dest = *argv.offset(1);
-            st.ops[op].flags = NO_CREATE_DEST;
+            st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
 
             st.opt_sandbox_hostname = *argv.offset(1);
 
@@ -2852,8 +2854,8 @@ unsafe fn parse_args_recurse(
                 die("--chmod takes an octal argument <= 07777");
             }
 
-            let op = setup_op_new(st, SETUP_CHMOD);
-            st.ops[op].flags = NO_CREATE_DEST;
+            let op = setup_op_new(st, Chmod);
+            st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.ops[op].perms = perms as c_int;
             st.ops[op].dest = *argv.offset(2);
 
