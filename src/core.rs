@@ -12,8 +12,10 @@
 // pre-pass that splices `--args` fd streams; matched options are replayed in
 // command-line order so the sequential mount-op semantics are preserved. C's
 // file-scope globals are gathered into an owned `State` threaded by
-// `&`/`&mut`; C `char *` values are carried as owned `CString`s (they feed
-// syscalls that need NUL-terminated bytes), `NULL` becoming `None`.
+// `&`/`&mut`; filesystem paths are carried as owned `PathBuf`s (`rustix`
+// takes them directly, and Linux paths are arbitrary bytes rather than text),
+// the remaining C `char *` values as owned `CString`s (they feed syscalls that
+// need NUL-terminated bytes), `NULL` becoming `None`.
 //
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
 // of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
@@ -29,17 +31,19 @@ use bind_mount::BindMountResult::Success;
 use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
 use network::loopback_setup;
 use utils::{
-    copy_file_data, create_file, create_pid_socketpair, die, die_with_error, die_with_mount_error,
-    ensure_dir, ensure_file, fork_intermediate_child, get_file_mode, get_newroot_path,
-    get_oldroot_path, load_file_at, load_file_data, mkdir_with_parents, pivot_root, raw_clone,
-    read_pid_from_socket, readlink_malloc, send_pid_on_socket, strconcat, strconcat3, warn,
-    write_file_at, write_to_fd, xasprintf, BWRAP_LEVEL_PREFIX,
+    copy_file_data, create_file, create_pid_socketpair, cstr_to_path, die, die_with_error,
+    die_with_mount_error, ensure_dir, ensure_file, fork_intermediate_child, get_file_mode,
+    get_newroot_path, get_oldroot_path, load_file_at, load_file_data, mkdir_with_parents,
+    path_append, path_bytes, path_child, path_from_vec, path_to_cstring, pivot_root, raw_clone,
+    read_pid_from_socket, readlink_malloc, send_pid_on_socket, warn, write_file_at, write_to_fd,
+    xasprintf, BWRAP_LEVEL_PREFIX,
 };
 
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void, CStr, CString};
 use std::mem;
 use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr;
 use std::sync::atomic::Ordering;
@@ -199,22 +203,23 @@ struct NsInfo {
 // struct that is threaded through the code by reference. Option flags are set
 // once during argument parsing and read widely; the setup-ops / lock-files /
 // seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
-// owned `CString`s, with C's `NULL` spelled `None`.
+// owned `PathBuf`s where they name a path and owned `CString`s otherwise, with
+// C's `NULL` spelled `None`.
 struct State {
     // Kept to avoid getuid(), since the uid/gid changes at runtime.
     real_uid: libc::uid_t,
     real_gid: libc::gid_t,
     overflow_uid: libc::uid_t,
     overflow_gid: libc::gid_t,
-    argv0: Option<CString>,
-    host_tty_dev: Option<CString>,
+    argv0: Option<PathBuf>,
+    host_tty_dev: Option<PathBuf>,
     proc_fd: c_int,
     opt_exec_label: Option<CString>,
     opt_file_label: Option<CString>,
     opt_as_pid_1: bool,
 
     opt_argv0: Option<CString>,
-    opt_chdir_path: Option<CString>,
+    opt_chdir_path: Option<PathBuf>,
     opt_assert_userns_disabled: bool,
     opt_disable_userns: bool,
     opt_unshare_user: bool,
@@ -403,8 +408,10 @@ bitflags::bitflags! {
 // gone.
 struct SetupOp {
     kind: SetupOpType,
-    source: Option<CString>,
-    dest: Option<CString>,
+    // A path, except for SetHostname, where the C code reused `dest` to carry
+    // the requested hostname.
+    source: Option<PathBuf>,
+    dest: Option<PathBuf>,
     fd: c_int,
     flags: SetupOpFlags,
     perms: c_int,
@@ -430,11 +437,11 @@ fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
 // ---------------------------------------------------------------------------
 // The C linked list becomes `State::lock_files`.
 struct LockFile {
-    path: CString,
+    path: PathBuf,
     fd: c_int,
 }
 
-fn lock_file_new(st: &mut State, path: CString) {
+fn lock_file_new(st: &mut State, path: PathBuf) {
     st.lock_files.push(LockFile { path, fd: 0 });
 }
 
@@ -520,7 +527,7 @@ unsafe fn seccomp_programs_apply(st: &State) {
 fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
     let a0 = match &st.argv0 {
         None => "sandbox".to_string(),
-        Some(argv0) => argv0.to_string_lossy().into_owned(),
+        Some(argv0) => argv0.display().to_string(),
     };
 
     let header = format!("usage: {a0} [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
@@ -842,16 +849,12 @@ unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> 
 
     let mut k = 0;
     while k < st.lock_files.len() {
-        let fd = tfr_int(|| {
-            libc::open(
-                st.lock_files[k].path.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC,
-            )
-        });
+        let path = path_to_cstring(&st.lock_files[k].path);
+        let fd = tfr_int(|| libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC));
         if fd == -1 {
             die_with_error(&format!(
                 "Unable to open lock file {}",
-                st.lock_files[k].path.to_string_lossy()
+                st.lock_files[k].path.display()
             ));
         }
 
@@ -866,7 +869,7 @@ unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> 
         if tfr_int(|| libc::fcntl(fd, libc::F_SETLK, &l)) < 0 {
             die_with_error(&format!(
                 "Unable to lock file {}",
-                st.lock_files[k].path.to_string_lossy()
+                st.lock_files[k].path.display()
             ));
         }
 
@@ -1102,17 +1105,18 @@ fn write_uid_gid_map(
     deny_groups: bool,
     map_root: bool,
 ) {
-    let dir: CString = if pid == -1 {
-        CString::new("self").unwrap()
+    let dir: PathBuf = if pid == -1 {
+        PathBuf::from("self")
     } else {
-        CString::new(format!("{pid}")).unwrap()
+        PathBuf::from(format!("{pid}"))
     };
 
-    // SAFETY: st.proc_fd is the process's own /proc handle and `dir` is a
+    // SAFETY: st.proc_fd is the process's own /proc handle and `dir_c` is a
     // NUL-terminated local.
-    let dir_fd = unsafe { libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH) };
+    let dir_c = path_to_cstring(&dir);
+    let dir_fd = unsafe { libc::openat(st.proc_fd, dir_c.as_ptr(), libc::O_PATH) };
     if dir_fd < 0 {
-        die_with_error(&format!("open /proc/{} failed", dir.to_string_lossy()));
+        die_with_error(&format!("open /proc/{} failed", dir.display()));
     }
 
     let overflow_uid = st.overflow_uid;
@@ -1136,11 +1140,11 @@ fn write_uid_gid_map(
         CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
     };
 
-    if write_file_at(dir_fd, c"uid_map", Some(&uid_map)) != 0 {
+    if write_file_at(dir_fd, Path::new("uid_map"), Some(&uid_map)) != 0 {
         die_with_error("setting up uid map");
     }
 
-    if deny_groups && write_file_at(dir_fd, c"setgroups", Some(c"deny\n")) != 0 {
+    if deny_groups && write_file_at(dir_fd, Path::new("setgroups"), Some(c"deny\n")) != 0 {
         // If /proc/[pid]/setgroups does not exist, assume we are running a linux
         // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
         if errno() != libc::ENOENT {
@@ -1148,7 +1152,7 @@ fn write_uid_gid_map(
         }
     }
 
-    if write_file_at(dir_fd, c"gid_map", Some(&gid_map)) != 0 {
+    if write_file_at(dir_fd, Path::new("gid_map"), Some(&gid_map)) != 0 {
         die_with_error("setting up gid map");
     }
 
@@ -1156,8 +1160,8 @@ fn write_uid_gid_map(
     unsafe { libc::close(dir_fd) };
 }
 
-fn setup_op_bind_mount(st: &State, options: BindOptions, src: &CStr, dest: &CStr) {
-    let mut failing_path: Option<CString> = None;
+fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path) {
+    let mut failing_path: Option<PathBuf> = None;
 
     // We always bind directories recursively, otherwise this would let us
     // access files that are otherwise covered on the host.
@@ -1174,11 +1178,7 @@ fn setup_op_bind_mount(st: &State, options: BindOptions, src: &CStr, dest: &CStr
             bind_result,
             errno(),
             failing_path.as_deref(),
-            &format!(
-                "Can't bind mount {} on {}",
-                src.to_string_lossy(),
-                dest.to_string_lossy()
-            ),
+            &format!("Can't bind mount {} on {}", src.display(), dest.display()),
         );
     }
 
@@ -1196,7 +1196,7 @@ fn octal_hash(v: u32) -> String {
     }
 }
 
-fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &CStr) {
+fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &Path) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die_with_error(&format!(
@@ -1219,7 +1219,7 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &CStr)
         opt_label.as_deref(),
     ) {
         set_errno_from(e);
-        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.to_string_lossy()));
+        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.display()));
     }
 }
 
@@ -1259,8 +1259,8 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
         // Copied out so the op can be mutated while they are in use.
         let op_source = st.ops[i].source.clone();
         let op_dest = st.ops[i].dest.clone();
-        let mut source: Option<CString> = None;
-        let mut dest: Option<CString> = None;
+        let mut source: Option<PathBuf> = None;
+        let mut dest: Option<PathBuf> = None;
         let mut source_mode: c_int = 0;
 
         if let Some(op_source) = op_source.as_deref() {
@@ -1274,10 +1274,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         i += 1;
                         continue; // Ignore and move on
                     }
-                    die_with_error(&format!(
-                        "Can't get type of source {}",
-                        op_source.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't get type of source {}", op_source.display()));
                 }
                 source = Some(s);
             }
@@ -1301,10 +1298,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
                 let d = get_newroot_path(op_dest);
                 if mkdir_with_parents(&d, parent_mode, false) != 0 {
-                    die_with_error(&format!(
-                        "Can't mkdir parents for {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()));
                 }
                 dest = Some(d);
             }
@@ -1318,13 +1312,13 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     if ensure_dir(dest, 0o755) != 0 {
                         die_with_error(&format!(
                             "Can't mkdir {}",
-                            op_dest.as_ref().unwrap().to_string_lossy()
+                            op_dest.as_ref().unwrap().display()
                         ));
                     }
                 } else if ensure_file(dest, 0o444) != 0 {
                     die_with_error(&format!(
                         "Can't create file at {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
@@ -1354,14 +1348,11 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                             die_with_error(&format!("Can't stat fd {}", st.ops[i].fd));
                         }
                     };
-                    let mount_st = match lstat(dest.as_c_str()) {
+                    let mount_st = match lstat(dest) {
                         Ok(s) => s,
                         Err(e) => {
                             set_errno_from(e);
-                            die_with_error(&format!(
-                                "Can't stat mount at {}",
-                                dest.to_string_lossy()
-                            ));
+                            die_with_error(&format!("Can't stat mount at {}", dest.display()));
                         }
                     };
 
@@ -1383,18 +1374,18 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
                 if let Some(op_source) = op_source.as_deref() {
                     sb_append(&mut sb, b"upperdir=/oldroot");
-                    sb_append_escape_for_mount_options(&mut sb, op_source.to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, path_bytes(op_source));
                     sb_append(&mut sb, b",workdir=/oldroot");
                     i += 1;
                     // The workdir lives in the OverlaySrc op that follows.
                     let workdir = st.ops[i].source.as_deref().unwrap();
-                    sb_append_escape_for_mount_options(&mut sb, workdir.to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, path_bytes(workdir));
                     sb_append(&mut sb, b",");
                 } else if st.ops[i].kind == TmpOverlayMount {
                     sb_append(
@@ -1415,7 +1406,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         sb_append(&mut sb, b":/oldroot");
                     }
                     let src = st.ops[i].source.as_deref().unwrap();
-                    sb_append_escape_for_mount_options(&mut sb, src.to_bytes());
+                    sb_append_escape_for_mount_options(&mut sb, path_bytes(src));
                     multi_src = true;
                 }
 
@@ -1424,7 +1415,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let data = CString::new(sb.clone()).unwrap();
                 if let Err(e) = mount(
                     c"overlay",
-                    dest.as_c_str(),
+                    dest,
                     c"overlay",
                     MountFlags::from_bits_retain(libc::MS_MGC_VAL as u32)
                         | MountFlags::NOSUID
@@ -1438,13 +1429,13 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         die(&format!(
                             "Can't make overlay mount on {} with options {}: \
                              Overlay directories may not overlap",
-                            dest.to_string_lossy(),
+                            dest.display(),
                             opts
                         ));
                     }
                     die_with_mount_error(&format!(
                         "Can't make overlay mount on {} with options {}",
-                        dest.to_string_lossy(),
+                        dest.display(),
                         opts
                     ));
                 }
@@ -1452,7 +1443,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             RemountRoNoRecursive => {
                 let dest = dest.as_ref().unwrap();
-                let mut failing_path: Option<CString> = None;
+                let mut failing_path: Option<PathBuf> = None;
 
                 let bind_result = bind_mount(
                     st.proc_fd,
@@ -1467,7 +1458,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         bind_result,
                         errno(),
                         failing_path.as_deref(),
-                        &format!("Can't remount readonly on {}", dest.to_string_lossy()),
+                        &format!("Can't remount readonly on {}", dest.display()),
                     );
                 }
 
@@ -1479,7 +1470,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
@@ -1487,27 +1478,24 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     // Our own procfs
                     if let Err(e) = mount(
                         c"proc",
-                        dest.as_c_str(),
+                        dest,
                         c"proc",
                         MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
                         None::<&CStr>,
                     ) {
                         set_errno_from(e);
-                        die_with_mount_error(&format!(
-                            "Can't mount proc on {}",
-                            dest.to_string_lossy()
-                        ));
+                        die_with_mount_error(&format!("Can't mount proc on {}", dest.display()));
                     }
                 } else {
                     // Use system procfs, as we share pid namespace anyway
-                    setup_op_bind_mount(st, BindOptions::empty(), c"oldroot/proc", dest);
+                    setup_op_bind_mount(st, BindOptions::empty(), Path::new("oldroot/proc"), dest);
                 }
 
                 // Cover weird old subdirs of /proc that could be problematic.
-                let cover_proc_dirs: [&CStr; 4] = [c"sys", c"sysrq-trigger", c"irq", c"bus"];
+                let cover_proc_dirs: [&[u8]; 4] = [b"sys", b"sysrq-trigger", b"irq", b"bus"];
                 for name in cover_proc_dirs {
-                    let subdir = strconcat3(Some(dest), Some(c"/"), Some(name));
-                    if let Err(e) = access(subdir.as_c_str(), Access::WRITE_OK) {
+                    let subdir = path_child(dest, name);
+                    if let Err(e) = access(&subdir, Access::WRITE_OK) {
                         set_errno_from(e);
                         // The file is already read-only or doesn't exist.
                         if errno() == libc::EACCES
@@ -1517,7 +1505,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                             continue;
                         }
 
-                        die_with_error(&format!("Can't access {}", subdir.to_string_lossy()));
+                        die_with_error(&format!("Can't access {}", subdir.display()));
                     }
 
                     setup_op_bind_mount(st, BindOptions::READONLY, &subdir, &subdir);
@@ -1529,103 +1517,94 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
                 setup_op_tmpfs_mount(st, 0o755, 0, dest);
 
-                let devnodes: [&CStr; 6] =
-                    [c"null", c"zero", c"full", c"random", c"urandom", c"tty"];
+                let devnodes: [&[u8]; 6] =
+                    [b"null", b"zero", b"full", b"random", b"urandom", b"tty"];
                 for node in devnodes {
-                    let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
-                    let node_src = strconcat(Some(c"/oldroot/dev/"), Some(node));
+                    let node_dest = path_child(dest, node);
+                    let node_src = path_child(Path::new("/oldroot/dev"), node);
                     if create_file(&node_dest, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "Can't create file {}/{}",
-                            op_dest.as_ref().unwrap().to_string_lossy(),
-                            node.to_string_lossy()
+                            op_dest.as_ref().unwrap().display(),
+                            String::from_utf8_lossy(node)
                         ));
                     }
                     setup_op_bind_mount(st, BindOptions::DEVICES, &node_src, &node_dest);
                 }
 
-                let stdionodes: [&CStr; 3] = [c"stdin", c"stdout", c"stderr"];
+                let stdionodes: [&[u8]; 3] = [b"stdin", b"stdout", b"stderr"];
                 for (fd_num, node) in stdionodes.iter().enumerate() {
-                    let target = xasprintf(&format!("/proc/self/fd/{fd_num}"));
-                    let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
-                    if let Err(e) = symlink(target.as_c_str(), node_dest.as_c_str()) {
+                    let target = PathBuf::from(format!("/proc/self/fd/{fd_num}"));
+                    let node_dest = path_child(dest, node);
+                    if let Err(e) = symlink(&target, &node_dest) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create symlink {}/{}",
-                            op_dest.as_ref().unwrap().to_string_lossy(),
-                            node.to_string_lossy()
+                            op_dest.as_ref().unwrap().display(),
+                            String::from_utf8_lossy(node)
                         ));
                     }
                 }
 
                 // /dev/fd and /dev/core - legacy, but both nspawn and docker do these
                 {
-                    let dev_fd = strconcat(Some(dest), Some(c"/fd"));
-                    if let Err(e) = symlink(c"/proc/self/fd", dev_fd.as_c_str()) {
+                    let dev_fd = path_append(dest, b"/fd");
+                    if let Err(e) = symlink(Path::new("/proc/self/fd"), &dev_fd) {
                         set_errno_from(e);
-                        die_with_error(&format!(
-                            "Can't create symlink {}",
-                            dev_fd.to_string_lossy()
-                        ));
+                        die_with_error(&format!("Can't create symlink {}", dev_fd.display()));
                     }
                 }
                 {
-                    let dev_core = strconcat(Some(dest), Some(c"/core"));
-                    if let Err(e) = symlink(c"/proc/kcore", dev_core.as_c_str()) {
+                    let dev_core = path_append(dest, b"/core");
+                    if let Err(e) = symlink(Path::new("/proc/kcore"), &dev_core) {
                         set_errno_from(e);
-                        die_with_error(&format!(
-                            "Can't create symlink {}",
-                            dev_core.to_string_lossy()
-                        ));
+                        die_with_error(&format!("Can't create symlink {}", dev_core.display()));
                     }
                 }
 
                 {
-                    let pts = strconcat(Some(dest), Some(c"/pts"));
-                    let ptmx = strconcat(Some(dest), Some(c"/ptmx"));
-                    let shm = strconcat(Some(dest), Some(c"/shm"));
+                    let pts = path_append(dest, b"/pts");
+                    let ptmx = path_append(dest, b"/ptmx");
+                    let shm = path_append(dest, b"/shm");
 
-                    if let Err(e) = mkdir(shm.as_c_str(), Mode::from_bits_retain(0o755)) {
+                    if let Err(e) = mkdir(&shm, Mode::from_bits_retain(0o755)) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/shm",
-                            op_dest.as_ref().unwrap().to_string_lossy()
+                            op_dest.as_ref().unwrap().display()
                         ));
                     }
 
-                    if let Err(e) = mkdir(pts.as_c_str(), Mode::from_bits_retain(0o755)) {
+                    if let Err(e) = mkdir(&pts, Mode::from_bits_retain(0o755)) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/devpts",
-                            op_dest.as_ref().unwrap().to_string_lossy()
+                            op_dest.as_ref().unwrap().display()
                         ));
                     }
 
                     if let Err(e) = mount(
                         c"devpts",
-                        pts.as_c_str(),
+                        &pts,
                         c"devpts",
                         MountFlags::NOSUID | MountFlags::NOEXEC,
                         Some(c"newinstance,ptmxmode=0666,mode=620"),
                     ) {
                         set_errno_from(e);
-                        die_with_mount_error(&format!(
-                            "Can't mount devpts on {}",
-                            pts.to_string_lossy()
-                        ));
+                        die_with_mount_error(&format!("Can't mount devpts on {}", pts.display()));
                     }
 
-                    if let Err(e) = symlink(c"pts/ptmx", ptmx.as_c_str()) {
+                    if let Err(e) = symlink(Path::new("pts/ptmx"), &ptmx) {
                         set_errno_from(e);
                         die_with_error(&format!(
                             "Can't make symlink at {}/ptmx",
-                            op_dest.as_ref().unwrap().to_string_lossy()
+                            op_dest.as_ref().unwrap().display()
                         ));
                     }
                 }
@@ -1634,15 +1613,15 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let host_tty_dev = st
                     .host_tty_dev
                     .as_deref()
-                    .filter(|tty| !tty.to_bytes().is_empty());
+                    .filter(|tty| !path_bytes(tty).is_empty());
                 if let Some(host_tty_dev) = host_tty_dev {
-                    let src_tty_dev = strconcat(Some(c"/oldroot"), Some(host_tty_dev));
-                    let dest_console = strconcat(Some(dest), Some(c"/console"));
+                    let src_tty_dev = path_append(Path::new("/oldroot"), path_bytes(host_tty_dev));
+                    let dest_console = path_append(dest, b"/console");
 
                     if create_file(&dest_console, 0o444, None) != 0 {
                         die_with_error(&format!(
                             "creating {}/console",
-                            op_dest.as_ref().unwrap().to_string_lossy()
+                            op_dest.as_ref().unwrap().display()
                         ));
                     }
 
@@ -1658,7 +1637,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
@@ -1670,22 +1649,19 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, 0o755) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
                 if let Err(e) = mount(
                     c"mqueue",
-                    dest.as_c_str(),
+                    dest,
                     c"mqueue",
                     MountFlags::empty(),
                     None::<&CStr>,
                 ) {
                     set_errno_from(e);
-                    die_with_mount_error(&format!(
-                        "Can't mount mqueue on {}",
-                        dest.to_string_lossy()
-                    ));
+                    die_with_mount_error(&format!("Can't mount mqueue on {}", dest.display()));
                 }
             }
 
@@ -1697,7 +1673,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if ensure_dir(dest, st.ops[i].perms as libc::mode_t) != 0 {
                     die_with_error(&format!(
                         "Can't mkdir {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
             }
@@ -1710,13 +1686,12 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                if let Err(e) = chmod(d.as_c_str(), Mode::from_bits_retain(st.ops[i].perms as u32))
-                {
+                if let Err(e) = chmod(&d, Mode::from_bits_retain(st.ops[i].perms as u32)) {
                     set_errno_from(e);
                     die_with_error(&format!(
                         "Can't chmod {} {}",
                         octal_hash(st.ops[i].perms as u32),
-                        op_dest.to_string_lossy()
+                        op_dest.display()
                     ));
                 }
             }
@@ -1726,20 +1701,21 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                // SAFETY: `dest` is a NUL-terminated path we own.
+                // SAFETY: `dest_c` is a NUL-terminated local holding the path.
+                let dest_c = path_to_cstring(dest);
                 let dest_fd =
-                    unsafe { libc::creat(dest.as_ptr(), st.ops[i].perms as libc::mode_t) };
+                    unsafe { libc::creat(dest_c.as_ptr(), st.ops[i].perms as libc::mode_t) };
                 if dest_fd == -1 {
                     die_with_error(&format!(
                         "Can't create file {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
                 if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
                     die_with_error(&format!(
                         "Can't write data to file {}",
-                        op_dest.as_ref().unwrap().to_string_lossy()
+                        op_dest.as_ref().unwrap().display()
                     ));
                 }
 
@@ -1761,10 +1737,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 // NUL-terminated template in place.
                 let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char) };
                 if dest_fd == -1 {
-                    die_with_error(&format!(
-                        "Can't create tmpfile for {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't create tmpfile for {}", op_dest.display()));
                 }
 
                 // SAFETY: dest_fd was just opened by mkstemp().
@@ -1772,15 +1745,12 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     die_with_error(&format!(
                         "Can't set mode {} on file to be used for {}",
                         octal_hash(st.ops[i].perms as u32),
-                        op_dest.to_string_lossy()
+                        op_dest.display()
                     ));
                 }
 
                 if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
-                    die_with_error(&format!(
-                        "Can't write data to file {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't write data to file {}", op_dest.display()));
                 }
 
                 // SAFETY: both descriptors are owned here and not used again.
@@ -1789,13 +1759,11 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 unsafe { libc::close(dest_fd) };
 
                 if ensure_file(dest, 0o444) != 0 {
-                    die_with_error(&format!(
-                        "Can't create file at {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't create file at {}", op_dest.display()));
                 }
 
-                let tempfile = CStr::from_bytes_until_nul(&tempfile).unwrap();
+                // mkstemp() left the generated name in the template buffer.
+                let tempfile = cstr_to_path(CStr::from_bytes_until_nul(&tempfile).unwrap());
                 setup_op_bind_mount(
                     st,
                     if st.ops[i].kind == MakeRoBindFile {
@@ -1816,7 +1784,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let op_source = op_source.as_ref().unwrap();
                 let op_dest = op_dest.as_ref().unwrap();
                 let dest = dest.as_ref().unwrap();
-                if let Err(e) = symlink(op_source.as_c_str(), dest.as_c_str()) {
+                if let Err(e) = symlink(op_source, dest) {
                     set_errno_from(e);
                     if errno() == libc::EEXIST {
                         let existing = readlink_malloc(dest);
@@ -1825,33 +1793,33 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                                 if errno() == libc::EINVAL {
                                     die(&format!(
                                         "Can't make symlink at {}: destination exists and is not a symlink",
-                                        op_dest.to_string_lossy()
+                                        op_dest.display()
                                     ));
                                 } else {
                                     die_with_error(&format!(
                                         "Can't make symlink at {}: destination exists, and cannot read symlink target",
-                                        op_dest.to_string_lossy()
+                                        op_dest.display()
                                     ));
                                 }
                             }
                             Some(e) => e,
                         };
 
-                        if existing.as_bytes() == op_source.to_bytes() {
+                        // A byte comparison: Path's own PartialEq compares
+                        // components, which would also match paths that merely
+                        // differ in their separators.
+                        if path_bytes(&existing) == path_bytes(op_source) {
                             i += 1;
                             continue;
                         }
 
                         die(&format!(
                             "Can't make symlink at {}: existing destination is {}",
-                            op_dest.to_string_lossy(),
-                            existing.to_string_lossy()
+                            op_dest.display(),
+                            existing.display()
                         ));
                     }
-                    die_with_error(&format!(
-                        "Can't make symlink at {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't make symlink at {}", op_dest.display()));
                 }
             }
 
@@ -1860,12 +1828,9 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let Some(op_dest) = op_dest.as_ref() else {
                     die("Hostname argument is NULL");
                 };
-                if let Err(e) = rustix::system::sethostname(op_dest.to_bytes()) {
+                if let Err(e) = rustix::system::sethostname(path_bytes(op_dest)) {
                     set_errno_from(e);
-                    die_with_error(&format!(
-                        "Can't set hostname to {}",
-                        op_dest.to_string_lossy()
-                    ));
+                    die_with_error(&format!("Can't set hostname to {}", op_dest.display()));
                 }
             }
 
@@ -1899,21 +1864,20 @@ fn resolve_symlinks_in_ops(st: &mut State) {
         match st.ops[i].kind {
             RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
                 let old_source = st.ops[i].source.clone().unwrap();
+                let old_source_c = path_to_cstring(&old_source);
                 // SAFETY: realpath() reads the NUL-terminated path we own and
                 // returns either NULL or a malloc'd string we copy and free.
-                let resolved = unsafe { libc::realpath(old_source.as_ptr(), ptr::null_mut()) };
+                let resolved = unsafe { libc::realpath(old_source_c.as_ptr(), ptr::null_mut()) };
                 if resolved.is_null() {
                     // On failure C left op->source as it was.
                     if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
                         && errno() == libc::ENOENT)
                     {
-                        die_with_error(&format!(
-                            "Can't find source path {}",
-                            old_source.to_string_lossy()
-                        ));
+                        die_with_error(&format!("Can't find source path {}", old_source.display()));
                     }
                 } else {
-                    let source = unsafe { CStr::from_ptr(resolved) }.to_owned();
+                    let source =
+                        path_from_vec(unsafe { CStr::from_ptr(resolved) }.to_bytes().to_vec());
                     unsafe { libc::free(resolved as *mut c_void) };
                     st.ops[i].source = Some(source);
                 }
@@ -1940,7 +1904,7 @@ fn warn_only_last_option(name: &str) {
     warn(&format!("Only the last {name} option will take effect"));
 }
 
-fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<CString>) {
+fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<PathBuf>) {
     // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount
     // ops. The C code read the preceding --overlay-src values by walking argv
     // backwards (nearest first); here they were pushed to `pending` in the order
@@ -2356,7 +2320,12 @@ fn expand_args(
 // exact ordering-sensitive diagnostics) of the corresponding branch of the C
 // parser. `vals` holds the option's values as owned CStrings; `pending` carries
 // the not-yet-consumed --overlay-src sources.
-fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<CString>) {
+fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) {
+    // An option value that names a path. The value was built by
+    // CString::new() when the arguments were collected, so a path with an
+    // interior NUL has already been rejected there, as in C.
+    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+
     match name {
         "level-prefix" => {
             BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
@@ -2398,32 +2367,32 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             if st.opt_chdir_path.is_some() {
                 warn_only_last_option("--chdir");
             }
-            st.opt_chdir_path = Some(vals[0].clone());
+            st.opt_chdir_path = Some(path(0));
         }
         "remount-ro" => {
             let op = setup_op_new(st, RemountRoNoRecursive);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
         }
         "bind" | "bind-try" => {
             let op = setup_op_new(st, BindMount);
-            st.ops[op].source = Some(vals[0].clone());
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].source = Some(path(0));
+            st.ops[op].dest = Some(path(1));
             if name == "bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
         }
         "ro-bind" | "ro-bind-try" => {
             let op = setup_op_new(st, RoBindMount);
-            st.ops[op].source = Some(vals[0].clone());
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].source = Some(path(0));
+            st.ops[op].dest = Some(path(1));
             if name == "ro-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
         }
         "dev-bind" | "dev-bind-try" => {
             let op = setup_op_new(st, DevBindMount);
-            st.ops[op].source = Some(vals[0].clone());
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].source = Some(path(0));
+            st.ops[op].dest = Some(path(1));
             if name == "dev-bind-try" {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
@@ -2435,23 +2404,23 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             } else {
                 setup_op_new(st, BindMount)
             };
-            st.ops[op].source = Some(xasprintf(&format!("/proc/self/fd/{src_fd}")));
+            st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
             st.ops[op].fd = src_fd;
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].dest = Some(path(1));
         }
         "overlay-src" => {
             st.next_overlay_src_count += 1;
-            pending.push(vals[0].clone());
+            pending.push(path(0));
         }
         "overlay" => {
             if st.next_overlay_src_count < 1 {
                 die("--overlay requires at least one --overlay-src");
             }
             let op = setup_op_new(st, OverlayMount);
-            st.ops[op].source = Some(vals[0].clone());
+            st.ops[op].source = Some(path(0));
             let workdir_op = setup_op_new(st, OverlaySrc);
-            st.ops[workdir_op].source = Some(vals[1].clone());
-            st.ops[op].dest = Some(vals[2].clone());
+            st.ops[workdir_op].source = Some(path(1));
+            st.ops[op].dest = Some(path(2));
             make_setup_overlay_src_ops(st, pending);
         }
         "tmp-overlay" => {
@@ -2459,7 +2428,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                 die("--tmp-overlay requires at least one --overlay-src");
             }
             let op = setup_op_new(st, TmpOverlayMount);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
             make_setup_overlay_src_ops(st, pending);
             st.opt_tmp_overlay_count += 1;
         }
@@ -2468,12 +2437,12 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                 die("--ro-overlay requires at least two --overlay-src");
             }
             let op = setup_op_new(st, RoOverlayMount);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
             make_setup_overlay_src_ops(st, pending);
         }
         "proc" => {
             let op = setup_op_new(st, MountProc);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
         }
         "exec-label" => {
             if st.opt_exec_label.is_some() {
@@ -2494,12 +2463,12 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
         }
         "dev" => {
             let op = setup_op_new(st, MountDev);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
             st.opt_needs_devpts = true;
         }
         "tmpfs" => {
             let op = setup_op_new(st, MountTmpfs);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
 
             // We historically hard-coded the mode of a tmpfs as 0755.
             if st.next_perms >= 0 {
@@ -2515,11 +2484,11 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
         }
         "mqueue" => {
             let op = setup_op_new(st, MountMqueue);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
         }
         "dir" => {
             let op = setup_op_new(st, MakeDir);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
 
             // We historically hard-coded the mode of a --dir as 0755.
             if st.next_perms >= 0 {
@@ -2533,7 +2502,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].dest = Some(path(1));
 
             // We historically hard-coded the mode of a --file as 0666.
             if st.next_perms >= 0 {
@@ -2547,7 +2516,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].dest = Some(path(1));
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
             if st.next_perms >= 0 {
@@ -2561,7 +2530,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeRoBindFile);
             st.ops[op].fd = file_fd;
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].dest = Some(path(1));
 
             if st.next_perms >= 0 {
                 st.ops[op].perms = st.next_perms;
@@ -2572,11 +2541,11 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
         }
         "symlink" => {
             let op = setup_op_new(st, MakeSymlink);
-            st.ops[op].source = Some(vals[0].clone());
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].source = Some(path(0));
+            st.ops[op].dest = Some(path(1));
         }
         "lock-file" => {
-            lock_file_new(st, vals[0].clone());
+            lock_file_new(st, path(0));
         }
         "sync-fd" => {
             if st.opt_sync_fd != -1 {
@@ -2677,7 +2646,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                 warn_only_last_option("--hostname");
             }
             let op = setup_op_new(st, SetHostname);
-            st.ops[op].dest = Some(vals[0].clone());
+            st.ops[op].dest = Some(path(0));
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.opt_sandbox_hostname = Some(vals[0].clone());
         }
@@ -2757,7 +2726,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.ops[op].perms = perms as c_int;
-            st.ops[op].dest = Some(vals[1].clone());
+            st.ops[op].dest = Some(path(1));
         }
         _ => unreachable!("unhandled option {name}"),
     }
@@ -2822,7 +2791,7 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
 
     events.sort_by_key(|e| e.idx);
 
-    let mut pending_overlay_src: Vec<CString> = Vec::new();
+    let mut pending_overlay_src: Vec<PathBuf> = Vec::new();
 
     for ev in &events {
         process_option(st, ev.name, &ev.vals, &mut pending_overlay_src);
@@ -2903,7 +2872,7 @@ fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
 }
 
 fn read_overflowids(st: &mut State) {
-    let uid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowuid");
+    let uid_data = load_file_at(libc::AT_FDCWD, Path::new("/proc/sys/kernel/overflowuid"));
     let uid_data = match uid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
@@ -2916,7 +2885,7 @@ fn read_overflowids(st: &mut State) {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
 
-    let gid_data = load_file_at(libc::AT_FDCWD, c"/proc/sys/kernel/overflowgid");
+    let gid_data = load_file_at(libc::AT_FDCWD, Path::new("/proc/sys/kernel/overflowgid"));
     let gid_data = match gid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
@@ -2930,13 +2899,14 @@ fn read_overflowids(st: &mut State) {
 }
 
 fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
-    let dir = xasprintf(&format!("{pid}/ns"));
-    // SAFETY: st.proc_fd is the process's own /proc handle and `dir` is a
+    let dir = PathBuf::from(format!("{pid}/ns"));
+    // SAFETY: st.proc_fd is the process's own /proc handle and `dir_c` is a
     // NUL-terminated local.
-    let ns_fd = tfr_int(|| unsafe { libc::openat(st.proc_fd, dir.as_ptr(), libc::O_PATH) });
+    let dir_c = path_to_cstring(&dir);
+    let ns_fd = tfr_int(|| unsafe { libc::openat(st.proc_fd, dir_c.as_ptr(), libc::O_PATH) });
 
     if ns_fd < 0 {
-        die_with_error(&format!("open /proc/{}/ns failed", dir.to_string_lossy()));
+        die_with_error(&format!("open /proc/{}/ns failed", dir.display()));
     }
 
     for idx in 0..st.ns_infos.len() {
@@ -3035,7 +3005,7 @@ pub fn run(argv: &[CString]) -> c_int {
     // The initial code runs with high permissions, so take lots of care.
     read_overflowids(st);
 
-    st.argv0 = argv.first().cloned();
+    st.argv0 = argv.first().map(|a| cstr_to_path(a).to_owned());
 
     // SAFETY: ttyname() returns a pointer to a static buffer (or NULL); it is
     // copied out before anything else can overwrite it.
@@ -3043,7 +3013,7 @@ pub fn run(argv: &[CString]) -> c_int {
         if libc::isatty(1) != 0 {
             let tty = libc::ttyname(1);
             if !tty.is_null() {
-                st.host_tty_dev = Some(CStr::from_ptr(tty).to_owned());
+                st.host_tty_dev = Some(cstr_to_path(CStr::from_ptr(tty)).to_owned());
             }
         }
     }
@@ -3090,14 +3060,14 @@ pub fn run(argv: &[CString]) -> c_int {
         st.opt_unshare_user = true;
     }
 
-    if st.opt_unshare_user_try && stat(c"/proc/self/ns/user").is_ok() {
+    if st.opt_unshare_user_try && stat(Path::new("/proc/self/ns/user")).is_ok() {
         let mut disabled = false;
 
         // RHEL7 has a kernel module parameter that lets you enable user ns
-        if stat(c"/sys/module/user_namespace/parameters/enable").is_ok() {
+        if stat(Path::new("/sys/module/user_namespace/parameters/enable")).is_ok() {
             let enable = load_file_at(
                 libc::AT_FDCWD,
-                c"/sys/module/user_namespace/parameters/enable",
+                Path::new("/sys/module/user_namespace/parameters/enable"),
             );
             if let Some(enable) = enable {
                 if enable.first() == Some(&b'N') {
@@ -3107,8 +3077,11 @@ pub fn run(argv: &[CString]) -> c_int {
         }
 
         // Check for max_user_namespaces
-        if stat(c"/proc/sys/user/max_user_namespaces").is_ok() {
-            let max_user_ns = load_file_at(libc::AT_FDCWD, c"/proc/sys/user/max_user_namespaces");
+        if stat(Path::new("/proc/sys/user/max_user_namespaces")).is_ok() {
+            let max_user_ns = load_file_at(
+                libc::AT_FDCWD,
+                Path::new("/proc/sys/user/max_user_namespaces"),
+            );
             if let Some(max_user_ns) = max_user_ns {
                 // C compares the NUL-terminated string to "0\n".
                 if CStr::from_bytes_until_nul(&max_user_ns)
@@ -3164,7 +3137,7 @@ pub fn run(argv: &[CString]) -> c_int {
     }
 
     // We need *some* mountpoint where we can mount the root tmpfs.
-    let base_path: &CStr = c"/tmp";
+    let base_path: &Path = Path::new("/tmp");
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
         // SAFETY: eventfd() takes no pointers.
@@ -3194,7 +3167,7 @@ pub fn run(argv: &[CString]) -> c_int {
         clone_flags |= libc::CLONE_NEWUTS;
     }
     if st.opt_unshare_cgroup {
-        if let Err(e) = stat(c"/proc/self/ns/cgroup") {
+        if let Err(e) = stat(Path::new("/proc/self/ns/cgroup")) {
             if e == Errno::NOENT {
                 die("Cannot create new cgroup namespace because the kernel does not support it");
             } else {
@@ -3205,7 +3178,7 @@ pub fn run(argv: &[CString]) -> c_int {
         clone_flags |= libc::CLONE_NEWCGROUP;
     }
     if st.opt_unshare_cgroup_try {
-        st.opt_unshare_cgroup = stat(c"/proc/self/ns/cgroup").is_ok();
+        st.opt_unshare_cgroup = stat(Path::new("/proc/self/ns/cgroup")).is_ok();
         if st.opt_unshare_cgroup {
             clone_flags |= libc::CLONE_NEWCGROUP;
         }
@@ -3447,7 +3420,7 @@ pub fn run(argv: &[CString]) -> c_int {
     // Mark everything as slave, so that we still receive mounts from the real
     // root, but don't propagate mounts to the real root.
     if let Err(e) = mount_change(
-        c"/",
+        Path::new("/"),
         MountPropagationFlags::SILENT
             | MountPropagationFlags::DOWNSTREAM
             | MountPropagationFlags::REC,
@@ -3474,9 +3447,7 @@ pub fn run(argv: &[CString]) -> c_int {
     // symlink was reported by its symlinked path; getcwd() always reports the
     // resolved one. Only the chdir target inside the sandbox differs, and the
     // resolved path is the one the mounts were set up against.)
-    let old_cwd: Option<CString> = std::env::current_dir()
-        .ok()
-        .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
+    let old_cwd: Option<PathBuf> = std::env::current_dir().ok();
 
     // Chdir to the new root tmpfs mount.
     if let Err(e) = rustix::process::chdir(base_path) {
@@ -3485,7 +3456,7 @@ pub fn run(argv: &[CString]) -> c_int {
     }
 
     // Create $base_path/newroot and $base_path/oldroot.
-    if let Err(e) = mkdir(c"newroot", Mode::from_bits_retain(0o755)) {
+    if let Err(e) = mkdir(Path::new("newroot"), Mode::from_bits_retain(0o755)) {
         set_errno_from(e);
         die_with_error("Creating newroot failed");
     }
@@ -3510,20 +3481,20 @@ pub fn run(argv: &[CString]) -> c_int {
         die_with_mount_error("setting up newroot bind");
     }
 
-    if let Err(e) = mkdir(c"oldroot", Mode::from_bits_retain(0o755)) {
+    if let Err(e) = mkdir(Path::new("oldroot"), Mode::from_bits_retain(0o755)) {
         set_errno_from(e);
         die_with_error("Creating oldroot failed");
     }
 
     i = 0;
     while i < st.opt_tmp_overlay_count {
-        let dirname = xasprintf(&format!("tmp-overlay-upper-{i}"));
-        if let Err(e) = mkdir(dirname.as_c_str(), Mode::from_bits_retain(0o755)) {
+        let dirname = PathBuf::from(format!("tmp-overlay-upper-{i}"));
+        if let Err(e) = mkdir(&dirname, Mode::from_bits_retain(0o755)) {
             set_errno_from(e);
             die_with_error("Creating --tmp-overlay upperdir failed");
         }
-        let dirname = xasprintf(&format!("tmp-overlay-work-{i}"));
-        if let Err(e) = mkdir(dirname.as_c_str(), Mode::from_bits_retain(0o755)) {
+        let dirname = PathBuf::from(format!("tmp-overlay-work-{i}"));
+        if let Err(e) = mkdir(&dirname, Mode::from_bits_retain(0o755)) {
             set_errno_from(e);
             die_with_error("Creating --tmp-overlay workdir failed");
         }
@@ -3531,11 +3502,11 @@ pub fn run(argv: &[CString]) -> c_int {
     }
 
     // SAFETY: both paths are NUL-terminated and name directories that exist.
-    if unsafe { pivot_root(base_path, c"oldroot") } != 0 {
+    if unsafe { pivot_root(base_path, Path::new("oldroot")) } != 0 {
         die_with_error("pivot_root");
     }
 
-    if let Err(e) = rustix::process::chdir(c"/") {
+    if let Err(e) = rustix::process::chdir(Path::new("/")) {
         set_errno_from(e);
         die_with_error("chdir / (base path)");
     }
@@ -3550,14 +3521,14 @@ pub fn run(argv: &[CString]) -> c_int {
     // the source argument, so rustix's mount_change() (which passes NULL source)
     // is exactly equivalent; the SILENT | REC | PRIVATE flag word is preserved.
     if let Err(e) = mount_change(
-        c"oldroot",
+        Path::new("oldroot"),
         MountPropagationFlags::SILENT | MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
     ) {
         set_errno_from(e);
         die_with_mount_error("Failed to make old root rprivate");
     }
 
-    if let Err(e) = unmount(c"oldroot", UnmountFlags::DETACH) {
+    if let Err(e) = unmount(Path::new("oldroot"), UnmountFlags::DETACH) {
         set_errno_from(e);
         die_with_error("unmount old root");
     }
@@ -3570,14 +3541,14 @@ pub fn run(argv: &[CString]) -> c_int {
         if oldrootfd < 0 {
             die_with_error("can't open /");
         }
-        if let Err(e) = rustix::process::chdir(c"/newroot") {
+        if let Err(e) = rustix::process::chdir(Path::new("/newroot")) {
             set_errno_from(e);
             die_with_error("chdir /newroot");
         }
         // put_old may be the same directory as new_root; the kernel only checks
         // that old_root is accessible from new_root.
         // SAFETY: both paths are NUL-terminated literals.
-        if unsafe { pivot_root(c".", c".") } != 0 {
+        if unsafe { pivot_root(Path::new("."), Path::new(".")) } != 0 {
             die_with_error("pivot_root(/newroot)");
         }
         // SAFETY: oldrootfd was opened just above and is still open.
@@ -3585,11 +3556,11 @@ pub fn run(argv: &[CString]) -> c_int {
             set_errno_from(e);
             die_with_error("fchdir to oldroot");
         }
-        if let Err(e) = unmount(c".", UnmountFlags::DETACH) {
+        if let Err(e) = unmount(Path::new("."), UnmountFlags::DETACH) {
             set_errno_from(e);
             die_with_error("umount old root");
         }
-        if let Err(e) = rustix::process::chdir(c"/") {
+        if let Err(e) = rustix::process::chdir(Path::new("/")) {
             set_errno_from(e);
             die_with_error("chdir /");
         }
@@ -3690,11 +3661,11 @@ pub fn run(argv: &[CString]) -> c_int {
     // SAFETY: umask() takes no pointers.
     unsafe { libc::umask(old_umask) };
 
-    let mut new_cwd: CString = c"/".to_owned();
+    let mut new_cwd: PathBuf = PathBuf::from("/");
     if let Some(chdir_path) = &st.opt_chdir_path {
-        if let Err(e) = rustix::process::chdir(chdir_path.as_c_str()) {
+        if let Err(e) = rustix::process::chdir(chdir_path) {
             set_errno_from(e);
-            die_with_error(&format!("Can't chdir to {}", chdir_path.to_string_lossy()));
+            die_with_error(&format!("Can't chdir to {}", chdir_path.display()));
         }
         new_cwd = chdir_path.clone();
     } else if old_cwd
@@ -3710,14 +3681,15 @@ pub fn run(argv: &[CString]) -> c_int {
         unsafe {
             let home = libc::getenv(c"HOME".as_ptr());
             if !home.is_null() {
-                let home = CStr::from_ptr(home).to_owned();
-                if rustix::process::chdir(home.as_c_str()).is_ok() {
+                let home = cstr_to_path(CStr::from_ptr(home)).to_owned();
+                if rustix::process::chdir(&home).is_ok() {
                     new_cwd = home;
                 }
             }
         }
     }
-    utils::xsetenv(c"PWD", &new_cwd, 1);
+    // PWD is an environment variable, so it goes to setenv() as C bytes.
+    utils::xsetenv(c"PWD", &path_to_cstring(&new_cwd), 1);
 
     // SAFETY: setsid() takes no pointers.
     if st.opt_new_session && unsafe { libc::setsid() } == -1 {

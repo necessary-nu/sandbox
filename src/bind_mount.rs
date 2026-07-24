@@ -1,14 +1,15 @@
 // Port of bind-mount.c: /proc/self/mountinfo parsing and recursive bind-mount
 // application. Syscalls go through `rustix` (and, for `realpath`, `std::fs`)
-// so the control flow needs no raw pointers; C `char *` values map to
-// `&CStr` / `CString`. The C code walks
+// so the control flow needs no raw pointers; paths are `&Path` / `PathBuf`,
+// which `rustix` accepts directly, and the remaining C `char *` values (the
+// mount option strings) map to `&CStr` / `CString`. The C code walks
 // the mountinfo buffer and builds a tree of `MountInfoLine` nodes via
 // `first_child` / `next_sibling` pointers; the tree is ported using indices
 // into an owned `Vec<MountInfoLine>` (the buffer is allocated once and never
 // resized, so index handles reproduce the C pointer graph faithfully).
 
-use std::ffi::{c_int, c_uint, c_ulong, CStr, CString, OsStr};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::ffi::{c_int, c_uint, c_ulong, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
 
@@ -19,7 +20,8 @@ use rustix::mount::{mount, MountFlags};
 
 use crate::utils::{
     die, die_with_error, get_oldroot_path, has_path_prefix, load_file_at, mount_strerror,
-    path_equal, readlink_malloc, warn, xasprintf, xstrdup, BWRAP_LEVEL_PREFIX,
+    path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf, xstrdup,
+    BWRAP_LEVEL_PREFIX,
 };
 
 fn errno() -> c_int {
@@ -199,7 +201,7 @@ fn decode_mountoptions(options: &CStr) -> c_ulong {
 }
 
 struct MountInfo {
-    mountpoint: Option<CString>,
+    mountpoint: Option<PathBuf>,
     options: c_ulong,
 }
 
@@ -209,7 +211,7 @@ type MountTab = Vec<MountInfo>;
 
 fn mount_tab_free(tab: MountTab) {
     // A MountTab owns its MountInfo entries (each with an owned mountpoint
-    // CString); dropping the Vec frees them, matching the C free() loop.
+    // PathBuf); dropping the Vec frees them, matching the C free() loop.
     drop(tab);
 }
 
@@ -222,7 +224,7 @@ fn cleanup_mount_tabp(p: Option<MountTab>) {
 }
 
 struct MountInfoLine {
-    mountpoint: CString,
+    mountpoint: PathBuf,
     options: CString,
     covered: bool,
     id: c_int,
@@ -272,7 +274,7 @@ fn collect_mounts(info: &mut MountTab, lines: &[MountInfoLine], line: usize) {
     // caller checks the final length against count_mounts().
     if !lines[line].covered {
         info.push(MountInfo {
-            mountpoint: Some(xstrdup(&lines[line].mountpoint)),
+            mountpoint: Some(lines[line].mountpoint.clone()),
             options: decode_mountoptions(&lines[line].options),
         });
     }
@@ -392,16 +394,26 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, us
     (rc, id, parent_id, consumed)
 }
 
-fn extract_cstring(data: &[u8], start: usize) -> CString {
+// The NUL-terminated bytes starting at `start` (the C string the buffer holds
+// at that offset), as a byte range.
+fn extract_bytes(data: &[u8], start: usize) -> &[u8] {
     let mut e = start;
     while e < data.len() && data[e] != 0 {
         e += 1;
     }
-    CString::new(&data[start..e]).unwrap()
+    &data[start..e]
 }
 
-fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
-    let mut mountinfo = match load_file_at(proc_fd, c"self/mountinfo") {
+fn extract_cstring(data: &[u8], start: usize) -> CString {
+    CString::new(extract_bytes(data, start)).unwrap()
+}
+
+fn extract_path(data: &[u8], start: usize) -> PathBuf {
+    path_from_bytes(extract_bytes(data, start)).to_owned()
+}
+
+fn parse_mountinfo(proc_fd: c_int, root_mount: &Path) -> MountTab {
+    let mut mountinfo = match load_file_at(proc_fd, Path::new("self/mountinfo")) {
         Some(m) => m,
         None => die_with_error("Can't open /proc/self/mountinfo"),
     };
@@ -446,7 +458,7 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
 
         mountinfo[mountpoint_end] = 0;
         let mp_start = unescape_inline(&mut mountinfo, mountpoint);
-        let mp = extract_cstring(&mountinfo, mp_start);
+        let mp = extract_path(&mountinfo, mp_start);
 
         mountinfo[options_end] = 0;
         let opt = extract_cstring(&mountinfo, options);
@@ -504,7 +516,10 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
             Some(p) => p,
         };
 
-        if lines[parent].mountpoint == lines[this].mountpoint {
+        // A byte comparison, as the C strcmp() was: Path's own PartialEq
+        // compares components, which would also match two mountpoints that
+        // merely differ in their separators.
+        if path_bytes(&lines[parent].mountpoint) == path_bytes(&lines[this].mountpoint) {
             lines[parent].covered = true;
         }
 
@@ -559,10 +574,10 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &CStr) -> MountTab {
 
 pub fn bind_mount(
     proc_fd: c_int,
-    src: Option<&CStr>,
-    dest: &CStr,
+    src: Option<&Path>,
+    dest: &Path,
     options: BindOptions,
-    mut failing_path: Option<&mut Option<CString>>,
+    mut failing_path: Option<&mut Option<PathBuf>>,
 ) -> BindMountResult {
     let readonly = options.contains(BindOptions::READONLY);
     let devices = options.contains(BindOptions::DEVICES);
@@ -589,11 +604,8 @@ pub fn bind_mount(
     // `std::fs::canonicalize` is a safe wrapper around exactly this C call —
     // `realpath (path, NULL)` followed by `free` — so symlink resolution and
     // the error cases are identical, and the malloc'd buffer is owned for us.
-    // Neither string conversion can fail: `dest` is a `&CStr` and so has no
-    // interior NUL, and the resolved path comes straight back out of a C
-    // string.
-    let resolved_dest = match std::fs::canonicalize(OsStr::from_bytes(dest.to_bytes())) {
-        Ok(p) => CString::new(p.into_os_string().into_vec()).unwrap(),
+    let resolved_dest = match std::fs::canonicalize(dest) {
+        Ok(p) => p,
         Err(e) => {
             // The caller reports realpath()'s errno; re-assert it here rather
             // than relying on it surviving unobserved inside std.
@@ -634,7 +646,7 @@ pub fn bind_mount(
     // instead of the provided @root_mount, so that we can compare the mountinfo
     // entries with the same case combination that the kernel is expected to
     // use.
-    let dest_proc = xasprintf(&format!("/proc/self/fd/{dest_fd}"));
+    let dest_proc = PathBuf::from(format!("/proc/self/fd/{dest_fd}"));
     let oldroot_dest_proc = get_oldroot_path(&dest_proc);
     let kernel_case_combination = match readlink_malloc(&oldroot_dest_proc) {
         Some(k) => k,
@@ -706,7 +718,7 @@ pub fn bind_mount(
                         if options.contains(BindOptions::FAIL_OPEN) {
                             warn(&format!(
                                 "Can't remount {} submount ({}), ignoring error",
-                                mp.to_string_lossy(),
+                                mp.display(),
                                 strerror(saved)
                             ));
                             i += 1;
@@ -714,7 +726,7 @@ pub fn bind_mount(
                         }
 
                         if let Some(fp) = failing_path.as_deref_mut() {
-                            *fp = Some(xstrdup(mp));
+                            *fp = Some(mp.to_owned());
                         }
 
                         return ErrorRemountSubmount;
@@ -733,14 +745,14 @@ pub fn bind_mount(
 /// it would make sense to print strerror(saved_errno).
 pub fn bind_mount_result_to_string(
     res: BindMountResult,
-    failing_path: Option<&CStr>,
+    failing_path: Option<&Path>,
     want_errno_p: Option<&mut bool>,
 ) -> CString {
     let mut want_errno = true;
 
     // glibc's printf renders a NULL "%s" argument as "(null)".
     let fp = failing_path
-        .map(|c| c.to_string_lossy().into_owned())
+        .map(|p| p.display().to_string())
         .unwrap_or_else(|| "(null)".to_string());
 
     let string: CString = match res {
@@ -784,7 +796,7 @@ pub fn bind_mount_result_to_string(
 pub fn die_with_bind_result(
     res: BindMountResult,
     saved_errno: c_int,
-    failing_path: Option<&CStr>,
+    failing_path: Option<&Path>,
     message: &str,
 ) -> ! {
     let mut out = String::new();
@@ -940,8 +952,8 @@ mod tests {
 
     #[test]
     fn test_bind_mount_result_to_string() {
-        let fp = CString::new("/some/path").unwrap();
-        let s = |res, path: Option<&CStr>| {
+        let fp = PathBuf::from("/some/path");
+        let s = |res, path: Option<&Path>| {
             bind_mount_result_to_string(res, path, None)
                 .to_string_lossy()
                 .into_owned()

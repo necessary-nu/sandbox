@@ -1,8 +1,9 @@
 // Low-level helpers: logging, fatal-error reporting, allocation wrappers,
 // path/string utilities, file I/O, and raw syscall wrappers. Syscalls go
 // through `rustix` where a safe wrapper exists and through `libc` otherwise;
-// C `char *` values map to `&CStr` / `CString`, and the `die*` family maps to
-// `-> !` functions that exit the process.
+// filesystem paths are `&Path` / `PathBuf` (which `rustix` accepts directly),
+// other C `char *` values map to `&CStr` / `CString`, and the `die*` family
+// maps to `-> !` functions that exit the process.
 //
 // The C signatures pass file descriptors as bare `int`s and the ported call
 // sites keep that contract, so handing one to `rustix` needs
@@ -16,6 +17,7 @@
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,6 +66,13 @@ fn strerror(errsv: c_int) -> String {
 fn set_errno_from(e: rustix::io::Errno) {
     set_errno(e.raw_os_error());
 }
+
+// Path helpers live in `crate::path`; re-exported so callers can keep
+// reaching for them through `utils`.
+pub use crate::path::{
+    cstr_to_path, get_newroot_path, get_oldroot_path, has_path_prefix, path_append, path_bytes,
+    path_child, path_equal, path_from_bytes, path_from_vec, path_to_cstring,
+};
 
 pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 
@@ -136,108 +145,13 @@ pub fn xstrdup(str: &CStr) -> CString {
     CString::from(str)
 }
 
-// Compares if str has a specific path prefix. This differs from a regular
-// prefix in two ways. First of all there may be multiple slashes separating
-// the path elements, and secondly, if a prefix is matched that has to be an
-// entire path element. For instance /a/prefix matches /a/prefix/foo/bar, but
-// not /a/prefixfoo/bar.
-pub fn has_path_prefix(str: &CStr, prefix: &CStr) -> bool {
-    let str = str.to_bytes();
-    let prefix = prefix.to_bytes();
-    let mut s = 0;
-    let mut p = 0;
-    let sb = |i: usize| -> u8 {
-        if i < str.len() {
-            str[i]
-        } else {
-            0
-        }
-    };
-    let pb = |i: usize| -> u8 {
-        if i < prefix.len() {
-            prefix[i]
-        } else {
-            0
-        }
-    };
-    loop {
-        // Skip consecutive slashes to reach next path element.
-        while sb(s) == b'/' {
-            s += 1;
-        }
-        while pb(p) == b'/' {
-            p += 1;
-        }
-
-        // No more prefix path elements? Done!
-        if pb(p) == 0 {
-            return true;
-        }
-
-        // Compare path element.
-        while pb(p) != 0 && pb(p) != b'/' {
-            if sb(s) != pb(p) {
-                return false;
-            }
-            s += 1;
-            p += 1;
-        }
-
-        // Matched prefix path element, must be entire str path element.
-        if sb(s) != b'/' && sb(s) != 0 {
-            return false;
-        }
-    }
-}
-
-pub fn path_equal(path1: &CStr, path2: &CStr) -> bool {
-    let path1 = path1.to_bytes();
-    let path2 = path2.to_bytes();
-    let mut a = 0;
-    let mut b = 0;
-    let ab = |i: usize| -> u8 {
-        if i < path1.len() {
-            path1[i]
-        } else {
-            0
-        }
-    };
-    let bb = |i: usize| -> u8 {
-        if i < path2.len() {
-            path2[i]
-        } else {
-            0
-        }
-    };
-    loop {
-        // Skip consecutive slashes to reach next path element.
-        while ab(a) == b'/' {
-            a += 1;
-        }
-        while bb(b) == b'/' {
-            b += 1;
-        }
-
-        // No more path elements? Done!
-        if ab(a) == 0 || bb(b) == 0 {
-            return ab(a) == 0 && bb(b) == 0;
-        }
-
-        // Compare path element.
-        while ab(a) != 0 && ab(a) != b'/' {
-            if ab(a) != bb(b) {
-                return false;
-            }
-            a += 1;
-            b += 1;
-        }
-
-        // Matched path1 path element, must be entire path element.
-        if bb(b) != b'/' && bb(b) != 0 {
-            return false;
-        }
-    }
-}
+// ---------------------------------------------------------------------------
+// Path <-> bytes bridges
+// ---------------------------------------------------------------------------
+// A Linux path is an arbitrary sequence of non-NUL bytes, not text, so paths
+// only ever cross between `Path` and raw bytes through `OsStr`/`OsString`.
+// Going via `str`/`String` (or `to_string_lossy`) would corrupt a path that is
+// not valid UTF-8, so it is never done.
 
 pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
     str.to_bytes().starts_with(prefix.to_bytes())
@@ -416,7 +330,7 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
+pub fn write_file_at(dfd: c_int, path: &Path, content: Option<&CStr>) -> c_int {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
         rustix::fs::openat(dirfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
@@ -442,7 +356,7 @@ pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c_int {
+pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> c_int {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = match retry_on_intr(|| {
         rustix::fs::open(
@@ -470,7 +384,7 @@ pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c
     res
 }
 
-pub fn ensure_file(path: &CStr, mode: libc::mode_t) -> c_int {
+pub fn ensure_file(path: &Path, mode: libc::mode_t) -> c_int {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
     // acceptable mount point; a dangling symlink shows up as S_ISLNK.
@@ -519,7 +433,7 @@ pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
 }
 
 // Sets errno on error (!= 0), ENOSPC on short write.
-pub fn copy_file(src_path: &CStr, dst_path: &CStr, mode: libc::mode_t) -> c_int {
+pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> c_int {
     let sfd = match retry_on_intr(|| {
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
     }) {
@@ -599,7 +513,7 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
+pub fn load_file_at(dfd: c_int, path: &Path) -> Option<Vec<u8>> {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
         rustix::fs::openat(dirfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
@@ -621,7 +535,7 @@ pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (< 0).
-pub fn get_file_mode(pathname: &CStr) -> c_int {
+pub fn get_file_mode(pathname: &Path) -> c_int {
     let buf = match rustix::fs::stat(pathname) {
         Ok(buf) => buf,
         Err(e) => {
@@ -633,7 +547,7 @@ pub fn get_file_mode(pathname: &CStr) -> c_int {
     (buf.st_mode & libc::S_IFMT) as c_int
 }
 
-pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
+pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> c_int {
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
     // NFS). We follow symlinks: it's OK if path is a symlink to a directory.
@@ -657,14 +571,15 @@ pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
 }
 
 // Sets errno on error (!= 0).
-pub fn mkdir_with_parents(pathname: &CStr, mode: libc::mode_t, create_last: bool) -> c_int {
-    if pathname.to_bytes().is_empty() {
+pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool) -> c_int {
+    // The C code worked on a mutable copy of the path, NUL-terminating it at
+    // the separator it had reached and handing that prefix to ensure_dir();
+    // here the prefix is simply a subslice of the path's bytes.
+    let fn_ = path_bytes(pathname);
+    if fn_.is_empty() {
         set_errno(libc::EINVAL);
         return -1;
     }
-
-    // Mutable working copy of the path bytes (excluding the NUL terminator).
-    let mut fn_: Vec<u8> = pathname.to_bytes().to_vec();
 
     let mut p = 0usize;
     while p < fn_.len() && fn_[p] == b'/' {
@@ -677,28 +592,17 @@ pub fn mkdir_with_parents(pathname: &CStr, mode: libc::mode_t, create_last: bool
         }
 
         let at_end = p >= fn_.len();
-        let saved = if at_end { 0 } else { fn_[p] };
-        if !at_end {
-            fn_[p] = 0;
-        }
 
         if !create_last && at_end {
             break;
         }
 
-        let elem = CStr::from_bytes_until_nul(&{
-            let mut b = fn_.clone();
-            b.push(0);
-            b
-        })
-        .unwrap()
-        .to_owned();
-        if ensure_dir(&elem, mode) != 0 {
+        let elem = path_from_bytes(&fn_[..p]);
+        if ensure_dir(elem, mode) != 0 {
             return -1;
         }
 
         if !at_end {
-            fn_[p] = saved;
             p += 1;
             while p < fn_.len() && fn_[p] == b'/' {
                 p += 1;
@@ -789,36 +693,16 @@ pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn readlink_malloc(pathname: &CStr) -> Option<CString> {
+pub fn readlink_malloc(pathname: &Path) -> Option<PathBuf> {
     // rustix::fs::readlink grows its buffer internally and returns a NUL-
     // terminated CString of the link target (never containing an interior NUL).
     match rustix::fs::readlink(pathname, Vec::new()) {
-        Ok(target) => Some(target),
+        Ok(target) => Some(path_from_vec(target.into_bytes())),
         Err(e) => {
             set_errno_from(e);
             None
         }
     }
-}
-
-pub fn get_oldroot_path(path: &CStr) -> CString {
-    let path = path.to_bytes();
-    let mut i = 0;
-    while i < path.len() && path[i] == b'/' {
-        i += 1;
-    }
-    let tail = CString::new(&path[i..]).unwrap();
-    strconcat(Some(c"/oldroot/"), Some(&tail))
-}
-
-pub fn get_newroot_path(path: &CStr) -> CString {
-    let path = path.to_bytes();
-    let mut i = 0;
-    while i < path.len() && path[i] == b'/' {
-        i += 1;
-    }
-    let tail = CString::new(&path[i..]).unwrap();
-    strconcat(Some(c"/newroot/"), Some(&tail))
 }
 
 /// Invoke `clone(2)` directly, bypassing glibc's wrapper (and therefore its
@@ -862,7 +746,10 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int
 /// paths behind already-open descriptors that later code resolves via
 /// `/proc/self/fd`. The caller must have unshared its mount namespace and must
 /// be prepared for all absolute paths to change meaning on return.
-pub unsafe fn pivot_root(new_root: &CStr, put_old: &CStr) -> c_int {
+pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
+    // The raw syscall needs NUL-terminated bytes; both locals outlive the call.
+    let new_root = path_to_cstring(new_root);
+    let put_old = path_to_cstring(put_old);
     libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) as c_int
 }
 
@@ -958,6 +845,11 @@ mod tests {
         CString::new(s).unwrap()
     }
 
+    // Helper to build a `&Path` argument from a string literal.
+    fn p(s: &str) -> &Path {
+        Path::new(s)
+    }
+
     // Read the accumulated bytes of a StringBuilder (excluding the trailing
     // NUL). In-file test module has access to the private fields.
     fn content(sb: &StringBuilder) -> &[u8] {
@@ -1014,7 +906,7 @@ mod tests {
         ];
         for &(str, prefix, expected) in cases {
             assert_eq!(
-                has_path_prefix(&cs(str), &cs(prefix)),
+                has_path_prefix(p(str), p(prefix)),
                 expected,
                 "has_path_prefix({str:?}, {prefix:?})"
             );
@@ -1023,13 +915,13 @@ mod tests {
 
     #[test]
     fn test_path_equal() {
-        assert!(path_equal(&cs("/a/b"), &cs("/a/b")));
-        assert!(path_equal(&cs("/a/b"), &cs("/a//b")));
-        assert!(path_equal(&cs("///a///b///"), &cs("/a/b")));
-        assert!(path_equal(&cs("a/b"), &cs("a/b")));
-        assert!(!path_equal(&cs("/a/b"), &cs("/a/c")));
-        assert!(!path_equal(&cs("/a/b"), &cs("/a/b/c")));
-        assert!(!path_equal(&cs("/a/bc"), &cs("/a/b")));
+        assert!(path_equal(p("/a/b"), p("/a/b")));
+        assert!(path_equal(p("/a/b"), p("/a//b")));
+        assert!(path_equal(p("///a///b///"), p("/a/b")));
+        assert!(path_equal(p("a/b"), p("a/b")));
+        assert!(!path_equal(p("/a/b"), p("/a/c")));
+        assert!(!path_equal(p("/a/b"), p("/a/b/c")));
+        assert!(!path_equal(p("/a/bc"), p("/a/b")));
     }
 
     #[test]
