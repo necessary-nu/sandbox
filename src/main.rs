@@ -30,11 +30,22 @@ use utils::{
 
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void, CStr, CString};
 use std::mem;
+use std::os::fd::IntoRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::process;
 use std::ptr;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
+
+use rustix::fd::BorrowedFd;
+use rustix::fs::{
+    access, chmod, fstat, lstat, mkdir, stat, statat, symlink, unlink, Access, AtFlags, Mode,
+};
+use rustix::io::Errno;
+use rustix::mount::{
+    mount, mount_change, unmount, MountFlags, MountPropagationFlags, UnmountFlags,
+};
+use rustix::thread::{move_into_link_name_space, unshare_unsafe, LinkNameSpaceType, UnshareFlags};
 
 // ---------------------------------------------------------------------------
 // errno helpers (utils keeps its own private ones)
@@ -45,6 +56,13 @@ fn errno() -> c_int {
 
 fn set_errno(e: c_int) {
     unsafe { *libc::__errno_location() = e }
+}
+
+// Bridge a rustix error back into the C-style errno that the surrounding code
+// (and errno()/die_with_error()/die_with_mount_error()) reads. This keeps the
+// error contract identical when a syscall goes through rustix instead of libc.
+fn set_errno_from(e: Errno) {
+    set_errno(e.raw_os_error());
 }
 
 // Retry a syscall returning an int on EINTR (mirrors TEMP_FAILURE_RETRY).
@@ -990,7 +1008,7 @@ unsafe fn set_ambient_capabilities(st: &State) {
 // [spec:bubblewrap:def:bubblewrap.acquire-privs-fn]
 // [spec:bubblewrap:sem:bubblewrap.acquire-privs-fn]
 unsafe fn acquire_privs(st: &mut State) {
-    let euid = libc::geteuid();
+    let euid = rustix::process::geteuid().as_raw();
 
     // Are we setuid ?
     if st.real_uid != euid {
@@ -1181,18 +1199,14 @@ unsafe fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest:
     };
 
     let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt(st));
-    let opt_ptr = match &opt_label {
-        Some(c) => c.as_ptr() as *const c_void,
-        None => ptr::null(),
-    };
-    if libc::mount(
-        c"tmpfs".as_ptr(),
-        dest,
-        c"tmpfs".as_ptr(),
-        libc::MS_NOSUID | libc::MS_NODEV,
-        opt_ptr,
-    ) != 0
-    {
+    if let Err(e) = mount(
+        c"tmpfs",
+        cstr(dest),
+        c"tmpfs",
+        MountFlags::NOSUID | MountFlags::NODEV,
+        opt_label.as_deref(),
+    ) {
+        set_errno_from(e);
         die_with_mount_error(&format!(
             "Can't mount tmpfs on {}",
             cstr(dest).to_string_lossy()
@@ -1322,16 +1336,24 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 setup_op_bind_mount(st, bind_flags, source.as_ptr(), dest.as_ptr());
 
                 if st.ops[i].fd >= 0 {
-                    let mut fd_st: libc::stat = mem::zeroed();
-                    let mut mount_st: libc::stat = mem::zeroed();
-
                     // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
-                    if libc::fstat(st.ops[i].fd, &mut fd_st) != 0 {
-                        die_with_error(&format!("Can't stat fd {}", st.ops[i].fd));
-                    }
-                    if libc::lstat(dest.as_ptr(), &mut mount_st) != 0 {
-                        die_with_error(&format!("Can't stat mount at {}", dest.to_string_lossy()));
-                    }
+                    let fd_st = match fstat(BorrowedFd::borrow_raw(st.ops[i].fd)) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            set_errno_from(e);
+                            die_with_error(&format!("Can't stat fd {}", st.ops[i].fd));
+                        }
+                    };
+                    let mount_st = match lstat(dest.as_c_str()) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            set_errno_from(e);
+                            die_with_error(&format!(
+                                "Can't stat mount at {}",
+                                dest.to_string_lossy()
+                            ));
+                        }
+                    };
 
                     if fd_st.st_ino != mount_st.st_ino || fd_st.st_dev != mount_st.st_dev {
                         die_with_error("Race condition binding dirfd");
@@ -1385,16 +1407,17 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
                 sb_append(&mut sb, b",userxattr");
 
-                let mut data = sb.clone();
-                data.push(0);
-                if libc::mount(
-                    c"overlay".as_ptr(),
-                    dest.as_ptr(),
-                    c"overlay".as_ptr(),
-                    libc::MS_MGC_VAL | libc::MS_NOSUID | libc::MS_NODEV,
-                    data.as_ptr() as *const c_void,
-                ) != 0
-                {
+                let data = CString::new(sb.clone()).unwrap();
+                if let Err(e) = mount(
+                    c"overlay",
+                    dest.as_c_str(),
+                    c"overlay",
+                    MountFlags::from_bits_retain(libc::MS_MGC_VAL as u32)
+                        | MountFlags::NOSUID
+                        | MountFlags::NODEV,
+                    Some(data.as_c_str()),
+                ) {
+                    set_errno_from(e);
                     // The standard ELOOP message is not helpful here.
                     let opts = String::from_utf8_lossy(&sb);
                     if errno() == libc::ELOOP {
@@ -1448,14 +1471,14 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
                 if unshare_pid || st.opt_pidns_fd != -1 {
                     // Our own procfs
-                    if libc::mount(
-                        c"proc".as_ptr(),
-                        dest.as_ptr(),
-                        c"proc".as_ptr(),
-                        libc::MS_NOSUID | libc::MS_NOEXEC | libc::MS_NODEV,
-                        ptr::null(),
-                    ) != 0
-                    {
+                    if let Err(e) = mount(
+                        c"proc",
+                        dest.as_c_str(),
+                        c"proc",
+                        MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
+                        None::<&CStr>,
+                    ) {
+                        set_errno_from(e);
                         die_with_mount_error(&format!(
                             "Can't mount proc on {}",
                             dest.to_string_lossy()
@@ -1475,7 +1498,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let cover_proc_dirs: [&CStr; 4] = [c"sys", c"sysrq-trigger", c"irq", c"bus"];
                 for name in cover_proc_dirs {
                     let subdir = strconcat3(Some(dest), Some(c"/"), Some(name));
-                    if libc::access(subdir.as_ptr(), libc::W_OK) < 0 {
+                    if let Err(e) = access(subdir.as_c_str(), Access::WRITE_OK) {
+                        set_errno_from(e);
                         // The file is already read-only or doesn't exist.
                         if errno() == libc::EACCES
                             || errno() == libc::ENOENT
@@ -1531,7 +1555,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 for (i, node) in stdionodes.iter().enumerate() {
                     let target = xasprintf(&format!("/proc/self/fd/{i}"));
                     let node_dest = strconcat3(Some(dest), Some(c"/"), Some(node));
-                    if libc::symlink(target.as_ptr(), node_dest.as_ptr()) < 0 {
+                    if let Err(e) = symlink(target.as_c_str(), node_dest.as_c_str()) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create symlink {}/{}",
                             cstr(st.ops[i].dest).to_string_lossy(),
@@ -1543,7 +1568,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 // /dev/fd and /dev/core - legacy, but both nspawn and docker do these
                 {
                     let dev_fd = strconcat(Some(dest), Some(c"/fd"));
-                    if libc::symlink(c"/proc/self/fd".as_ptr(), dev_fd.as_ptr()) < 0 {
+                    if let Err(e) = symlink(c"/proc/self/fd", dev_fd.as_c_str()) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create symlink {}",
                             dev_fd.to_string_lossy()
@@ -1552,7 +1578,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 }
                 {
                     let dev_core = strconcat(Some(dest), Some(c"/core"));
-                    if libc::symlink(c"/proc/kcore".as_ptr(), dev_core.as_ptr()) < 0 {
+                    if let Err(e) = symlink(c"/proc/kcore", dev_core.as_c_str()) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create symlink {}",
                             dev_core.to_string_lossy()
@@ -1565,35 +1592,38 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     let ptmx = strconcat(Some(dest), Some(c"/ptmx"));
                     let shm = strconcat(Some(dest), Some(c"/shm"));
 
-                    if libc::mkdir(shm.as_ptr(), 0o755) == -1 {
+                    if let Err(e) = mkdir(shm.as_c_str(), Mode::from_bits_retain(0o755)) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/shm",
                             cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
 
-                    if libc::mkdir(pts.as_ptr(), 0o755) == -1 {
+                    if let Err(e) = mkdir(pts.as_c_str(), Mode::from_bits_retain(0o755)) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't create {}/devpts",
                             cstr(st.ops[i].dest).to_string_lossy()
                         ));
                     }
 
-                    if libc::mount(
-                        c"devpts".as_ptr(),
-                        pts.as_ptr(),
-                        c"devpts".as_ptr(),
-                        libc::MS_NOSUID | libc::MS_NOEXEC,
-                        c"newinstance,ptmxmode=0666,mode=620".as_ptr() as *const c_void,
-                    ) != 0
-                    {
+                    if let Err(e) = mount(
+                        c"devpts",
+                        pts.as_c_str(),
+                        c"devpts",
+                        MountFlags::NOSUID | MountFlags::NOEXEC,
+                        Some(c"newinstance,ptmxmode=0666,mode=620"),
+                    ) {
+                        set_errno_from(e);
                         die_with_mount_error(&format!(
                             "Can't mount devpts on {}",
                             pts.to_string_lossy()
                         ));
                     }
 
-                    if libc::symlink(c"pts/ptmx".as_ptr(), ptmx.as_ptr()) != 0 {
+                    if let Err(e) = symlink(c"pts/ptmx", ptmx.as_c_str()) {
+                        set_errno_from(e);
                         die_with_error(&format!(
                             "Can't make symlink at {}/ptmx",
                             cstr(st.ops[i].dest).to_string_lossy()
@@ -1646,14 +1676,14 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     ));
                 }
 
-                if libc::mount(
-                    c"mqueue".as_ptr(),
-                    dest.as_ptr(),
-                    c"mqueue".as_ptr(),
-                    0,
-                    ptr::null(),
-                ) != 0
-                {
+                if let Err(e) = mount(
+                    c"mqueue",
+                    dest.as_c_str(),
+                    c"mqueue",
+                    MountFlags::empty(),
+                    None::<&CStr>,
+                ) {
+                    set_errno_from(e);
                     die_with_mount_error(&format!(
                         "Can't mount mqueue on {}",
                         dest.to_string_lossy()
@@ -1682,7 +1712,9 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                if libc::chmod(d.as_ptr(), st.ops[i].perms as libc::mode_t) != 0 {
+                if let Err(e) = chmod(d.as_c_str(), Mode::from_bits_retain(st.ops[i].perms as u32))
+                {
+                    set_errno_from(e);
                     die_with_error(&format!(
                         "Can't chmod {} {}",
                         octal_hash(st.ops[i].perms as u32),
@@ -1769,13 +1801,14 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 );
 
                 // Remove the file so the app can't get to it in any other way.
-                libc::unlink(tempfile.as_ptr() as *const c_char);
+                let _ = unlink(CStr::from_bytes_until_nul(&tempfile).unwrap());
             }
 
             MakeSymlink => {
                 assert!(!st.ops[i].source.is_null()); // guaranteed by the constructor
                 let dest = dest.as_ref().unwrap();
-                if libc::symlink(st.ops[i].source, dest.as_ptr()) != 0 {
+                if let Err(e) = symlink(cstr(st.ops[i].source), dest.as_c_str()) {
+                    set_errno_from(e);
                     if errno() == libc::EEXIST {
                         let existing = readlink_malloc(dest);
                         let existing = match existing {
@@ -1818,7 +1851,8 @@ unsafe fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if st.ops[i].dest.is_null() {
                     die("Hostname argument is NULL");
                 }
-                if libc::sethostname(st.ops[i].dest, libc::strlen(st.ops[i].dest)) != 0 {
+                if let Err(e) = rustix::system::sethostname(cstr(st.ops[i].dest).to_bytes()) {
+                    set_errno_from(e);
                     die_with_error(&format!(
                         "Can't set hostname to {}",
                         cstr(st.ops[i].dest).to_string_lossy()
@@ -2858,13 +2892,13 @@ unsafe fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         }
 
         let name = st.ns_infos[idx].name;
-        let mut stat_buf: libc::stat = mem::zeroed();
-        let r = libc::fstatat(ns_fd, name.as_ptr(), &mut stat_buf, 0);
+        let stat_buf = statat(BorrowedFd::borrow_raw(ns_fd), name, AtFlags::empty());
 
         // if we can't get the information, ignore it
-        if r != 0 {
-            continue;
-        }
+        let stat_buf = match stat_buf {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
 
         st.ns_infos[idx].id = stat_buf.st_ino;
     }
@@ -2906,7 +2940,6 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     let mut new_cwd: *const c_char;
     let mut ns_uid: libc::uid_t;
     let mut ns_gid: libc::gid_t;
-    let mut sbuf: libc::stat = mem::zeroed();
     let mut intermediate_pids_sockets: [c_int; 2] = [-1, -1];
 
     let mut i: c_int;
@@ -2926,8 +2959,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     sa.sa_sigaction = libc::SIG_DFL;
     libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
 
-    st.real_uid = libc::getuid();
-    st.real_gid = libc::getgid();
+    st.real_uid = rustix::process::getuid().as_raw();
+    st.real_gid = rustix::process::getgid().as_raw();
 
     // Get the (optional) privileges we need
     acquire_privs(st);
@@ -2983,19 +3016,15 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     // We have to do this if we're not root, so let's just DWIM
-    if libc::getuid() != 0 && st.opt_userns_fd == -1 {
+    if rustix::process::getuid().as_raw() != 0 && st.opt_userns_fd == -1 {
         st.opt_unshare_user = true;
     }
 
-    if st.opt_unshare_user_try && libc::stat(c"/proc/self/ns/user".as_ptr(), &mut sbuf) == 0 {
+    if st.opt_unshare_user_try && stat(c"/proc/self/ns/user").is_ok() {
         let mut disabled = false;
 
         // RHEL7 has a kernel module parameter that lets you enable user ns
-        if libc::stat(
-            c"/sys/module/user_namespace/parameters/enable".as_ptr(),
-            &mut sbuf,
-        ) == 0
-        {
+        if stat(c"/sys/module/user_namespace/parameters/enable").is_ok() {
             let enable = load_file_at(
                 libc::AT_FDCWD,
                 c"/sys/module/user_namespace/parameters/enable",
@@ -3008,7 +3037,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         }
 
         // Check for max_user_namespaces
-        if libc::stat(c"/proc/sys/user/max_user_namespaces".as_ptr(), &mut sbuf) == 0 {
+        if stat(c"/proc/sys/user/max_user_namespaces").is_ok() {
             let max_user_ns = load_file_at(libc::AT_FDCWD, c"/proc/sys/user/max_user_namespaces");
             if let Some(max_user_ns) = max_user_ns {
                 // C compares the NUL-terminated string to "0\n".
@@ -3093,17 +3122,18 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         clone_flags |= libc::CLONE_NEWUTS;
     }
     if st.opt_unshare_cgroup {
-        if libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) != 0 {
-            if errno() == libc::ENOENT {
+        if let Err(e) = stat(c"/proc/self/ns/cgroup") {
+            if e == Errno::NOENT {
                 die("Cannot create new cgroup namespace because the kernel does not support it");
             } else {
+                set_errno_from(e);
                 die_with_error("stat on /proc/self/ns/cgroup failed");
             }
         }
         clone_flags |= libc::CLONE_NEWCGROUP;
     }
     if st.opt_unshare_cgroup_try {
-        st.opt_unshare_cgroup = libc::stat(c"/proc/self/ns/cgroup".as_ptr(), &mut sbuf) == 0;
+        st.opt_unshare_cgroup = stat(c"/proc/self/ns/cgroup").is_ok();
         if st.opt_unshare_cgroup {
             clone_flags |= libc::CLONE_NEWCGROUP;
         }
@@ -3116,18 +3146,30 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     // Track whether pre-exec setup finished if we're reporting process exit
     if st.opt_json_status_fd != -1 {
-        let ret = libc::pipe2(setup_finished_pipe.as_mut_ptr(), libc::O_CLOEXEC);
-        if ret == -1 {
-            die_with_error("pipe2()");
+        match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
+            Ok((r, w)) => {
+                setup_finished_pipe[0] = r.into_raw_fd();
+                setup_finished_pipe[1] = w.into_raw_fd();
+            }
+            Err(e) => {
+                set_errno_from(e);
+                die_with_error("pipe2()");
+            }
         }
     }
 
     // Switch to the custom user ns before the clone.
-    if st.opt_userns_fd != -1 && libc::setns(st.opt_userns_fd, libc::CLONE_NEWUSER) != 0 {
-        if errno() == libc::EINVAL {
-            die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
+    if st.opt_userns_fd != -1 {
+        if let Err(e) = move_into_link_name_space(
+            BorrowedFd::borrow_raw(st.opt_userns_fd),
+            Some(LinkNameSpaceType::User),
+        ) {
+            if e == Errno::INVAL {
+                die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
+            }
+            set_errno_from(e);
+            die_with_error("Joining specified user namespace failed");
         }
-        die_with_error("Joining specified user namespace failed");
     }
 
     // Set up code to pass the real pid down through intermediate pids.
@@ -3171,8 +3213,14 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         // Discover namespace ids before we drop privileges
         namespace_ids_read(st, pid);
 
-        if st.opt_userns2_fd != -1 && libc::setns(st.opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
-            die_with_error("Setting userns2 failed");
+        if st.opt_userns2_fd != -1 {
+            if let Err(e) = move_into_link_name_space(
+                BorrowedFd::borrow_raw(st.opt_userns2_fd),
+                Some(LinkNameSpaceType::User),
+            ) {
+                set_errno_from(e);
+                die_with_error("Setting userns2 failed");
+            }
         }
 
         // We don't need any privileges in the launcher, drop them immediately.
@@ -3212,7 +3260,11 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     }
 
     if st.opt_pidns_fd != -1 {
-        if libc::setns(st.opt_pidns_fd, libc::CLONE_NEWPID) != 0 {
+        if let Err(e) = move_into_link_name_space(
+            BorrowedFd::borrow_raw(st.opt_pidns_fd),
+            Some(LinkNameSpaceType::ProcessID),
+        ) {
+            set_errno_from(e);
             die_with_error("Setting pidns failed");
         }
 
@@ -3221,7 +3273,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
         // We might both have --pidns *and* --unshare-pid.
         if st.opt_unshare_pid {
-            if libc::unshare(libc::CLONE_NEWPID) != 0 {
+            if let Err(e) = unshare_unsafe(UnshareFlags::NEWPID) {
+                set_errno_from(e);
                 die_with_error("unshare pid ns");
             }
 
@@ -3289,41 +3342,47 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     // Mark everything as slave, so that we still receive mounts from the real
     // root, but don't propagate mounts to the real root.
-    if libc::mount(
-        ptr::null(),
-        c"/".as_ptr(),
-        ptr::null(),
-        libc::MS_SILENT | libc::MS_SLAVE | libc::MS_REC,
-        ptr::null(),
-    ) < 0
-    {
+    if let Err(e) = mount_change(
+        c"/",
+        MountPropagationFlags::SILENT
+            | MountPropagationFlags::DOWNSTREAM
+            | MountPropagationFlags::REC,
+    ) {
+        set_errno_from(e);
         die_with_mount_error("Failed to make / slave");
     }
 
     // Create a tmpfs which we will use as / in the namespace
-    if libc::mount(
-        c"tmpfs".as_ptr(),
-        base_path,
-        c"tmpfs".as_ptr(),
-        libc::MS_NODEV | libc::MS_NOSUID,
-        ptr::null(),
-    ) != 0
-    {
+    if let Err(e) = mount(
+        c"tmpfs",
+        cstr(base_path),
+        c"tmpfs",
+        MountFlags::NODEV | MountFlags::NOSUID,
+        None::<&CStr>,
+    ) {
+        set_errno_from(e);
         die_with_mount_error("Failed to mount tmpfs");
     }
 
     let old_cwd: *mut c_char = get_current_dir_name();
 
     // Chdir to the new root tmpfs mount.
-    if libc::chdir(base_path) != 0 {
+    if let Err(e) = rustix::process::chdir(cstr(base_path)) {
+        set_errno_from(e);
         die_with_error("chdir base_path");
     }
 
     // Create $base_path/newroot and $base_path/oldroot.
-    if libc::mkdir(c"newroot".as_ptr(), 0o755) != 0 {
+    if let Err(e) = mkdir(c"newroot", Mode::from_bits_retain(0o755)) {
+        set_errno_from(e);
         die_with_error("Creating newroot failed");
     }
 
+    // Left on libc: this bind carries MS_SILENT | MS_MGC_VAL alongside
+    // MS_BIND | MS_REC. rustix's mount_bind_recursive() hardcodes exactly
+    // MS_BIND | MS_REC and offers no way to add the extra bits, and the generic
+    // rustix::mount::mount() cannot express the NULL filesystemtype a bind uses.
+    // Keeping it on libc preserves the exact flag word.
     if libc::mount(
         c"newroot".as_ptr(),
         c"newroot".as_ptr(),
@@ -3335,18 +3394,21 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         die_with_mount_error("setting up newroot bind");
     }
 
-    if libc::mkdir(c"oldroot".as_ptr(), 0o755) != 0 {
+    if let Err(e) = mkdir(c"oldroot", Mode::from_bits_retain(0o755)) {
+        set_errno_from(e);
         die_with_error("Creating oldroot failed");
     }
 
     i = 0;
     while i < st.opt_tmp_overlay_count {
         let dirname = xasprintf(&format!("tmp-overlay-upper-{i}"));
-        if libc::mkdir(dirname.as_ptr(), 0o755) != 0 {
+        if let Err(e) = mkdir(dirname.as_c_str(), Mode::from_bits_retain(0o755)) {
+            set_errno_from(e);
             die_with_error("Creating --tmp-overlay upperdir failed");
         }
         let dirname = xasprintf(&format!("tmp-overlay-work-{i}"));
-        if libc::mkdir(dirname.as_ptr(), 0o755) != 0 {
+        if let Err(e) = mkdir(dirname.as_c_str(), Mode::from_bits_retain(0o755)) {
+            set_errno_from(e);
             die_with_error("Creating --tmp-overlay workdir failed");
         }
         i += 1;
@@ -3356,7 +3418,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         die_with_error("pivot_root");
     }
 
-    if libc::chdir(c"/".as_ptr()) != 0 {
+    if let Err(e) = rustix::process::chdir(c"/") {
+        set_errno_from(e);
         die_with_error("chdir / (base path)");
     }
 
@@ -3366,18 +3429,19 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
     close_ops_fd(st);
 
     // The old root better be rprivate or we send unmount events to the parent.
-    if libc::mount(
-        c"oldroot".as_ptr(),
-        c"oldroot".as_ptr(),
-        ptr::null(),
-        libc::MS_SILENT | libc::MS_REC | libc::MS_PRIVATE,
-        ptr::null(),
-    ) != 0
-    {
+    // This is a propagation change (MS_PRIVATE), for which the kernel ignores
+    // the source argument, so rustix's mount_change() (which passes NULL source)
+    // is exactly equivalent; the SILENT | REC | PRIVATE flag word is preserved.
+    if let Err(e) = mount_change(
+        c"oldroot",
+        MountPropagationFlags::SILENT | MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+    ) {
+        set_errno_from(e);
         die_with_mount_error("Failed to make old root rprivate");
     }
 
-    if libc::umount2(c"oldroot".as_ptr(), libc::MNT_DETACH) != 0 {
+    if let Err(e) = unmount(c"oldroot", UnmountFlags::DETACH) {
+        set_errno_from(e);
         die_with_error("unmount old root");
     }
 
@@ -3387,7 +3451,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         if oldrootfd < 0 {
             die_with_error("can't open /");
         }
-        if libc::chdir(c"/newroot".as_ptr()) != 0 {
+        if let Err(e) = rustix::process::chdir(c"/newroot") {
+            set_errno_from(e);
             die_with_error("chdir /newroot");
         }
         // put_old may be the same directory as new_root; the kernel only checks
@@ -3395,20 +3460,29 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
         if pivot_root(c".", c".") != 0 {
             die_with_error("pivot_root(/newroot)");
         }
-        if libc::fchdir(oldrootfd) < 0 {
+        if let Err(e) = rustix::process::fchdir(BorrowedFd::borrow_raw(oldrootfd)) {
+            set_errno_from(e);
             die_with_error("fchdir to oldroot");
         }
-        if libc::umount2(c".".as_ptr(), libc::MNT_DETACH) < 0 {
+        if let Err(e) = unmount(c".", UnmountFlags::DETACH) {
+            set_errno_from(e);
             die_with_error("umount old root");
         }
-        if libc::chdir(c"/".as_ptr()) != 0 {
+        if let Err(e) = rustix::process::chdir(c"/") {
+            set_errno_from(e);
             die_with_error("chdir /");
         }
         libc::close(oldrootfd);
     }
 
-    if st.opt_userns2_fd != -1 && libc::setns(st.opt_userns2_fd, libc::CLONE_NEWUSER) != 0 {
-        die_with_error("Setting userns2 failed");
+    if st.opt_userns2_fd != -1 {
+        if let Err(e) = move_into_link_name_space(
+            BorrowedFd::borrow_raw(st.opt_userns2_fd),
+            Some(LinkNameSpaceType::User),
+        ) {
+            set_errno_from(e);
+            die_with_error("Setting userns2 failed");
+        }
     }
 
     if st.opt_unshare_user
@@ -3435,7 +3509,8 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
             libc::close(sysctl_fd);
         }
 
-        if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+        if let Err(e) = unshare_unsafe(UnshareFlags::NEWUSER) {
+            set_errno_from(e);
             die_with_error("unshare user ns");
         }
 
@@ -3456,9 +3531,7 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     if st.opt_disable_userns || st.opt_assert_userns_disabled {
         // Verify that we can't make a new userns again
-        let res = libc::unshare(libc::CLONE_NEWUSER);
-
-        if res == 0 {
+        if unshare_unsafe(UnshareFlags::NEWUSER).is_ok() {
             die("creation of new user namespaces was not disabled as requested");
         }
     }
@@ -3484,20 +3557,21 @@ unsafe fn bwrap_main(mut argc: c_int, mut argv: *mut *const c_char) -> c_int {
 
     new_cwd = c"/".as_ptr();
     if !st.opt_chdir_path.is_null() {
-        if libc::chdir(st.opt_chdir_path) != 0 {
+        if let Err(e) = rustix::process::chdir(cstr(st.opt_chdir_path)) {
+            set_errno_from(e);
             die_with_error(&format!(
                 "Can't chdir to {}",
                 cstr(st.opt_chdir_path).to_string_lossy()
             ));
         }
         new_cwd = st.opt_chdir_path;
-    } else if libc::chdir(old_cwd) == 0 {
+    } else if !old_cwd.is_null() && rustix::process::chdir(cstr(old_cwd)).is_ok() {
         // If the old cwd is mapped in the sandbox, go there
         new_cwd = old_cwd;
     } else {
         // If the old cwd is not mapped, go to home
         let home = libc::getenv(c"HOME".as_ptr());
-        if !home.is_null() && libc::chdir(home) == 0 {
+        if !home.is_null() && rustix::process::chdir(cstr(home)).is_ok() {
             new_cwd = home;
         }
     }

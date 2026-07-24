@@ -13,3 +13,4 @@ path = "src/main.rs"
 bitflags = "2"
 clap = { version = "4", default-features = false, features = ["std", "error-context"] }
 libc = "0.2"
+rustix = { version = "1", features = ["fs", "mount", "process", "thread", "pipe", "system", "net", "std"] }

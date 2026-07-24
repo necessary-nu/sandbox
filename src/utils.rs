@@ -4,9 +4,20 @@
 // values map to `&CStr` / `CString`, and the `die*` family maps to `-> !`
 // functions that exit the process.
 
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_int, c_void, CStr, CString};
+use std::io::{IoSlice, IoSliceMut};
+use std::mem::MaybeUninit;
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use rustix::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use rustix::fs::{Dir, Mode, OFlags};
+use rustix::io::retry_on_intr;
+use rustix::net::{
+    recvmsg, sendmsg, socketpair, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage,
+    RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
+    UCred,
+};
 
 fn errno() -> c_int {
     unsafe { *libc::__errno_location() }
@@ -24,25 +35,11 @@ fn strerror(errsv: c_int) -> String {
     }
 }
 
-// Retry a syscall returning an int on EINTR (mirrors TEMP_FAILURE_RETRY).
-fn tfr_int(mut f: impl FnMut() -> c_int) -> c_int {
-    loop {
-        let r = f();
-        if r == -1 && errno() == libc::EINTR {
-            continue;
-        }
-        return r;
-    }
-}
-
-fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
-    loop {
-        let r = f();
-        if r == -1 && errno() == libc::EINTR {
-            continue;
-        }
-        return r;
-    }
+// Bridge a rustix error back into the C-style errno that the surrounding code
+// (and errno()/die_with_error()) reads. The linux_raw backend does not touch
+// the libc errno, so we set it explicitly to preserve the -1/errno contract.
+fn set_errno_from(e: rustix::io::Errno) {
+    set_errno(e.raw_os_error());
 }
 
 pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
@@ -313,50 +310,53 @@ pub fn xasprintf(formatted: &str) -> CString {
 pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
     let mut res = 0;
 
-    let self_fd = c"self/fd";
-    let dfd = tfr_int(|| unsafe {
-        libc::openat(
-            proc_fd,
-            self_fd.as_ptr(),
-            libc::O_DIRECTORY
-                | libc::O_RDONLY
-                | libc::O_NONBLOCK
-                | libc::O_CLOEXEC
-                | libc::O_NOCTTY,
+    let proc = unsafe { BorrowedFd::borrow_raw(proc_fd) };
+    let dfd = match retry_on_intr(|| {
+        rustix::fs::openat(
+            proc,
+            c"self/fd",
+            OFlags::DIRECTORY
+                | OFlags::RDONLY
+                | OFlags::NONBLOCK
+                | OFlags::CLOEXEC
+                | OFlags::NOCTTY,
+            Mode::empty(),
         )
-    });
-    if dfd == -1 {
-        return res;
-    }
+    }) {
+        Ok(fd) => fd,
+        Err(_) => return res,
+    };
 
-    let d = unsafe { libc::fdopendir(dfd) };
-    if !d.is_null() {
-        loop {
-            let de = unsafe { libc::readdir(d) };
-            if de.is_null() {
-                break;
-            }
-            let name = unsafe { CStr::from_ptr((*de).d_name.as_ptr()) };
-            let name = name.to_bytes();
+    // The directory fd is consumed by `Dir`; remember its raw value so we can
+    // skip it during iteration (mirroring the C `dirfd(d)` check).
+    let dirfd_raw = dfd.as_raw_fd();
+    if let Ok(mut dir) = Dir::new(dfd) {
+        while let Some(entry) = dir.read() {
+            let entry = match entry {
+                Ok(e) => e,
+                // readdir() returning an error is treated like end-of-directory.
+                Err(_) => break,
+            };
+            let name = entry.file_name().to_bytes();
 
             if name.first() == Some(&b'.') {
                 continue;
             }
 
-            set_errno(0);
-            let mut end: *mut c_char = std::ptr::null_mut();
-            let l = unsafe { libc::strtol((*de).d_name.as_ptr(), &mut end, 10) };
-            if errno() != 0 || end.is_null() || unsafe { *end } != 0 {
-                continue;
-            }
+            // The C code uses strtol() and requires the whole name to be a
+            // decimal number with no trailing garbage and no overflow.
+            let l: i64 = match std::str::from_utf8(name).ok().and_then(|s| s.parse().ok()) {
+                Some(v) => v,
+                None => continue,
+            };
 
             let fd = l as c_int;
 
-            if fd as libc::c_long != l {
+            if fd as i64 != l {
                 continue;
             }
 
-            if fd == unsafe { libc::dirfd(d) } {
+            if fd == dirfd_raw {
                 continue;
             }
 
@@ -366,7 +366,6 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
             }
         }
 
-        unsafe { libc::closedir(d) };
         return res;
     }
 
@@ -391,20 +390,24 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
     let mut off = 0usize;
     let mut len = content.len();
 
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     while len > 0 {
-        let res = unsafe { libc::write(fd, content[off..].as_ptr() as *const c_void, len) };
-        if res < 0 && errno() == libc::EINTR {
-            continue;
-        }
-        if res <= 0 {
-            if res == 0 {
+        match rustix::io::write(fd, &content[off..]) {
+            Ok(0) => {
                 // Unexpected short write, should not happen when writing to a file.
                 set_errno(libc::ENOSPC);
+                return -1;
             }
-            return -1;
+            Ok(n) => {
+                len -= n;
+                off += n;
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                set_errno_from(e);
+                return -1;
+            }
         }
-        len -= res as usize;
-        off += res as usize;
     }
 
     0
@@ -414,19 +417,25 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
 // [spec:bubblewrap:def:utils.write-file-at-fn]
 // [spec:bubblewrap:sem:utils.write-file-at-fn]
 pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
-    let fd =
-        tfr_int(|| unsafe { libc::openat(dfd, path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC, 0) });
-    if fd == -1 {
-        return -1;
-    }
+    let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
+    let fd = match retry_on_intr(|| {
+        rustix::fs::openat(dirfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            return -1;
+        }
+    };
 
     let mut res = 0;
     if let Some(content) = content {
-        res = write_to_fd(fd, content.to_bytes());
+        res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
     }
 
+    // Preserve the errno from the write across the (rustix) close on drop.
     let errsv = errno();
-    unsafe { libc::close(fd) };
+    drop(fd);
     set_errno(errsv);
 
     res
@@ -436,18 +445,28 @@ pub fn write_file_at(dfd: c_int, path: &CStr, content: Option<&CStr>) -> c_int {
 // [spec:bubblewrap:def:utils.create-file-fn]
 // [spec:bubblewrap:sem:utils.create-file-fn]
 pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c_int {
-    let fd = tfr_int(|| unsafe { libc::creat(path.as_ptr(), mode) });
-    if fd == -1 {
-        return -1;
-    }
+    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
+    let fd = match retry_on_intr(|| {
+        rustix::fs::open(
+            path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            Mode::from_bits_retain(mode as _),
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            return -1;
+        }
+    };
 
     let mut res = 0;
     if let Some(content) = content {
-        res = write_to_fd(fd, content.to_bytes());
+        res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
     }
 
     let errsv = errno();
-    unsafe { libc::close(fd) };
+    drop(fd);
     set_errno(errsv);
 
     res
@@ -456,16 +475,15 @@ pub fn create_file(path: &CStr, mode: libc::mode_t, content: Option<&CStr>) -> c
 // [spec:bubblewrap:def:utils.ensure-file-fn]
 // [spec:bubblewrap:sem:utils.ensure-file-fn]
 pub fn ensure_file(path: &CStr, mode: libc::mode_t) -> c_int {
-    let mut buf: libc::stat = unsafe { std::mem::zeroed() };
-
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
     // acceptable mount point; a dangling symlink shows up as S_ISLNK.
-    if unsafe { libc::stat(path.as_ptr(), &mut buf) } == 0
-        && (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
-        && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
-    {
-        return 0;
+    if let Ok(buf) = rustix::fs::stat(path) {
+        if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
+            && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
+        {
+            return 0;
+        }
     }
 
     if create_file(path, mode, None) != 0 && errno() != libc::EEXIST {
@@ -483,20 +501,22 @@ const BUFSIZE: usize = 8192;
 pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
     let mut buffer = [0u8; BUFSIZE];
 
+    let src = unsafe { BorrowedFd::borrow_raw(sfd) };
     loop {
-        let bytes_read = unsafe { libc::read(sfd, buffer.as_mut_ptr() as *mut c_void, BUFSIZE) };
-        if bytes_read == -1 {
-            if errno() == libc::EINTR {
-                continue;
+        let bytes_read = match rustix::io::read(src, &mut buffer) {
+            Ok(n) => n,
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => {
+                set_errno_from(e);
+                return -1;
             }
-            return -1;
-        }
+        };
 
         if bytes_read == 0 {
             break;
         }
 
-        if write_to_fd(dfd, &buffer[..bytes_read as usize]) != 0 {
+        if write_to_fd(dfd, &buffer[..bytes_read]) != 0 {
             return -1;
         }
     }
@@ -508,25 +528,37 @@ pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
 // [spec:bubblewrap:def:utils.copy-file-fn]
 // [spec:bubblewrap:sem:utils.copy-file-fn]
 pub fn copy_file(src_path: &CStr, dst_path: &CStr, mode: libc::mode_t) -> c_int {
-    let sfd =
-        tfr_int(|| unsafe { libc::open(src_path.as_ptr(), libc::O_CLOEXEC | libc::O_RDONLY) });
-    if sfd == -1 {
-        return -1;
-    }
+    let sfd = match retry_on_intr(|| {
+        rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            return -1;
+        }
+    };
 
-    let dfd = tfr_int(|| unsafe { libc::creat(dst_path.as_ptr(), mode) });
-    if dfd == -1 {
-        let errsv = errno();
-        unsafe { libc::close(sfd) };
-        set_errno(errsv);
-        return -1;
-    }
+    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
+    let dfd = match retry_on_intr(|| {
+        rustix::fs::open(
+            dst_path,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            Mode::from_bits_retain(mode as _),
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            drop(sfd);
+            return -1;
+        }
+    };
 
-    let res = copy_file_data(sfd, dfd);
+    let res = copy_file_data(sfd.as_raw_fd(), dfd.as_raw_fd());
 
     let errsv = errno();
-    unsafe { libc::close(sfd) };
-    unsafe { libc::close(dfd) };
+    drop(sfd);
+    drop(dfd);
     set_errno(errsv);
 
     res
@@ -541,6 +573,7 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
     let mut data_len: libc::ssize_t = 4080;
     data.resize(data_len as usize, 0);
 
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     loop {
         if data_len == data_read + 1 {
             if data_len > libc::ssize_t::MAX / 2 {
@@ -552,17 +585,15 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
             data.resize(data_len as usize, 0);
         }
 
-        let res = tfr_ssize(|| unsafe {
-            libc::read(
-                fd,
-                data[data_read as usize..].as_mut_ptr() as *mut c_void,
-                (data_len - data_read - 1) as usize,
-            )
-        });
-
-        if res < 0 {
-            return None;
-        }
+        let start = data_read as usize;
+        let count = (data_len - data_read - 1) as usize;
+        let res = match retry_on_intr(|| rustix::io::read(fd, &mut data[start..start + count])) {
+            Ok(n) => n as libc::ssize_t,
+            Err(e) => {
+                set_errno_from(e);
+                return None;
+            }
+        };
 
         data_read += res;
 
@@ -581,16 +612,21 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
 // [spec:bubblewrap:def:utils.load-file-at-fn]
 // [spec:bubblewrap:sem:utils.load-file-at-fn]
 pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
-    let fd =
-        tfr_int(|| unsafe { libc::openat(dfd, path.as_ptr(), libc::O_CLOEXEC | libc::O_RDONLY) });
-    if fd == -1 {
-        return None;
-    }
+    let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
+    let fd = match retry_on_intr(|| {
+        rustix::fs::openat(dirfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            return None;
+        }
+    };
 
-    let data = load_file_data(fd);
+    let data = load_file_data(fd.as_raw_fd());
 
     let errsv = errno();
-    unsafe { libc::close(fd) };
+    drop(fd);
     set_errno(errsv);
 
     data
@@ -600,11 +636,13 @@ pub fn load_file_at(dfd: c_int, path: &CStr) -> Option<Vec<u8>> {
 // [spec:bubblewrap:def:utils.get-file-mode-fn]
 // [spec:bubblewrap:sem:utils.get-file-mode-fn]
 pub fn get_file_mode(pathname: &CStr) -> c_int {
-    let mut buf: libc::stat = unsafe { std::mem::zeroed() };
-
-    if unsafe { libc::stat(pathname.as_ptr(), &mut buf) } != 0 {
-        return -1;
-    }
+    let buf = match rustix::fs::stat(pathname) {
+        Ok(buf) => buf,
+        Err(e) => {
+            set_errno_from(e);
+            return -1;
+        }
+    };
 
     (buf.st_mode & libc::S_IFMT) as c_int
 }
@@ -612,12 +650,10 @@ pub fn get_file_mode(pathname: &CStr) -> c_int {
 // [spec:bubblewrap:def:utils.ensure-dir-fn]
 // [spec:bubblewrap:sem:utils.ensure-dir-fn]
 pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
-    let mut buf: libc::stat = unsafe { std::mem::zeroed() };
-
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
     // NFS). We follow symlinks: it's OK if path is a symlink to a directory.
-    if unsafe { libc::stat(path.as_ptr(), &mut buf) } == 0 {
+    if let Ok(buf) = rustix::fs::stat(path) {
         if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
             set_errno(libc::ENOTDIR);
             return -1;
@@ -626,8 +662,11 @@ pub fn ensure_dir(path: &CStr, mode: libc::mode_t) -> c_int {
         return 0;
     }
 
-    if unsafe { libc::mkdir(path.as_ptr(), mode) } == -1 && errno() != libc::EEXIST {
-        return -1;
+    if let Err(e) = rustix::fs::mkdir(path, Mode::from_bits_retain(mode as _)) {
+        set_errno_from(e);
+        if e != rustix::io::Errno::EXIST {
+            return -1;
+        }
     }
 
     0
@@ -695,70 +734,49 @@ pub fn mkdir_with_parents(pathname: &CStr, mode: libc::mode_t, create_last: bool
 // [spec:bubblewrap:def:utils.send-pid-on-socket-fn]
 // [spec:bubblewrap:sem:utils.send-pid-on-socket-fn]
 pub fn send_pid_on_socket(sockfd: c_int) {
-    let mut buf = [0u8; 1];
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut c_void,
-        iov_len: buf.len(),
+    let buf = [0u8; 1];
+    let iov = [IoSlice::new(&buf)];
+
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut cmsg_buf = SendAncillaryBuffer::new(&mut space);
+    let cred = UCred {
+        pid: rustix::process::getpid(),
+        uid: rustix::process::geteuid(),
+        gid: rustix::process::getegid(),
     };
-    let control_len_snd = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) };
-    let mut control_buf_snd = vec![0u8; control_len_snd as usize];
+    cmsg_buf.push(SendAncillaryMessage::ScmCredentials(cred));
 
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control_buf_snd.as_mut_ptr() as *mut c_void;
-    msg.msg_controllen = control_len_snd as _;
-
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_CREDENTIALS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::ucred>() as u32) as _;
-
-        let cred = libc::ucred {
-            pid: libc::getpid(),
-            uid: libc::geteuid(),
-            gid: libc::getegid(),
-        };
-        std::ptr::copy_nonoverlapping(
-            &cred as *const libc::ucred as *const u8,
-            libc::CMSG_DATA(cmsg),
-            std::mem::size_of::<libc::ucred>(),
-        );
-
-        if tfr_ssize(|| libc::sendmsg(sockfd, &msg, 0)) < 0 {
-            die_with_error("Can't send pid");
-        }
+    let sockfd = unsafe { BorrowedFd::borrow_raw(sockfd) };
+    if let Err(e) = retry_on_intr(|| sendmsg(sockfd, &iov, &mut cmsg_buf, SendFlags::empty())) {
+        set_errno_from(e);
+        die_with_error("Can't send pid");
     }
 }
 
 // [spec:bubblewrap:def:utils.create-pid-socketpair-fn]
 // [spec:bubblewrap:sem:utils.create-pid-socketpair-fn]
 pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
-    let enable: c_int = 1;
+    let (sock0, sock1) = match socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            set_errno_from(e);
+            die_with_error("Can't create intermediate pids socket");
+        }
+    };
 
-    if unsafe {
-        libc::socketpair(
-            libc::AF_UNIX,
-            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
-            0,
-            sockets.as_mut_ptr(),
-        )
-    } != 0
-    {
-        die_with_error("Can't create intermediate pids socket");
-    }
+    // Keep raw int fds (the C contract); ownership is intentionally leaked so
+    // the fds stay open for the caller.
+    sockets[0] = sock0.into_raw_fd();
+    sockets[1] = sock1.into_raw_fd();
 
-    if unsafe {
-        libc::setsockopt(
-            sockets[0],
-            libc::SOL_SOCKET,
-            libc::SO_PASSCRED,
-            &enable as *const c_int as *const c_void,
-            std::mem::size_of::<c_int>() as libc::socklen_t,
-        )
-    } < 0
-    {
+    let sock0 = unsafe { BorrowedFd::borrow_raw(sockets[0]) };
+    if let Err(e) = rustix::net::sockopt::set_socket_passcred(sock0, true) {
+        set_errno_from(e);
         die_with_error("Can't set SO_PASSCRED");
     }
 }
@@ -767,46 +785,30 @@ pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
 // [spec:bubblewrap:sem:utils.read-pid-from-socket-fn]
 pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
     let mut recv_buf = [0u8; 1];
-    let mut iov = libc::iovec {
-        iov_base: recv_buf.as_mut_ptr() as *mut c_void,
-        iov_len: recv_buf.len(),
-    };
-    let control_len_rcv = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::ucred>() as u32) };
-    let mut control_buf_rcv = vec![0u8; control_len_rcv as usize];
+    let mut iov = [IoSliceMut::new(&mut recv_buf)];
 
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control_buf_rcv.as_mut_ptr() as *mut c_void;
-    msg.msg_controllen = control_len_rcv as _;
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
+    let mut cmsg_buf = RecvAncillaryBuffer::new(&mut space);
 
-    unsafe {
-        if tfr_ssize(|| libc::recvmsg(sockfd, &mut msg, 0)) < 0 {
-            die_with_error("Can't read pid from socket");
-        }
+    let fd = unsafe { BorrowedFd::borrow_raw(sockfd) };
+    if let Err(e) = retry_on_intr(|| recvmsg(fd, &mut iov, &mut cmsg_buf, RecvFlags::empty())) {
+        set_errno_from(e);
+        die_with_error("Can't read pid from socket");
+    }
 
-        if msg.msg_controllen == 0 {
-            die("Unexpected short read from pid socket");
-        }
-
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            let payload_len = (*cmsg).cmsg_len as u32 - libc::CMSG_LEN(0);
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_CREDENTIALS
-                && payload_len == std::mem::size_of::<libc::ucred>() as u32
-            {
-                let mut cred: libc::ucred = std::mem::zeroed();
-                std::ptr::copy_nonoverlapping(
-                    libc::CMSG_DATA(cmsg),
-                    &mut cred as *mut libc::ucred as *mut u8,
-                    std::mem::size_of::<libc::ucred>(),
-                );
-                return cred.pid;
-            }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+    // No ancillary data at all corresponds to the C `msg_controllen == 0` case.
+    let mut saw_any = false;
+    for msg in cmsg_buf.drain() {
+        saw_any = true;
+        if let RecvAncillaryMessage::ScmCredentials(cred) = msg {
+            return cred.pid.as_raw_pid();
         }
     }
+
+    if !saw_any {
+        die("Unexpected short read from pid socket");
+    }
+
     die("No pid returned on socket");
 }
 
@@ -814,29 +816,13 @@ pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
 // [spec:bubblewrap:def:utils.readlink-malloc-fn]
 // [spec:bubblewrap:sem:utils.readlink-malloc-fn]
 pub fn readlink_malloc(pathname: &CStr) -> Option<CString> {
-    let mut size: usize = 50;
-    let mut value: Vec<u8> = Vec::new();
-
-    loop {
-        if size > usize::MAX / 2 {
-            die("Symbolic link target pathname too long");
-        }
-        size *= 2;
-        value.resize(size, 0);
-        let n = unsafe {
-            libc::readlink(
-                pathname.as_ptr(),
-                value.as_mut_ptr() as *mut c_char,
-                size - 1,
-            )
-        };
-        if n < 0 {
-            return None;
-        }
-        if size - 2 >= n as usize {
-            value[n as usize] = 0;
-            value.truncate(n as usize);
-            return Some(CString::new(value).unwrap());
+    // rustix::fs::readlink grows its buffer internally and returns a NUL-
+    // terminated CString of the link target (never containing an interior NUL).
+    match rustix::fs::readlink(pathname, Vec::new()) {
+        Ok(target) => Some(target),
+        Err(e) => {
+            set_errno_from(e);
+            None
         }
     }
 }

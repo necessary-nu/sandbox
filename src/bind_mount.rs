@@ -10,6 +10,11 @@ use std::ffi::{c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::process;
 use std::sync::atomic::Ordering;
 
+use rustix::fd::AsRawFd;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::retry_on_intr;
+use rustix::mount::{mount, MountFlags};
+
 use crate::utils::{
     die, die_with_error, get_oldroot_path, has_path_prefix, load_file_at, mount_strerror,
     path_equal, readlink_malloc, warn, xasprintf, xstrdup, BWRAP_LEVEL_PREFIX,
@@ -29,6 +34,13 @@ fn strerror(errsv: c_int) -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+// Bridge a rustix error back into the C-style errno that the surrounding code
+// (and the caller's die_with_bind_result) reads. The linux_raw backend does
+// not touch the libc errno, so we set it explicitly.
+fn set_errno_from(e: rustix::io::Errno) {
+    set_errno(e.raw_os_error());
 }
 
 // [spec:bubblewrap:def:bind-mount.bind-option-t]
@@ -558,16 +570,16 @@ pub fn bind_mount(
     let recursive = options.contains(BindOptions::RECURSIVE);
 
     if let Some(src) = src {
-        if unsafe {
-            libc::mount(
-                src.as_ptr(),
-                dest.as_ptr(),
-                std::ptr::null(),
-                libc::MS_SILENT | libc::MS_BIND | (if recursive { libc::MS_REC } else { 0 }),
-                std::ptr::null(),
-            )
-        } != 0
-        {
+        let flags = MountFlags::SILENT
+            | MountFlags::BIND
+            | if recursive {
+                MountFlags::REC
+            } else {
+                MountFlags::empty()
+            };
+        // The filesystem type is ignored by the kernel for bind mounts.
+        if let Err(e) = mount(src, dest, c"", flags, None) {
+            set_errno_from(e);
             return ErrorMount;
         }
     }
@@ -581,19 +593,25 @@ pub fn bind_mount(
     let resolved_dest = unsafe { CStr::from_ptr(resolved_dest_ptr).to_owned() };
     unsafe { libc::free(resolved_dest_ptr as *mut c_void) };
 
-    let dest_fd = loop {
-        let fd = unsafe { libc::open(resolved_dest.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
-        if fd == -1 && errno() == libc::EINTR {
-            continue;
+    let dest_fd_owned = match retry_on_intr(|| {
+        rustix::fs::open(
+            &resolved_dest,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            set_errno_from(e);
+            if let Some(fp) = failing_path.as_deref_mut() {
+                *fp = Some(resolved_dest);
+            }
+            return ErrorReopenDest;
         }
-        break fd;
     };
-    if dest_fd < 0 {
-        if let Some(fp) = failing_path.as_deref_mut() {
-            *fp = Some(resolved_dest);
-        }
-        return ErrorReopenDest;
-    }
+    // Keep the raw fd; the owned handle stays alive until the end of the
+    // function so /proc/self/fd/N remains valid for the readlink below.
+    let dest_fd = dest_fd_owned.as_raw_fd();
 
     // If we are in a case-insensitive filesystem, mountinfo might contain a
     // different case combination of the path we requested to mount.
@@ -636,22 +654,18 @@ pub fn bind_mount(
         | (if devices { 0 } else { libc::MS_NODEV })
         | libc::MS_NOSUID
         | (if readonly { libc::MS_RDONLY } else { 0 });
-    if new_flags != current_flags
-        && unsafe {
-            libc::mount(
-                c"none".as_ptr(),
-                resolved_dest.as_ptr(),
-                std::ptr::null(),
-                libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags,
-                std::ptr::null(),
-            )
-        } != 0
-    {
-        if let Some(fp) = failing_path.as_deref_mut() {
-            *fp = Some(resolved_dest);
-        }
+    if new_flags != current_flags {
+        let flags = MountFlags::from_bits_retain(
+            (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
+        );
+        if let Err(e) = mount(c"none", &resolved_dest, c"", flags, None) {
+            set_errno_from(e);
+            if let Some(fp) = failing_path.as_deref_mut() {
+                *fp = Some(resolved_dest);
+            }
 
-        return ErrorRemountDest;
+            return ErrorRemountDest;
+        }
     }
 
     // We need to work around the fact that a bind mount does not apply the flags, so we need to manually
@@ -667,17 +681,12 @@ pub fn bind_mount(
                 | (if readonly { libc::MS_RDONLY } else { 0 });
             if new_flags != current_flags {
                 let mp = mount_tab[i].mountpoint.as_deref().unwrap();
-                if unsafe {
-                    libc::mount(
-                        c"none".as_ptr(),
-                        mp.as_ptr(),
-                        std::ptr::null(),
-                        libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags,
-                        std::ptr::null(),
-                    )
-                } != 0
-                {
-                    let saved = errno();
+                let flags = MountFlags::from_bits_retain(
+                    (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
+                );
+                if let Err(e) = mount(c"none", mp, c"", flags, None) {
+                    let saved = e.raw_os_error();
+                    set_errno(saved);
                     // If we can't read the mountpoint we can't remount it, but that should
                     // be safe to ignore because its not something the user can access.
                     if saved != libc::EACCES {
