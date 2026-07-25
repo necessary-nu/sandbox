@@ -18,12 +18,17 @@
 // is to report as an argument.
 //
 // `c_int` survives only where a value really is handed to (or comes back from)
-// libc: the `setenv` overwrite flag and the raw `pivot_root` status.
+// libc: the raw `pivot_root` status.
+//
+// The environment is read and written through `std::env`; only `clearenv` stays
+// on libc, as std has no equivalent (see `xclearenv`).
 
-use std::ffi::{c_int, c_void, CStr, CString};
+use std::env;
+use std::ffi::{c_int, c_void, CStr, CString, OsStr};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -156,23 +161,39 @@ pub fn xclearenv() {
     }
 }
 
+// The two conditions under which setenv(3)/unsetenv(3) fail with EINVAL: an
+// empty name, or one containing '='. (A `&CStr` can hold neither a NULL nor an
+// embedded NUL, so those C failure modes cannot arise here.) `env::set_var` and
+// `env::remove_var` *panic* on exactly these names instead of reporting the
+// failure the C code checks for, so they are rejected before the call and
+// reported the way C did.
+fn env_name_is_valid(name: &CStr) -> bool {
+    let bytes = name.to_bytes();
+    !bytes.is_empty() && !bytes.contains(&b'=')
+}
+
 pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
-    // SAFETY: same environment-mutation reasoning as `xclearenv`. `env::set_var`
-    // is not usable here: it panics on an invalid name instead of reporting the
-    // failure the C code checks for, and it cannot express `overwrite == 0`.
-    // The pointers come from live `&CStr`s and are only read by `setenv`.
-    if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), overwrite as c_int) } != 0 {
+    if !env_name_is_valid(name) {
         die("setenv failed");
     }
+
+    let name = OsStr::from_bytes(name.to_bytes());
+
+    // `env::set_var` always overwrites, so `overwrite == 0` becomes the
+    // "leave any existing value alone" check setenv(3) does for us.
+    if !overwrite && env::var_os(name).is_some() {
+        return;
+    }
+
+    env::set_var(name, OsStr::from_bytes(value.to_bytes()));
 }
 
 pub fn xunsetenv(name: &CStr) {
-    // SAFETY: same environment-mutation reasoning as `xclearenv`.
-    // `env::remove_var` returns no status, so the C failure check could not be
-    // reproduced with it. The pointer comes from a live `&CStr`.
-    if unsafe { libc::unsetenv(name.as_ptr()) } != 0 {
+    if !env_name_is_valid(name) {
         die("unsetenv failed");
     }
+
+    env::remove_var(OsStr::from_bytes(name.to_bytes()));
 }
 
 pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
@@ -268,9 +289,14 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
         return;
     }
 
-    // SAFETY: `sysconf` is a pure query with no safe wrapper (rustix exposes
-    // no _SC_OPEN_MAX equivalent, and getrlimit(RLIMIT_NOFILE) is not the same
-    // value); it takes a plain int and touches no caller memory.
+    // Left on libc: rustix exposes no _SC_OPEN_MAX. The nearest equivalent,
+    // getrlimit(RLIMIT_NOFILE), is what glibc derives this from, but not by a
+    // relation this code can restate: glibc truncates `rlim_cur` to `int`
+    // (so RLIM_INFINITY comes back as -1, i.e. "walk nothing"), while rustix
+    // models the same limit as `Option<u64>`. Rather than guess at the
+    // conversion for this fallback walk, the query stays as it was.
+    // SAFETY: `sysconf` is a pure query; it takes a plain int and touches no
+    // caller memory.
     let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as RawFd;
 
     let mut fd = 0;

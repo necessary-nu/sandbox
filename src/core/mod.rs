@@ -2,11 +2,17 @@
 // shared library modules (utils, bind_mount, network) and carries the sandbox
 // setup, argument parsing, and child-monitoring logic.
 //
-// Syscalls go through `rustix` where it can express them exactly; the raw
-// `clone`, seccomp, and capability calls stay on `libc` because their flag
-// words and status ints have no faithful typed equivalent. The C control flow,
-// mount flags, and ordering are mirrored exactly — the ordering of capability
-// drops, uid/gid map writes, and the pivot_root sequences is load-bearing.
+// Syscalls go through `rustix` where it can express them exactly. What stays on
+// `libc` stays because nothing else expresses it: the raw `clone` and
+// `pivot_root` syscalls, `fork`/`execvp`, the signal machinery (`sigaction`,
+// `sigprocmask`, `signalfd`), `prctl` (seccomp, caps, NO_NEW_PRIVS, PDEATHSIG,
+// CHILD_SUBREAPER), the capability calls, the newroot bind whose exact flag
+// word rustix's typed mount API cannot carry, `setuid`/`setgid` (rustix offers
+// only the per-thread kernel calls), and the closes of descriptors named on the
+// command line, which are numbers rather than owned handles. The C control
+// flow, mount flags, and ordering are mirrored exactly — the ordering of
+// capability drops, uid/gid map writes, and the pivot_root sequences is
+// load-bearing.
 //
 // Arguments are parsed by a `clap` front end over an arity table, with a
 // pre-pass that splices `--args` fd streams; matched options are replayed in
@@ -28,9 +34,10 @@
 // exemption lists, and the descriptors that live in both processes after the
 // clone with no single owner (the exit-status eventfd, the setup-finished
 // pipe). Counts and sizes are `usize`, flag sets the `bitflags` types, and exit
-// codes `i32`. The `c_*` types survive only where a value really crosses into
-// libc: errno, wait(2) status words, the `#[repr(C)]` capability/seccomp
-// structs, and the `clone`/`prctl` flag words.
+// codes `i32`. A wait(2) status word is the typed `rustix::process::
+// WaitStatus`. The `c_*` types survive only where a value really crosses into
+// libc: errno, the `#[repr(C)]` capability/seccomp structs, and the
+// `clone`/`prctl` flag words.
 //
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
 // of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
@@ -44,8 +51,11 @@
 // `die_with_*` family explicitly; the only errno left is what a raw libc call
 // sets, read back through `io::Error::last_os_error()` at the call itself.
 //
-// This module itself holds only the pieces every submodule shares: the EINTR
-// retry helpers and the handful of C constants.
+// The EINTR retry that C wrote as TEMP_FAILURE_RETRY is `rustix::io::
+// retry_on_intr` at the call sites that need it.
+//
+// This module itself holds only the pieces every submodule shares: the handful
+// of C constants.
 
 mod args;
 mod caps;
@@ -55,32 +65,6 @@ mod seccomp;
 mod state;
 
 pub use lifecycle::run;
-
-use std::ffi::c_int;
-use std::io;
-
-// Retry a syscall returning an int on EINTR (mirrors TEMP_FAILURE_RETRY).
-// `last_os_error()` is read only right after the call reported its failure
-// sentinel, which is the one point at which errno is meaningful.
-fn tfr_int(mut f: impl FnMut() -> c_int) -> c_int {
-    loop {
-        let r = f();
-        if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return r;
-    }
-}
-
-fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
-    loop {
-        let r = f();
-        if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return r;
-    }
-}
 
 // Local constants not present in the libc crate.
 // Reported by --version; taken from Cargo.toml so the two cannot drift.

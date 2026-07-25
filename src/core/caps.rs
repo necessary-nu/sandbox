@@ -4,14 +4,16 @@
 // switching user, and writing the uid/gid maps.
 
 use crate::utils;
-use utils::{die, die_with_error, path_to_cstring, write_file_at};
+use utils::{die, die_with_error, write_file_at};
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::io;
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+use rustix::fs::{openat, Mode, OFlags};
 
 use super::state::State;
 
@@ -248,8 +250,14 @@ pub(super) fn switch_to_user_with_privs(st: &State) {
 
     // If we switched to a new user namespace it may allow other uids/gids.
     if st.opt_userns_fd != -1 {
+        // Left on libc: rustix deliberately does not wrap setuid()/setgid()
+        // (they are in its `not_implemented` list). Its `set_thread_uid` /
+        // `set_thread_gid` are the raw kernel calls, which change only the
+        // calling *thread*'s credentials; glibc's setuid()/setgid() broadcast
+        // the change to the whole process. Credential changes in a sandbox are
+        // not a place to swap one for the other.
         // SAFETY: setuid()/setgid() take an id by value and change only this
-        // (single-threaded) process's credentials.
+        // process's credentials.
         if st.opt_sandbox_uid != st.real_uid && unsafe { libc::setuid(st.opt_sandbox_uid) } < 0 {
             die_with_error(
                 &format!("unable to switch to uid {}", st.opt_sandbox_uid),
@@ -297,18 +305,10 @@ pub(super) fn write_uid_gid_map(
         PathBuf::from(format!("{pid}"))
     };
 
-    // SAFETY: st.proc_fd() is the process's own /proc handle and `dir_c` is a
-    // NUL-terminated local. The returned descriptor is taken over immediately,
-    // so it is closed on every path out of this function.
-    let dir_c = path_to_cstring(&dir);
-    let dir_fd = unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) };
-    if dir_fd < 0 {
-        die_with_error(
-            &format!("open /proc/{} failed", dir.display()),
-            io::Error::last_os_error(),
-        );
-    }
-    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    // Relative to the process's own /proc handle. The descriptor comes back
+    // owned, so it is closed on every path out of this function.
+    let dir_fd = openat(st.proc_fd(), &dir, OFlags::PATH, Mode::empty())
+        .unwrap_or_else(|e| die_with_error(&format!("open /proc/{} failed", dir.display()), e));
 
     let overflow_uid = st.overflow_uid;
     let overflow_gid = st.overflow_gid;

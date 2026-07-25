@@ -10,18 +10,23 @@ use utils::{
     read_pid_from_socket, send_pid_on_socket, write_to_fd, xasprintf,
 };
 
-use std::ffi::{c_char, c_int, c_short, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, CStr, CString};
 use std::io;
 use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use rustix::fs::{mkdir, stat, statat, AtFlags, Mode};
-use rustix::io::Errno;
+use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags};
+use rustix::fs::{
+    fcntl_lock, mkdir, open, openat, stat, statat, AtFlags, FlockOperation, Mode, OFlags,
+};
+use rustix::io::{retry_on_intr, Errno};
 use rustix::mount::{
     mount, mount_change, unmount, MountFlags, MountPropagationFlags, UnmountFlags,
 };
+use rustix::process::{umask, wait, WaitOptions, WaitStatus};
+use rustix::termios::{isatty, ttyname};
 use rustix::thread::{move_into_link_name_space, unshare_unsafe, LinkNameSpaceType, UnshareFlags};
 
 use super::args::{c_strtol, parse_args, print_version_and_exit, usage};
@@ -32,7 +37,7 @@ use super::caps::{
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
 use super::seccomp::{seccomp_program_new, seccomp_programs_apply};
 use super::state::State;
-use super::{tfr_int, tfr_ssize, EXIT_FAILURE};
+use super::EXIT_FAILURE;
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
 // to the current process when our parent dies.
@@ -51,7 +56,6 @@ fn block_sigchild() {
     // sigset_t is immediately initialised by sigemptyset().
     unsafe {
         let mut mask: libc::sigset_t = mem::zeroed();
-        let mut status: c_int = 0;
 
         libc::sigemptyset(&mut mask);
         libc::sigaddset(&mut mask, libc::SIGCHLD);
@@ -59,10 +63,12 @@ fn block_sigchild() {
         if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
             die_with_error("sigprocmask", io::Error::last_os_error());
         }
-
-        // Reap any outstanding zombies that we may have inherited
-        while libc::waitpid(-1, &mut status, libc::WNOHANG) > 0 {}
     }
+
+    // Reap any outstanding zombies that we may have inherited. `wait` is
+    // waitpid(-1, ...), and the C loop ran while it reported a reaped child
+    // (a 0 return, i.e. `Ok(None)` here, and an error both ended it).
+    while matches!(wait(WaitOptions::NOHANG), Ok(Some(_))) {}
 }
 
 fn unblock_sigchild() {
@@ -105,16 +111,18 @@ unsafe fn close_extra_fds(extra_fds: &[RawFd], fd: RawFd) {
     libc::close(fd);
 }
 
-// `status` is a wait(2) status word, so it stays `c_int` for the W* macros.
-fn propagate_exit_status(status: c_int) -> i32 {
-    if libc::WIFEXITED(status) {
-        return libc::WEXITSTATUS(status);
+// The wait(2) status word, as the typed `WaitStatus` the wait helpers return.
+// `exit_status()` / `terminating_signal()` are WIFEXITED + WEXITSTATUS and
+// WIFSIGNALED + WTERMSIG.
+fn propagate_exit_status(status: WaitStatus) -> i32 {
+    if let Some(code) = status.exit_status() {
+        return code;
     }
 
     // The process died of a signal, we can't really report that, but we can at
     // least be bash-compatible: 128+n if terminated by signal n.
-    if libc::WIFSIGNALED(status) {
-        return 128 + libc::WTERMSIG(status);
+    if let Some(signal) = status.terminating_signal() {
+        return 128 + signal;
     }
 
     // Weird?
@@ -146,14 +154,15 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
         return;
     }
 
-    let s = tfr_ssize(|| libc::read(setup_finished_fd, data.as_mut_ptr() as *mut c_void, 2));
-    if s == -1 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EAGAIN) {
-            die_with_error("read eventfd", err);
-        }
-    }
-    if s != 1 {
+    // The caller keeps this descriptor open across the call.
+    let fd = BorrowedFd::borrow_raw(setup_finished_fd);
+    let s = match retry_on_intr(|| rustix::io::read(fd, &mut data)) {
+        Ok(n) => Some(n),
+        // A would-block read reported no byte, as the C's -1 did.
+        Err(Errno::AGAIN) => None,
+        Err(e) => die_with_error("read eventfd", e),
+    };
+    if s != Some(1) {
         // Is 0 if pipe closed before exec, is 2 if closed after exec.
         return;
     }
@@ -179,16 +188,10 @@ unsafe fn monitor_child(
     child_pid: libc::pid_t,
     setup_finished_fd: RawFd,
 ) -> i32 {
-    let mut val: u64 = 0;
     let mut mask: libc::sigset_t = mem::zeroed();
-    let mut fds: [libc::pollfd; 2] = mem::zeroed();
 
-    let mut fdsi: libc::signalfd_siginfo = mem::zeroed();
     let mut dont_close: [RawFd; 4] = [-1, -1, -1, -1];
     let mut j: usize = 0;
-    let exitc;
-    // A wait(2) status word filled in by waitpid().
-    let mut died_status: c_int = 0;
 
     // Close all extra fds in the monitoring process. Any passed in fds have been
     // passed on to the child anyway.
@@ -226,65 +229,73 @@ unsafe fn monitor_child(
     // after the mass close above, so nothing else can be closing it by number.
     let signal_fd = OwnedFd::from_raw_fd(signal_fd);
 
-    let num_fds = if event_fd != -1 { 2 } else { 1 };
-    fds[0].fd = signal_fd.as_raw_fd();
-    fds[0].events = libc::POLLIN;
-    if event_fd != -1 {
-        fds[1].fd = event_fd;
-        fds[1].events = libc::POLLIN;
+    // The C built a two-element pollfd array and passed a length of 1 or 2;
+    // here the descriptors are the elements of the slice that is polled. The
+    // -1 "no eventfd" sentinel becomes `None`, as it is not a descriptor a
+    // `BorrowedFd` may hold.
+    let event_fd_borrowed = if event_fd != -1 {
+        Some(BorrowedFd::borrow_raw(event_fd))
+    } else {
+        None
+    };
+    let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(2);
+    fds.push(PollFd::from_borrowed_fd(signal_fd.as_fd(), PollFlags::IN));
+    if let Some(fd) = event_fd_borrowed {
+        fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
     }
 
     loop {
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        let res = libc::poll(fds.as_mut_ptr(), num_fds as libc::nfds_t, -1);
-        if res == -1 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                die_with_error("poll", err);
+        // No timeout, as the C's -1. The revents the kernel fills in are never
+        // read (both descriptors are read unconditionally below), which is why
+        // the C zeroed them and then ignored them too. rustix issues this as
+        // ppoll(2) with a NULL timeout and a NULL sigmask, which is what the
+        // kernel makes of poll(fds, n, -1) anyway; no signal is unblocked for
+        // the duration, so the wait is the same one.
+        if let Err(e) = poll(&mut fds, None) {
+            if e != Errno::INTR {
+                die_with_error("poll", e);
             }
         }
 
         // Always read from the eventfd first, if pid 2 died then pid 1 often
         // dies too, and we could race, reporting that first and we'd lose the
         // real exit status.
-        if event_fd != -1 {
-            let s = libc::read(event_fd, &mut val as *mut u64 as *mut c_void, 8);
-            if s == -1 {
-                let err = io::Error::last_os_error();
-                if !matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
-                    die_with_error("read eventfd", err);
+        if let Some(fd) = event_fd_borrowed {
+            let mut val = [0u8; 8];
+            match rustix::io::read(fd, &mut val) {
+                // Only a full 8-byte read carries a status.
+                Ok(8) => {
+                    let exitc = u64::from_ne_bytes(val) as i32 - 1;
+                    report_child_exit_status(st, exitc, setup_finished_fd);
+                    return exitc;
                 }
-            } else if s == 8 {
-                exitc = val as i32 - 1;
-                report_child_exit_status(st, exitc, setup_finished_fd);
-                return exitc;
+                Ok(_) => {}
+                Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+                Err(e) => die_with_error("read eventfd", e),
             }
         }
 
         // We need to read the signal_fd, or it will keep polling as read,
         // however we ignore the details as we get them from waitpid below.
-        let s = libc::read(
-            signal_fd.as_raw_fd(),
-            &mut fdsi as *mut libc::signalfd_siginfo as *mut c_void,
-            mem::size_of::<libc::signalfd_siginfo>(),
-        );
-        if s == -1 {
-            let err = io::Error::last_os_error();
-            if !matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
-                die_with_error("read signalfd", err);
-            }
+        // Only the length read matters, so a buffer the size of the struct
+        // stands in for it.
+        let mut fdsi = [0u8; mem::size_of::<libc::signalfd_siginfo>()];
+        match rustix::io::read(signal_fd.as_fd(), &mut fdsi) {
+            Ok(_) => {}
+            Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+            Err(e) => die_with_error("read signalfd", e),
         }
 
         // We may actually get several sigchld compressed into one SIGCHLD, so
         // we have to handle all of them.
         loop {
-            let died_pid = libc::waitpid(-1, &mut died_status, libc::WNOHANG);
-            if died_pid <= 0 {
+            // `wait` is waitpid(-1, ...); as in the C, both a 0 return (nothing
+            // to reap, i.e. `Ok(None)`) and an error end the inner loop.
+            let Ok(Some((died_pid, died_status))) = wait(WaitOptions::NOHANG) else {
                 break;
-            }
+            };
             // We may be getting sigchild from other children too. Ignore them.
-            if died_pid == child_pid {
+            if died_pid.as_raw_nonzero().get() == child_pid {
                 let exitc = propagate_exit_status(died_status);
                 report_child_exit_status(st, exitc, setup_finished_fd);
                 return exitc;
@@ -305,34 +316,34 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
 
     let mut k = 0;
     while k < st.lock_files.len() {
-        let path = path_to_cstring(&st.lock_files[k].path);
-        let fd = tfr_int(|| libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC));
-        if fd == -1 {
+        // open() hands back the descriptor owned; the lock below keeps it (and
+        // therefore the lock) until this function drops it.
+        let fd = retry_on_intr(|| {
+            open(
+                &st.lock_files[k].path,
+                OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .unwrap_or_else(|e| {
             die_with_error(
                 &format!(
                     "Unable to open lock file {}",
                     st.lock_files[k].path.display()
                 ),
-                io::Error::last_os_error(),
-            );
-        }
-        // SAFETY: open() just handed us this descriptor, so we own it; the
-        // lock file below keeps it (and therefore the lock) until this
-        // function drops it.
-        let fd = OwnedFd::from_raw_fd(fd);
+                e,
+            )
+        });
 
-        let l = libc::flock {
-            l_type: libc::F_RDLCK as c_short,
-            l_whence: libc::SEEK_SET as c_short,
-            l_start: 0,
-            l_len: 0,
-            l_pid: 0,
-        };
-
-        if tfr_int(|| libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &l)) < 0 {
+        // fcntl(fd, F_SETLK, { F_RDLCK, SEEK_SET, 0, 0, 0 }): a non-blocking
+        // shared lock on the whole file, which is exactly this operation
+        // (rustix always writes SEEK_SET / l_start 0 / l_len 0 too).
+        if let Err(e) =
+            retry_on_intr(|| fcntl_lock(fd.as_fd(), FlockOperation::NonBlockingLockShared))
+        {
             die_with_error(
                 &format!("Unable to lock file {}", st.lock_files[k].path.display()),
-                io::Error::last_os_error(),
+                e,
             );
         }
 
@@ -348,29 +359,27 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
     seccomp_programs_apply(st);
 
     loop {
-        let mut status: c_int = 0;
-        let child = tfr_int(|| libc::wait(&mut status));
-        if child == initial_pid {
-            initial_exit_status = propagate_exit_status(status);
+        // `wait` is waitpid(-1, ...) with no options; the EINTR the C loop
+        // absorbed by falling through to the next iteration is retried here.
+        match retry_on_intr(|| wait(WaitOptions::empty())) {
+            Ok(Some((child, status))) => {
+                if child.as_raw_nonzero().get() == initial_pid {
+                    initial_exit_status = propagate_exit_status(status);
 
-            if event_fd != -1 {
-                let val: u64 = initial_exit_status as u64 + 1;
-                let _res = tfr_int(|| {
-                    libc::write(event_fd, &val as *const u64 as *const c_void, 8) as c_int
-                });
-                // Ignore res, if e.g. the parent died and closed event_fd we
-                // don't want to error out here.
-            }
-        }
-
-        if child == -1 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EINTR) {
-                if err.raw_os_error() != Some(libc::ECHILD) {
-                    die_with_error("init wait()", err);
+                    if event_fd != -1 {
+                        let val: u64 = initial_exit_status as u64 + 1;
+                        let fd = BorrowedFd::borrow_raw(event_fd);
+                        let _res = retry_on_intr(|| rustix::io::write(fd, &val.to_ne_bytes()));
+                        // Ignore res, if e.g. the parent died and closed event_fd we
+                        // don't want to error out here.
+                    }
                 }
-                break;
             }
+            // Without WNOHANG the kernel only returns once a child has changed
+            // state, so this cannot happen; the C's `child == 0` looped too.
+            Ok(None) => {}
+            Err(Errno::CHILD) => break,
+            Err(e) => die_with_error("init wait()", e),
         }
     }
 
@@ -407,21 +416,10 @@ fn read_overflowids(st: &mut State) {
 
 fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     let dir = PathBuf::from(format!("{pid}/ns"));
-    // SAFETY: st.proc_fd is the process's own /proc handle and `dir_c` is a
-    // NUL-terminated local.
-    let dir_c = path_to_cstring(&dir);
-    let ns_fd =
-        tfr_int(|| unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) });
-
-    if ns_fd < 0 {
-        die_with_error(
-            &format!("open /proc/{}/ns failed", dir.display()),
-            io::Error::last_os_error(),
-        );
-    }
-    // SAFETY: openat() just handed us this descriptor, so we own it; it is
-    // closed by dropping it at the end of this function.
-    let ns_fd = unsafe { OwnedFd::from_raw_fd(ns_fd) };
+    // Relative to the process's own /proc handle. The descriptor comes back
+    // owned and is closed by dropping it at the end of this function.
+    let ns_fd = retry_on_intr(|| openat(st.proc_fd(), &dir, OFlags::PATH, Mode::empty()))
+        .unwrap_or_else(|e| die_with_error(&format!("open /proc/{}/ns failed", dir.display()), e));
 
     for idx in 0..st.ns_infos.len() {
         // if we don't unshare this ns, ignore it
@@ -507,14 +505,16 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
 
     st.argv0 = argv.first().map(|a| cstr_to_path(a).to_owned());
 
-    // SAFETY: ttyname() returns a pointer to a static buffer (or NULL); it is
-    // copied out before anything else can overwrite it.
-    unsafe {
-        if libc::isatty(1) != 0 {
-            let tty = libc::ttyname(1);
-            if !tty.is_null() {
-                st.host_tty_dev = Some(cstr_to_path(CStr::from_ptr(tty)).to_owned());
-            }
+    // isatty(1) / ttyname(1), on stdout. A ttyname() that fails (the C's NULL)
+    // simply leaves us without a host tty, as it did there — and that is the
+    // conservative direction: without one, /dev/console is left unbound rather
+    // than bound to a guess. rustix reads the name out of /proc/self/fd, which
+    // is where glibc looks first; only glibc's fallback scan of /dev (for a
+    // host with no /proc) is not reproduced.
+    let stdout = rustix::stdio::stdout();
+    if isatty(stdout) {
+        if let Ok(tty) = ttyname(stdout, Vec::new()) {
+            st.host_tty_dev = Some(cstr_to_path(&tty).to_owned());
         }
     }
 }
@@ -630,16 +630,12 @@ fn validate_opts_and_defaults(st: &mut State, cmd: &[CString]) {
 }
 
 fn open_proc_fd(st: &mut State) {
-    // Keep an fd to /proc open for the pivot_root dance, etc.
-    // SAFETY: the path is a NUL-terminated literal.
-    let proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
-    if proc_fd == -1 {
-        die_with_error("Can't open /proc", io::Error::last_os_error());
-    }
-    // SAFETY: open() just handed us this descriptor, so `State` owns it from
-    // here on; it is closed before the exec (or handed to the mass close in
-    // the monitor / pid 1 processes, see State::release_owned_fds()).
-    st.proc_fd = Some(unsafe { OwnedFd::from_raw_fd(proc_fd) });
+    // Keep an fd to /proc open for the pivot_root dance, etc. `State` owns the
+    // descriptor from here on; it is closed before the exec (or handed to the
+    // mass close in the monitor / pid 1 processes, see release_owned_fds()).
+    let proc_fd = retry_on_intr(|| open(c"/proc", OFlags::PATH, Mode::empty()))
+        .unwrap_or_else(|e| die_with_error("Can't open /proc", e));
+    st.proc_fd = Some(proc_fd);
 }
 
 /// The eventfd used to hand the sandbox's exit status back from `do_init`;
@@ -654,11 +650,10 @@ fn create_event_fd(st: &State) -> RawFd {
     let mut event_fd: RawFd = -1;
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
-        // SAFETY: eventfd() takes no pointers.
-        event_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if event_fd == -1 {
-            die_with_error("eventfd()", io::Error::last_os_error());
-        }
+        // Released to a bare number straight away: see the note above.
+        event_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
+            .unwrap_or_else(|e| die_with_error("eventfd()", e))
+            .into_raw_fd();
     }
 
     event_fd
@@ -712,15 +707,10 @@ fn build_clone_flags(st: &mut State) -> c_int {
 fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
     let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
 
-    // SAFETY: eventfd() takes no pointers.
-    let child_wait_fd: RawFd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
-    if child_wait_fd == -1 {
-        die_with_error("eventfd()", io::Error::last_os_error());
-    }
-    // SAFETY: eventfd() just handed us this descriptor. Each side of the clone
-    // below owns its own copy and closes it explicitly once the handshake is
-    // done, so it is safe to own here.
-    let child_wait_fd = unsafe { OwnedFd::from_raw_fd(child_wait_fd) };
+    // Each side of the clone below owns its own copy of this descriptor and
+    // closes it explicitly once the handshake is done, so it is owned here.
+    let child_wait_fd =
+        eventfd(0, EventfdFlags::CLOEXEC).unwrap_or_else(|e| die_with_error("eventfd()", e));
 
     // Track whether pre-exec setup finished if we're reporting process exit.
     //
@@ -854,27 +844,18 @@ fn run_monitor_parent(
 
     if st.opt_userns_block_fd != -1 {
         let mut b = [0u8; 1];
-        // SAFETY: the read lands in `b`, which is big enough; the fd is
-        // ours and is not used after the close.
+        // SAFETY: the fd is ours, stays open across the read, and is not used
+        // after the close.
         unsafe {
-            let _ =
-                tfr_ssize(|| libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            let fd = BorrowedFd::borrow_raw(st.opt_userns_block_fd);
+            let _ = retry_on_intr(|| rustix::io::read(fd, &mut b));
             libc::close(st.opt_userns_block_fd);
         }
     }
 
     // Let child run now that the uid maps are set up
     let val: u64 = 1;
-    // SAFETY: the eventfd write reads 8 bytes out of `val`.
-    unsafe {
-        let _res = tfr_int(|| {
-            libc::write(
-                child_wait_fd.as_raw_fd(),
-                &val as *const u64 as *const c_void,
-                8,
-            ) as c_int
-        });
-    }
+    let _res = retry_on_intr(|| rustix::io::write(child_wait_fd.as_fd(), &val.to_ne_bytes()));
     // Closes it, before the mass close in monitor_child() runs.
     drop(child_wait_fd);
 
@@ -936,15 +917,8 @@ fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: OwnedFd) {
     }
 
     // Wait for the parent to init uid/gid maps and drop caps
-    let mut wval: u64 = 0;
-    // SAFETY: the eventfd read lands in the 8 bytes of `wval`.
-    unsafe {
-        let _res = libc::read(
-            child_wait_fd.as_raw_fd(),
-            &mut wval as *mut u64 as *mut c_void,
-            8,
-        );
-    }
+    let mut wval = [0u8; 8];
+    let _res = rustix::io::read(child_wait_fd.as_fd(), &mut wval);
     // Closes it, as the C did right after the read.
     drop(child_wait_fd);
 
@@ -992,9 +966,8 @@ fn write_child_uid_gid_map(st: &State) -> (libc::uid_t, libc::gid_t) {
 /// pivot_root: the tmpfs that becomes the new /, its newroot and oldroot
 /// directories, and the --tmp-overlay upper/work dirs. Returns the umask we
 /// replaced and the cwd we inherited from the host.
-fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<PathBuf>) {
-    // SAFETY: umask() takes no pointers.
-    let old_umask: libc::mode_t = unsafe { libc::umask(0) };
+fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (Mode, Option<PathBuf>) {
+    let old_umask: Mode = umask(Mode::empty());
 
     // Need to do this before the chroot, but after we're the real uid
     resolve_symlinks_in_ops(st);
@@ -1107,15 +1080,10 @@ fn pivot_into_newroot() {
 
     // Second pivot: make /newroot the real root and get rid of /oldroot.
     {
-        // SAFETY: the path is a NUL-terminated literal.
+        // Owned, and so closed by dropping it at the end of this block.
         let oldrootfd =
-            tfr_int(|| unsafe { libc::open(c"/".as_ptr(), libc::O_DIRECTORY | libc::O_RDONLY) });
-        if oldrootfd < 0 {
-            die_with_error("can't open /", io::Error::last_os_error());
-        }
-        // SAFETY: open() just handed us this descriptor, so we own it; it is
-        // closed by dropping it at the end of this block.
-        let oldrootfd = unsafe { OwnedFd::from_raw_fd(oldrootfd) };
+            retry_on_intr(|| open(c"/", OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty()))
+                .unwrap_or_else(|e| die_with_error("can't open /", e));
         if let Err(e) = rustix::process::chdir(Path::new("/newroot")) {
             die_with_error("chdir /newroot", e);
         }
@@ -1155,25 +1123,19 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
     {
         // Here we create a second level userns inside the first one.
         if st.opt_disable_userns {
-            // SAFETY: proc_fd is this process's own /proc handle and the
-            // relative path is a NUL-terminated literal.
-            let sysctl_fd = tfr_int(|| unsafe {
-                libc::openat(
-                    st.proc_fd().as_raw_fd(),
-                    c"sys/user/max_user_namespaces".as_ptr(),
-                    libc::O_WRONLY,
+            // Relative to this process's own /proc handle. Owned, and so
+            // closed by dropping it below.
+            let sysctl_fd = retry_on_intr(|| {
+                openat(
+                    st.proc_fd(),
+                    c"sys/user/max_user_namespaces",
+                    OFlags::WRONLY,
+                    Mode::empty(),
                 )
+            })
+            .unwrap_or_else(|e| {
+                die_with_error("cannot open /proc/sys/user/max_user_namespaces", e)
             });
-
-            if sysctl_fd < 0 {
-                die_with_error(
-                    "cannot open /proc/sys/user/max_user_namespaces",
-                    io::Error::last_os_error(),
-                );
-            }
-            // SAFETY: openat() just handed us this descriptor, so we own it;
-            // it is closed by dropping it below.
-            let sysctl_fd = unsafe { OwnedFd::from_raw_fd(sysctl_fd) };
 
             write_to_fd(sysctl_fd.as_fd(), b"1")
                 .unwrap_or_else(|e| die_with_error("sysctl user.max_user_namespaces = 1", e));
@@ -1215,10 +1177,11 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
 fn wait_block_fd_and_load_seccomp(st: &mut State) {
     if st.opt_block_fd != -1 {
         let mut b = [0u8; 1];
-        // SAFETY: the read lands in `b`, which is big enough; the fd is ours
-        // and is not used after the close.
+        // SAFETY: the fd is ours, stays open across the read, and is not used
+        // after the close.
         unsafe {
-            let _ = tfr_ssize(|| libc::read(st.opt_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            let fd = BorrowedFd::borrow_raw(st.opt_block_fd);
+            let _ = retry_on_intr(|| rustix::io::read(fd, &mut b));
             libc::close(st.opt_block_fd);
         }
     }
@@ -1240,12 +1203,11 @@ fn wait_block_fd_and_load_seccomp(st: &mut State) {
 /// it as $PWD), then optionally start a new session and set the exec label.
 fn restore_umask_and_enter_cwd(
     st: &State,
-    old_umask: libc::mode_t,
+    old_umask: Mode,
     old_cwd: Option<PathBuf>,
     cmd: &[CString],
 ) {
-    // SAFETY: umask() takes no pointers.
-    unsafe { libc::umask(old_umask) };
+    umask(old_umask);
 
     let mut new_cwd: PathBuf = PathBuf::from("/");
     if let Some(chdir_path) = &st.opt_chdir_path {
@@ -1260,25 +1222,22 @@ fn restore_umask_and_enter_cwd(
         // If the old cwd is mapped in the sandbox, go there
         new_cwd = old_cwd.unwrap();
     } else {
-        // If the old cwd is not mapped, go to home
-        // SAFETY: getenv() returns a pointer into the environment block (or
-        // NULL); it is copied out before anything can modify the environment.
-        unsafe {
-            let home = libc::getenv(c"HOME".as_ptr());
-            if !home.is_null() {
-                let home = cstr_to_path(CStr::from_ptr(home)).to_owned();
-                if rustix::process::chdir(&home).is_ok() {
-                    new_cwd = home;
-                }
+        // If the old cwd is not mapped, go to home. An unset $HOME (the C's
+        // NULL getenv()) leaves new_cwd at "/".
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            if rustix::process::chdir(&home).is_ok() {
+                new_cwd = home;
             }
         }
     }
     // PWD is an environment variable, so it goes to setenv() as C bytes.
     utils::xsetenv(c"PWD", &path_to_cstring(&new_cwd), true);
 
-    // SAFETY: setsid() takes no pointers.
-    if st.opt_new_session && unsafe { libc::setsid() } == -1 {
-        die_with_error("setsid", io::Error::last_os_error());
+    if st.opt_new_session {
+        if let Err(e) = rustix::process::setsid() {
+            die_with_error("setsid", e);
+        }
     }
 
     if !utils::label_exec(opt_exec_label_opt(st)) {

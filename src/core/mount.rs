@@ -7,7 +7,7 @@ use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
 use utils::{
     copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
     ensure_dir, ensure_file, get_file_mode, get_newroot_path, get_oldroot_path, mkdir_with_parents,
-    path_append, path_bytes, path_child, path_to_cstring, readlink_malloc,
+    path_append, path_bytes, path_child, readlink_malloc,
 };
 
 use std::ffi::{c_char, CStr, CString};
@@ -15,7 +15,9 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{access, chmod, fstat, lstat, mkdir, symlink, unlink, Access, Mode};
+use rustix::fs::{
+    access, chmod, fchmod, fstat, lstat, mkdir, symlink, unlink, Access, Mode, OFlags,
+};
 use rustix::mount::{mount, MountFlags};
 
 use super::state::SetupOpType::*;
@@ -455,18 +457,15 @@ fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
 fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
     assert!(st.ops[i].perms <= 0o7777);
 
-    // SAFETY: `dest_c` is a NUL-terminated local holding the path.
-    let dest_c = path_to_cstring(dest);
-    let dest_fd = unsafe { libc::creat(dest_c.as_ptr(), st.ops[i].perms as libc::mode_t) };
-    if dest_fd == -1 {
-        die_with_error(
-            &format!("Can't create file {}", op_dest.display()),
-            io::Error::last_os_error(),
-        );
-    }
-    // SAFETY: creat() just handed us this descriptor, so we own it; it is
-    // closed by dropping it at the end of this function.
-    let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
+    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode). The
+    // descriptor comes back owned and is closed by dropping it at the end of
+    // this function.
+    let dest_fd = rustix::fs::open(
+        dest,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+        Mode::from_bits_retain(st.ops[i].perms),
+    )
+    .unwrap_or_else(|e| die_with_error(&format!("Can't create file {}", op_dest.display()), e));
 
     let src_fd = st.ops[i].fd.take().expect("--file op without an fd");
     copy_file_data(src_fd.as_fd(), dest_fd.as_fd()).unwrap_or_else(|e| {
@@ -495,15 +494,14 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
     // closed by dropping it below.
     let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
 
-    // SAFETY: dest_fd was just opened by mkstemp().
-    if unsafe { libc::fchmod(dest_fd.as_raw_fd(), st.ops[i].perms as libc::mode_t) } != 0 {
+    if let Err(e) = fchmod(dest_fd.as_fd(), Mode::from_bits_retain(st.ops[i].perms)) {
         die_with_error(
             &format!(
                 "Can't set mode {} on file to be used for {}",
                 octal_hash(st.ops[i].perms),
                 op_dest.display()
             ),
-            io::Error::last_os_error(),
+            e,
         );
     }
 
