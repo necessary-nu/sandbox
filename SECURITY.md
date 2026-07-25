@@ -1,5 +1,16 @@
 ## Security and Disclosure Information Policy for the sandbox Project
 
+### Reporting a vulnerability
+
+Report suspected vulnerabilities privately to <security@necessary.nu>, rather
+than in a public issue.
+
+Please read the rest of this document first. The most common report is that a
+sandbox built with a particular set of arguments does not contain the process
+inside it — which, as described below, usually means those arguments do not
+express the security model the caller wanted, not that `sandbox` has a
+vulnerability.
+
 ### System security
 
 `sandbox` is not a security boundary between the user and the OS,

@@ -64,6 +64,16 @@ fn run(extra: &[&str]) -> Output {
         .expect("failed to spawn sandbox")
 }
 
+/// Run sandbox (base + extra) with extra environment variables set.
+fn run_with_env(extra: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(sandbox_bin());
+    cmd.args(base()).args(extra).stdin(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("failed to spawn sandbox")
+}
+
 /// Run sandbox (base + extra) feeding `data` on the child's stdin (fd 0).
 fn run_stdin(extra: &[&str], data: &[u8]) -> Output {
     let mut child = Command::new(sandbox_bin())
@@ -756,6 +766,55 @@ fn level_prefix() {
     assert!(
         combined.contains("<4>sandbox: Only the last --chdir option will take effect"),
         "combined output: {combined}"
+    );
+}
+
+// Diagnostics are plain text when stderr is not a terminal: the tests capture
+// it through a pipe, so any SGR escape here would also land in a log file or
+// the journal.
+#[test]
+fn diagnostics_are_uncoloured_when_redirected() {
+    let out = run(&["--chdir", "/", "--chdir", "/", "true"]);
+    let combined = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        combined.contains("sandbox: Only the last --chdir option will take effect"),
+        "combined output: {combined}"
+    );
+    assert!(
+        !combined.contains('\x1b'),
+        "escape sequences in redirected output: {combined:?}"
+    );
+}
+
+// RUST_LOG selects verbosity. Raising the threshold above `warn` drops the
+// warning, without changing what the run actually does.
+#[test]
+fn rust_log_filters_diagnostics() {
+    let out = run_with_env(
+        &["--chdir", "/", "--chdir", "/", "true"],
+        &[("RUST_LOG", "error")],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("Only the last --chdir option"),
+        "warning survived RUST_LOG=error: {}",
+        stderr(&out)
+    );
+}
+
+// A malformed RUST_LOG falls back to the default filter rather than being
+// fatal: a typo in a debugging variable must not stop a sandbox being built.
+#[test]
+fn malformed_rust_log_is_not_fatal() {
+    let out = run_with_env(
+        &["--chdir", "/", "--chdir", "/", "true"],
+        &[("RUST_LOG", "!!!bogus:::")],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).contains("Only the last --chdir option will take effect"),
+        "default filter not restored: {}",
+        stderr(&out)
     );
 }
 

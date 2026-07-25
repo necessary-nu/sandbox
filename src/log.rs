@@ -8,11 +8,17 @@
 //!
 //! The format deliberately does not look like `tracing`'s default. These are a
 //! command-line tool's diagnostics, so they are a bare `sandbox: message` --
-//! no timestamp, no target, no level name, no colour -- optionally preceded by
-//! the syslog severity in angle brackets for a reader that classifies lines by
-//! it, such as the systemd journal.
+//! no timestamp, no target, no level name -- optionally preceded by the syslog
+//! severity in angle brackets for a reader that classifies lines by it, such as
+//! the systemd journal. On a terminal the `sandbox:` tag is coloured by
+//! severity; when stderr is redirected it is not, so a captured log is plain
+//! text.
+//!
+//! Verbosity is `RUST_LOG`, which defaults to `warn` -- the warnings and errors
+//! this crate emits today, and nothing else.
 
 use std::fmt;
+use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -20,6 +26,7 @@ use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::EnvFilter;
 
 /// Whether diagnostics carry a syslog level prefix, e.g. `<3>` for an error.
 ///
@@ -61,9 +68,26 @@ fn syslog_severity(level: Level) -> i32 {
     }
 }
 
+/// The SGR colour a severity is shown in on a terminal. Errors red, warnings
+/// yellow; anything more detailed is incidental and stays the default colour so
+/// it does not compete with the two levels that matter.
+fn severity_colour(level: Level) -> Option<&'static str> {
+    match level {
+        Level::ERROR => Some("\x1b[31m"),
+        Level::WARN => Some("\x1b[33m"),
+        Level::INFO | Level::DEBUG | Level::TRACE => None,
+    }
+}
+
+const SGR_RESET: &str = "\x1b[0m";
+
 /// Renders an event as the one line of stderr a user actually sees.
 struct SandboxFormat {
     level_prefix: LevelPrefix,
+    /// Whether to colour the tag. Decided once, from whether stderr is a
+    /// terminal; a custom event format renders the whole line itself, so the
+    /// builder's `with_ansi` does not reach this.
+    ansi: bool,
 }
 
 impl<S, N> FormatEvent<S, N> for SandboxFormat
@@ -77,12 +101,20 @@ where
         mut writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
+        let level = *event.metadata().level();
+
+        // The angle-bracket prefix is for a machine, so it is never coloured
+        // even when the rest of the line is.
         if self.level_prefix.enabled() {
-            let severity = syslog_severity(*event.metadata().level());
-            write!(writer, "<{severity}>")?;
+            write!(writer, "<{}>", syslog_severity(level))?;
         }
 
-        writer.write_str("sandbox: ")?;
+        // Only the tag is coloured. The message keeps the terminal's default
+        // colour, so a path or an errno in it reads the way it was written.
+        match severity_colour(level).filter(|_| self.ansi) {
+            Some(colour) => write!(writer, "{colour}sandbox:{SGR_RESET} ")?,
+            None => writer.write_str("sandbox: ")?,
+        }
 
         // Every event in this crate carries its whole text as the message
         // field, so this writes the message and nothing else.
@@ -106,14 +138,26 @@ pub fn init() -> LevelPrefix {
     let _ = tracing_subscriber::fmt()
         .event_format(SandboxFormat {
             level_prefix: level_prefix.clone(),
+            // Colour is for a person reading a terminal. Redirected stderr is
+            // something else reading it -- a log file, a pipe, the journal --
+            // and escape sequences there are corruption, not decoration.
+            ansi: std::io::stderr().is_terminal(),
         })
         .with_writer(std::io::stderr)
-        // Diagnostics are not filtered by level: the crate emits only warnings
-        // and errors, and both always warrant reporting.
-        .with_max_level(Level::TRACE)
+        .with_env_filter(env_filter())
         .try_init();
 
     level_prefix
+}
+
+/// The verbosity filter: `RUST_LOG` if it is set and well-formed, otherwise
+/// warnings and errors.
+///
+/// A malformed `RUST_LOG` falls back to the default rather than being fatal --
+/// a typo in a debugging environment variable is no reason to refuse to build
+/// a sandbox.
+fn env_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
 }
 
 #[cfg(test)]
@@ -129,6 +173,18 @@ mod tests {
         assert_eq!(syslog_severity(Level::INFO), 6);
         assert_eq!(syslog_severity(Level::DEBUG), 7);
         assert_eq!(syslog_severity(Level::TRACE), 7);
+    }
+
+    #[test]
+    fn only_the_two_reported_levels_are_coloured() {
+        // Errors and warnings are what this crate emits and what a person
+        // scanning a terminal needs to tell apart; anything more detailed is
+        // debugging output and stays the default colour.
+        assert_eq!(severity_colour(Level::ERROR), Some("\x1b[31m"));
+        assert_eq!(severity_colour(Level::WARN), Some("\x1b[33m"));
+        assert_eq!(severity_colour(Level::INFO), None);
+        assert_eq!(severity_colour(Level::DEBUG), None);
+        assert_eq!(severity_colour(Level::TRACE), None);
     }
 
     #[test]
