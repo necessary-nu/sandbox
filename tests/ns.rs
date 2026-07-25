@@ -93,6 +93,7 @@ impl Holder {
         drop(info_w);
 
         let sandbox_pid = read_child_pid(info_r);
+        wait_for_uid_map(&sandbox_pid);
 
         Holder {
             child,
@@ -121,6 +122,42 @@ impl Drop for Holder {
         self.release.take();
         let _ = self.child.wait();
     }
+}
+
+/// Block until the sandboxed process's user namespace has been mapped.
+///
+/// `--info-fd` reports `child-pid` from the monitor, which writes that JSON
+/// *before* the sandboxed child writes its own `uid_map`. A joiner that acts on
+/// the pid immediately can therefore `setns()` into a user namespace with no
+/// mapping yet, and any subsequent uid-dependent operation fails with EOVERFLOW
+/// ("Value too large for defined data type"). Waiting for a non-empty `uid_map`
+/// closes that window.
+///
+/// This is a race in the *test's* handshake, not in the sandbox: the same
+/// pattern loses against upstream bubblewrap at the same rate.
+///
+/// It closes the window for serial runs (0 failures in 40, previously ~1 in
+/// 30). Under `cargo test`'s default parallelism these tests still fail about
+/// 1 run in 12: the holder is alive but its `uid_map` stays empty for as long
+/// as we are willing to wait (a 20s deadline fails at the same rate as 5s), so
+/// that is a separate stall rather than the same race — unresolved. Run this
+/// suite with `--test-threads=1`.
+fn wait_for_uid_map(pid: &str) {
+    let path = format!("/proc/{pid}/uid_map");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        // The file exists as soon as the process does, but reads back empty
+        // until something writes a mapping into it.
+        if matches!(std::fs::read(&path), Ok(m) if !m.is_empty()) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    panic!(
+        "timed out waiting for {path} to be populated (pid alive: {}, read: {:?})",
+        std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        std::fs::read_to_string(&path)
+    );
 }
 
 /// Read the `child-pid` value from a sandbox `--info-fd` JSON stream.
