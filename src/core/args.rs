@@ -249,6 +249,21 @@ pub(super) fn c_strtoul(bytes: &[u8], base: u32) -> (u64, usize, bool) {
 
 // Parse an fd/number argument like the C helper pattern; the flag is false if
 // the string is empty or was not fully consumed.
+/// A parsed value narrowed to `i32`, or `None` if it does not fit.
+///
+/// The C assigned strtol's `long` straight into an `int` and then tested the
+/// result for negativity, so a value at or above 2^32 wrapped past the test:
+/// `--uid 4294967296` became uid 0 rather than being rejected. Range-checking
+/// before the cast keeps the accepted set the same (0..=i32::MAX) while
+/// refusing what used to wrap.
+fn narrow_to_i32(v: i64) -> Option<i32> {
+    if (0..=i64::from(i32::MAX)).contains(&v) {
+        Some(v as i32)
+    } else {
+        None
+    }
+}
+
 fn strtol_full(s: &CStr, base: u32) -> (i64, bool) {
     let bytes = s.to_bytes();
     let (v, consumed) = c_strtol(bytes, base);
@@ -409,7 +424,7 @@ fn build_command() -> clap::Command {
 // non-negative), dying with the same diagnostic otherwise.
 fn parse_fd_arg(c: &CStr) -> RawFd {
     let (v, ok) = strtol_full(c, 10);
-    let fd = v as RawFd;
+    let fd = narrow_to_i32(v).unwrap_or(-1);
     if !ok || fd < 0 {
         die(&format!("Invalid fd: {}", c.to_string_lossy()));
     }
@@ -475,7 +490,7 @@ fn expand_args(
             }
 
             let (the_fd_l, ok) = strtol_full(&argv[i + 1], 10);
-            let the_fd = the_fd_l as RawFd;
+            let the_fd = narrow_to_i32(the_fd_l).unwrap_or(-1);
             if !ok || the_fd < 0 {
                 die(&format!("Invalid fd: {}", argv[i + 1].to_string_lossy()));
             }
@@ -967,7 +982,7 @@ fn set_sandbox_uid(st: &mut State, val: &CStr) {
         warn_only_last_option("--uid");
     }
     let (the_uid_l, ok) = strtol_full(val, 10);
-    let the_uid = the_uid_l as i32;
+    let the_uid = narrow_to_i32(the_uid_l).unwrap_or(-1);
     if !ok || the_uid < 0 {
         die(&format!("Invalid uid: {}", val.to_string_lossy()));
     }
@@ -979,7 +994,7 @@ fn set_sandbox_gid(st: &mut State, val: &CStr) {
         warn_only_last_option("--gid");
     }
     let (the_gid_l, ok) = strtol_full(val, 10);
-    let the_gid = the_gid_l as i32;
+    let the_gid = narrow_to_i32(the_gid_l).unwrap_or(-1);
     if !ok || the_gid < 0 {
         die(&format!("Invalid gid: {}", val.to_string_lossy()));
     }
@@ -1158,4 +1173,34 @@ pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     }
 
     cmd
+}
+
+#[cfg(test)]
+mod narrowing_tests {
+    use super::*;
+
+    /// The C assigned strtol's `long` into an `int` and then tested for
+    /// negativity, so anything at or above 2^32 wrapped past the test — most
+    /// visibly `--uid 4294967296`, which became uid 0 instead of an error.
+    /// (Upstream bubblewrap still behaves that way.)
+    #[test]
+    fn out_of_range_values_do_not_wrap() {
+        // In range, boundaries included.
+        assert_eq!(narrow_to_i32(0), Some(0));
+        assert_eq!(narrow_to_i32(1000), Some(1000));
+        assert_eq!(narrow_to_i32(i64::from(i32::MAX)), Some(i32::MAX));
+
+        // Negative: rejected before, rejected now.
+        assert_eq!(narrow_to_i32(-1), None);
+
+        // Just past i32: wraps negative, so the `< 0` test already caught
+        // this one — it must keep erroring.
+        assert_eq!(narrow_to_i32(i64::from(i32::MAX) + 1), None);
+
+        // The wrapping cases. 2^32 landed on 0 and sailed through.
+        assert_eq!(narrow_to_i32(4_294_967_296), None);
+        assert_eq!(narrow_to_i32(4_294_967_297), None);
+        assert_eq!(narrow_to_i32(8_589_934_592), None);
+        assert_eq!(narrow_to_i32(i64::MAX), None);
+    }
 }
