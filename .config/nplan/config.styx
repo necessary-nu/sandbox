@@ -23,12 +23,8 @@ adoption {
 }
 
 quality {
-    // DEBT: core.rs is ~3900 lines and 89 functions — decomposing `run` traded
-    // complexity for function count, which is the right trade but leaves a
-    // god-file. It should be split into a `core/` module (caps, seccomp, mount
-    // ops, args, lifecycle, state); drop this back to 70 when that happens.
     function-density {
-        max-per-file 90
+        max-per-file 70
     }
     // DEBT: `setup_newroot` (the SETUP_* dispatch) and `process_option` (the
     // clap replay) are the two remaining large functions. `run` itself was

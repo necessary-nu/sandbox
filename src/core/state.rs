@@ -1,0 +1,281 @@
+// The sandbox's mutable state: the C file-scope globals gathered into one owned
+// `State`, the namespace table, and the owned forms of the C linked lists —
+// setup ops (with their type and flag words), lock files, and seccomp programs.
+
+use std::ffi::{CStr, CString};
+use std::os::fd::RawFd;
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// NsInfo
+// ---------------------------------------------------------------------------
+// The C code pairs each namespace with a pointer to the matching opt_unshare_*
+// global; here that decision is computed on demand from `State` (see
+// `ns_do_unshare`), so NsInfo only needs the name and the discovered id.
+pub(super) struct NsInfo {
+    pub(super) name: &'static CStr,
+    pub(super) id: libc::ino_t,
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+// The original's file-scope mutable globals, gathered into one owned
+// struct that is threaded through the code by reference. Option flags are set
+// once during argument parsing and read widely; the setup-ops / lock-files /
+// seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
+// owned `PathBuf`s where they name a path and owned `CString`s otherwise, with
+// C's `NULL` spelled `None`.
+pub(super) struct State {
+    // Kept to avoid getuid(), since the uid/gid changes at runtime.
+    pub(super) real_uid: libc::uid_t,
+    pub(super) real_gid: libc::gid_t,
+    pub(super) overflow_uid: libc::uid_t,
+    pub(super) overflow_gid: libc::gid_t,
+    pub(super) argv0: Option<PathBuf>,
+    pub(super) host_tty_dev: Option<PathBuf>,
+    pub(super) proc_fd: RawFd,
+    pub(super) opt_exec_label: Option<CString>,
+    pub(super) opt_file_label: Option<CString>,
+    pub(super) opt_as_pid_1: bool,
+
+    pub(super) opt_argv0: Option<CString>,
+    pub(super) opt_chdir_path: Option<PathBuf>,
+    pub(super) opt_assert_userns_disabled: bool,
+    pub(super) opt_disable_userns: bool,
+    pub(super) opt_unshare_user: bool,
+    pub(super) opt_unshare_user_try: bool,
+    pub(super) opt_unshare_pid: bool,
+    pub(super) opt_unshare_ipc: bool,
+    pub(super) opt_unshare_net: bool,
+    pub(super) opt_unshare_uts: bool,
+    pub(super) opt_unshare_cgroup: bool,
+    pub(super) opt_unshare_cgroup_try: bool,
+    pub(super) opt_needs_devpts: bool,
+    pub(super) opt_new_session: bool,
+    pub(super) opt_die_with_parent: bool,
+    pub(super) opt_sandbox_uid: libc::uid_t,
+    pub(super) opt_sandbox_gid: libc::gid_t,
+    pub(super) opt_sync_fd: RawFd,
+    pub(super) opt_block_fd: RawFd,
+    pub(super) opt_userns_block_fd: RawFd,
+    pub(super) opt_info_fd: RawFd,
+    pub(super) opt_json_status_fd: RawFd,
+    pub(super) opt_seccomp_fd: RawFd,
+    pub(super) opt_sandbox_hostname: Option<CString>,
+    // Owns the NUL-separated argument stream last read by `--args FD`; the
+    // arguments themselves are copied out of it, so it only has to outlive the
+    // read (C kept the buffer allocated for the process lifetime).
+    pub(super) opt_args_data: Vec<u8>,
+    pub(super) opt_userns_fd: RawFd,
+    pub(super) opt_userns2_fd: RawFd,
+    pub(super) opt_pidns_fd: RawFd,
+    pub(super) opt_tmp_overlay_count: usize,
+    // The pending `--perms` modifier: `None` until one is given, cleared again
+    // by the option that consumes it (C used a -1 sentinel).
+    pub(super) next_perms: Option<u32>,
+    pub(super) next_size_arg: usize,
+    pub(super) next_overlay_src_count: usize,
+    pub(super) opt_not_a_security_boundary: bool,
+
+    // Set if --cap-add or --cap-drop were used
+    pub(super) opt_cap_add_or_drop_used: bool,
+    // The capability set we'll target, used if above is true
+    pub(super) requested_caps: [u32; 2],
+
+    pub(super) ns_infos: [NsInfo; 6],
+    pub(super) ops: Vec<SetupOp>,
+    pub(super) lock_files: Vec<LockFile>,
+    pub(super) seccomp_programs: Vec<SeccompProgram>,
+}
+
+impl State {
+    pub(super) fn new() -> State {
+        State {
+            real_uid: 0,
+            real_gid: 0,
+            overflow_uid: 0,
+            overflow_gid: 0,
+            argv0: None,
+            host_tty_dev: None,
+            proc_fd: -1,
+            opt_exec_label: None,
+            opt_file_label: None,
+            opt_as_pid_1: false,
+
+            opt_argv0: None,
+            opt_chdir_path: None,
+            opt_assert_userns_disabled: false,
+            opt_disable_userns: false,
+            opt_unshare_user: false,
+            opt_unshare_user_try: false,
+            opt_unshare_pid: false,
+            opt_unshare_ipc: false,
+            opt_unshare_net: false,
+            opt_unshare_uts: false,
+            opt_unshare_cgroup: false,
+            opt_unshare_cgroup_try: false,
+            opt_needs_devpts: false,
+            opt_new_session: false,
+            opt_die_with_parent: false,
+            opt_sandbox_uid: libc::uid_t::MAX, // (uid_t) -1
+            opt_sandbox_gid: libc::gid_t::MAX, // (gid_t) -1
+            opt_sync_fd: -1,
+            opt_block_fd: -1,
+            opt_userns_block_fd: -1,
+            opt_info_fd: -1,
+            opt_json_status_fd: -1,
+            opt_seccomp_fd: -1,
+            opt_sandbox_hostname: None,
+            opt_args_data: Vec::new(),
+            opt_userns_fd: -1,
+            opt_userns2_fd: -1,
+            opt_pidns_fd: -1,
+            opt_tmp_overlay_count: 0,
+            next_perms: None,
+            next_size_arg: 0,
+            next_overlay_src_count: 0,
+            opt_not_a_security_boundary: false,
+
+            opt_cap_add_or_drop_used: false,
+            requested_caps: [0, 0],
+
+            // The order here is load-bearing: ns_do_unshare() maps each slot to
+            // the matching opt_unshare_* flag by index.
+            ns_infos: [
+                NsInfo {
+                    name: c"cgroup",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"ipc",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"mnt",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"net",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"pid",
+                    id: 0,
+                },
+                NsInfo {
+                    name: c"uts",
+                    id: 0,
+                },
+            ],
+            ops: Vec::new(),
+            lock_files: Vec::new(),
+            seccomp_programs: Vec::new(),
+        }
+    }
+
+    // Whether the namespace in ns_infos[idx] should be recorded. `None` means
+    // "always read it" (the C code left do_unshare NULL for the mnt namespace).
+    pub(super) fn ns_do_unshare(&self, idx: usize) -> Option<bool> {
+        match idx {
+            0 => Some(self.opt_unshare_cgroup),
+            1 => Some(self.opt_unshare_ipc),
+            2 => None, // mnt: always read
+            3 => Some(self.opt_unshare_net),
+            4 => Some(self.opt_unshare_pid),
+            5 => Some(self.opt_unshare_uts),
+            _ => unreachable!(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SetupOpType / SetupOpFlag / SetupOp
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub(super) enum SetupOpType {
+    BindMount,
+    RoBindMount,
+    DevBindMount,
+    OverlayMount,
+    TmpOverlayMount,
+    RoOverlayMount,
+    OverlaySrc,
+    MountProc,
+    MountDev,
+    MountTmpfs,
+    MountMqueue,
+    MakeDir,
+    MakeFile,
+    MakeBindFile,
+    MakeRoBindFile,
+    MakeSymlink,
+    RemountRoNoRecursive,
+    SetHostname,
+    Chmod,
+}
+
+bitflags::bitflags! {
+    /// Flags on a setup operation.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct SetupOpFlags: u32 {
+        const NO_CREATE_DEST = 1 << 0;
+        const ALLOW_NOTEXIST = 1 << 1;
+    }
+}
+
+// The C linked list becomes `State::ops`; ops are referred to by their index in
+// that Vec (which grows only during argument parsing), so the `next` link is
+// gone.
+pub(super) struct SetupOp {
+    pub(super) kind: SetupOpType,
+    // A path, except for SetHostname, where the C code reused `dest` to carry
+    // the requested hostname.
+    pub(super) source: Option<PathBuf>,
+    pub(super) dest: Option<PathBuf>,
+    pub(super) fd: RawFd,
+    pub(super) flags: SetupOpFlags,
+    pub(super) perms: u32,
+    pub(super) size: usize, // number of bytes, zero means unset/default
+}
+
+// Appends a fresh op to `state.ops` and returns its index.
+pub(super) fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
+    st.ops.push(SetupOp {
+        kind,
+        source: None,
+        dest: None,
+        fd: -1,
+        flags: SetupOpFlags::empty(),
+        perms: 0,
+        size: 0,
+    });
+    st.ops.len() - 1
+}
+
+// ---------------------------------------------------------------------------
+// LockFile
+// ---------------------------------------------------------------------------
+// The C linked list becomes `State::lock_files`.
+pub(super) struct LockFile {
+    pub(super) path: PathBuf,
+    pub(super) fd: RawFd,
+}
+
+pub(super) fn lock_file_new(st: &mut State, path: PathBuf) {
+    st.lock_files.push(LockFile { path, fd: 0 });
+}
+
+// ---------------------------------------------------------------------------
+// SeccompProgram
+// ---------------------------------------------------------------------------
+// The C linked list becomes `State::seccomp_programs`.
+#[repr(C)]
+pub(super) struct SeccompProgram {
+    pub(super) program: libc::sock_fprog,
+    // Owns the BPF buffer that program.filter points into (C leaks it via
+    // steal_pointer; here it lives as long as the node). The buffer's heap
+    // allocation is stable even when the outer Vec reallocates.
+    pub(super) _data: Vec<u8>,
+}
