@@ -73,22 +73,18 @@ pub(super) struct State {
     pub(super) opt_sync_fd: RawFd,
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
-    pub(super) opt_info_fd: RawFd,
-    pub(super) opt_json_status_fd: RawFd,
-    pub(super) opt_seccomp_fd: RawFd,
+    pub(super) opt_status_fd: RawFd,
     pub(super) opt_sandbox_hostname: Option<CString>,
     // Owns the NUL-separated argument stream last read by `--args FD`; the
     // arguments themselves are copied out of it, so it only has to outlive the
     // read (C kept the buffer allocated for the process lifetime).
     pub(super) opt_args_data: Vec<u8>,
     pub(super) opt_userns_fd: RawFd,
-    pub(super) opt_userns2_fd: RawFd,
+    pub(super) opt_userns_after_setup_fd: RawFd,
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
     // The pending `--perms` modifier: `None` until one is given, cleared again
     // by the option that consumes it (C used a -1 sentinel).
-    pub(super) next_perms: Option<u32>,
-    pub(super) next_size_arg: usize,
     pub(super) next_overlay_src_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
 
@@ -143,17 +139,13 @@ impl State {
             opt_sync_fd: -1,
             opt_block_fd: -1,
             opt_userns_block_fd: -1,
-            opt_info_fd: -1,
-            opt_json_status_fd: -1,
-            opt_seccomp_fd: -1,
+            opt_status_fd: -1,
             opt_sandbox_hostname: None,
             opt_args_data: Vec::new(),
             opt_userns_fd: -1,
-            opt_userns2_fd: -1,
+            opt_userns_after_setup_fd: -1,
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
-            next_perms: None,
-            next_size_arg: 0,
             next_overlay_src_count: 0,
             opt_not_a_security_boundary: false,
 

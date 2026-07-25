@@ -51,7 +51,7 @@ sandbox \
     --symlink usr/bin /bin \
     --proc /proc \
     --dev /dev \
-    --unshare-all \
+    --unshare all \
     --new-session \
     --die-with-parent \
     /bin/echo "hello from the sandbox"

@@ -35,7 +35,7 @@ use super::caps::{
     switch_to_user_with_privs, write_uid_gid_map,
 };
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
-use super::seccomp::{seccomp_program_new, seccomp_programs_apply};
+use super::seccomp::seccomp_programs_apply;
 use super::state::State;
 use super::EXIT_FAILURE;
 
@@ -145,12 +145,12 @@ fn dump_info(fd: RawFd, output: &CStr, exit_on_error: bool) {
 
 /// # Safety
 ///
-/// Reads from `setup_finished_fd` and closes both it and `st.opt_json_status_fd`
+/// Reads from `setup_finished_fd` and closes both it and `st.opt_status_fd`
 /// on the way out; the caller must own those descriptors and not use them
 /// afterwards.
 unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd: RawFd) {
     let mut data = [0u8; 2];
-    if st.opt_json_status_fd == -1 || setup_finished_fd == -1 {
+    if st.opt_status_fd == -1 || setup_finished_fd == -1 {
         return;
     }
 
@@ -168,9 +168,9 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
     }
 
     let output = xasprintf(&format!("{{ \"exit-code\": {exitc} }}\n"));
-    dump_info(st.opt_json_status_fd, &output, false);
-    libc::close(st.opt_json_status_fd);
-    st.opt_json_status_fd = -1;
+    dump_info(st.opt_status_fd, &output, false);
+    libc::close(st.opt_status_fd);
+    st.opt_status_fd = -1;
     libc::close(setup_finished_fd);
 }
 
@@ -180,7 +180,7 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
 ///
 /// Must run in the monitor process, after the sandbox has been cloned off: it
 /// closes every descriptor that is not `event_fd`, `setup_finished_fd` or
-/// `st.opt_json_status_fd` (see `close_extra_fds`), then takes ownership of those
+/// `st.opt_status_fd` (see `close_extra_fds`), then takes ownership of those
 /// three. The caller must not use any of its descriptors afterwards.
 unsafe fn monitor_child(
     st: &mut State,
@@ -199,8 +199,8 @@ unsafe fn monitor_child(
         dont_close[j] = event_fd;
         j += 1;
     }
-    if st.opt_json_status_fd != -1 {
-        dont_close[j] = st.opt_json_status_fd;
+    if st.opt_status_fd != -1 {
+        dont_close[j] = st.opt_status_fd;
         j += 1;
     }
     if setup_finished_fd != -1 {
@@ -522,26 +522,26 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
 }
 
 /// Reject the incompatible user-namespace option combinations, then DWIM
-/// `--unshare-user` for a non-root caller.
+/// `--unshare user` for a non-root caller.
 fn validate_userns_opts(st: &mut State) {
     if st.opt_userns_block_fd != -1 && !st.opt_unshare_user {
-        die("--userns-block-fd requires --unshare-user");
+        die("--userns-block-fd requires --unshare user");
     }
 
-    if st.opt_userns_block_fd != -1 && st.opt_info_fd == -1 {
-        die("--userns-block-fd requires --info-fd");
+    if st.opt_userns_block_fd != -1 && st.opt_status_fd == -1 {
+        die("--userns-block-fd requires --status-fd");
     }
 
     if st.opt_userns_fd != -1 && st.opt_unshare_user {
-        die("--userns is not compatible with --unshare-user");
+        die("--userns is not compatible with --unshare user");
     }
 
     if st.opt_userns_fd != -1 && st.opt_unshare_user_try {
-        die("--userns is not compatible with --unshare-user-try");
+        die("--userns is not compatible with --unshare:try user");
     }
 
     if st.opt_disable_userns && !st.opt_unshare_user {
-        die("--disable-userns requires --unshare-user");
+        die("--disable-userns requires --unshare user");
     }
 
     if st.opt_disable_userns && st.opt_userns_block_fd != -1 {
@@ -554,7 +554,7 @@ fn validate_userns_opts(st: &mut State) {
     }
 }
 
-/// `--unshare-user-try`: turn on `--unshare-user` unless this kernel has user
+/// `--unshare:try user`: turn on `--unshare user` unless this kernel has user
 /// namespaces switched off.
 fn probe_unshare_user_try(st: &mut State) {
     if st.opt_unshare_user_try && stat(Path::new("/proc/self/ns/user")).is_ok() {
@@ -611,19 +611,19 @@ fn validate_opts_and_defaults(st: &mut State, cmd: &[CString]) {
     }
 
     if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_uid != st.real_uid {
-        die("Specifying --uid requires --unshare-user or --userns");
+        die("Specifying --uid requires --unshare user or --userns");
     }
 
     if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_gid != st.real_gid {
-        die("Specifying --gid requires --unshare-user or --userns");
+        die("Specifying --gid requires --unshare user or --userns");
     }
 
     if !st.opt_unshare_uts && st.opt_sandbox_hostname.is_some() {
-        die("Specifying --hostname requires --unshare-uts");
+        die("Specifying --hostname requires --unshare uts");
     }
 
     if st.opt_as_pid_1 && !st.opt_unshare_pid {
-        die("Specifying --as-pid-1 requires --unshare-pid");
+        die("Specifying --as-pid-1 requires --unshare pid");
     }
 
     if st.opt_as_pid_1 && !st.lock_files.is_empty() {
@@ -721,7 +721,7 @@ fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
     // read end is closed either by report_child_exit_status() -- but only on
     // the path where it read a byte -- or by the monitor's close-by-number
     // walk. Neither lifetime is one an `OwnedFd` could express.
-    if st.opt_json_status_fd != -1 {
+    if st.opt_status_fd != -1 {
         match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
             Ok((r, w)) => {
                 setup_finished_pipe[0] = r.into_raw_fd();
@@ -822,9 +822,9 @@ fn run_monitor_parent(
     // Discover namespace ids before we drop privileges
     namespace_ids_read(st, pid);
 
-    if st.opt_userns2_fd != -1 {
-        // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
-        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
+    if st.opt_userns_after_setup_fd != -1 {
+        // SAFETY: opt_userns_after_setup_fd was handed to us by --userns2 and stays open.
+        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns_after_setup_fd) };
         if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
             die_with_error("Setting userns2 failed", e);
         }
@@ -836,19 +836,11 @@ fn run_monitor_parent(
     // Optionally bind our lifecycle to that of the parent
     handle_die_with_parent(st);
 
-    if st.opt_info_fd != -1 {
-        let output = xasprintf(&format!("{{\n    \"child-pid\": {pid}"));
-        dump_info(st.opt_info_fd, &output, true);
-        namespace_ids_write(st, st.opt_info_fd, false);
-        dump_info(st.opt_info_fd, c"\n}\n", true);
-        // SAFETY: opt_info_fd is ours and is not used again.
-        unsafe { libc::close(st.opt_info_fd) };
-    }
-    if st.opt_json_status_fd != -1 {
+    if st.opt_status_fd != -1 {
         let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
-        dump_info(st.opt_json_status_fd, &output, true);
-        namespace_ids_write(st, st.opt_json_status_fd, true);
-        dump_info(st.opt_json_status_fd, c" }\n", true);
+        dump_info(st.opt_status_fd, &output, true);
+        namespace_ids_write(st, st.opt_status_fd, true);
+        dump_info(st.opt_status_fd, c" }\n", true);
     }
 
     if st.opt_userns_block_fd != -1 {
@@ -886,7 +878,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, O
         // fork to get the passed in pid ns
         fork_intermediate_child();
 
-        // We might both have --pidns *and* --unshare-pid.
+        // We might both have --pidns *and* --unshare pid.
         if st.opt_unshare_pid {
             // SAFETY: unsharing the pid ns only affects children forked after
             // this point, and one is forked right below.
@@ -916,12 +908,8 @@ fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: OwnedFd) {
     // SAFETY: the sandbox side owns these copies of the descriptors and does
     // not use them again.
     unsafe {
-        if st.opt_info_fd != -1 {
-            libc::close(st.opt_info_fd);
-        }
-
-        if st.opt_json_status_fd != -1 {
-            libc::close(st.opt_json_status_fd);
+        if st.opt_status_fd != -1 {
+            libc::close(st.opt_status_fd);
         }
     }
 
@@ -1126,9 +1114,9 @@ fn pivot_into_newroot() {
     reason = "`ns_uid`/`ns_gid` name the two halves of the same namespace mapping; anything more distinct would read worse"
 )]
 fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
-    if st.opt_userns2_fd != -1 {
-        // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
-        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
+    if st.opt_userns_after_setup_fd != -1 {
+        // SAFETY: opt_userns_after_setup_fd was handed to us by --userns2 and stays open.
+        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns_after_setup_fd) };
         if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
             die_with_error("Setting userns2 failed", e);
         }
@@ -1201,18 +1189,6 @@ fn wait_block_fd_and_load_seccomp(st: &mut State) {
             let _ = retry_on_intr(|| rustix::io::read(fd, &mut b));
             libc::close(st.opt_block_fd);
         }
-    }
-
-    if st.opt_seccomp_fd != -1 {
-        assert!(st.seccomp_programs.is_empty());
-        // seccomp_program_new() takes ownership of the fd: it reads it to EOF
-        // and closes it. The -1 goes back into `State` first, so the option
-        // field cannot name a descriptor we no longer have.
-        // SAFETY: --seccomp named this descriptor for us to consume, and
-        // nothing else in this process refers to it afterwards.
-        let fd = unsafe { OwnedFd::from_raw_fd(st.opt_seccomp_fd) };
-        st.opt_seccomp_fd = -1;
-        seccomp_program_new(st, fd);
     }
 }
 

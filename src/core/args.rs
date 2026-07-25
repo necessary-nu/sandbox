@@ -24,6 +24,77 @@ use super::{EXIT_SUCCESS, MAX_TMPFS_BYTES, PACKAGE_STRING};
 // ---------------------------------------------------------------------------
 // usage
 // ---------------------------------------------------------------------------
+// One entry per line of the option list. A single string literal cannot
+// carry this: a `\`-continuation strips the next line's leading whitespace,
+// which silently flattened every continuation line to column zero.
+const USAGE_BODY: &[&str] = &[
+    "    --help                       Print this help",
+    "    --version                    Print version",
+    "    --completions SHELL          Print a completion script for SHELL (bash, zsh, fish,",
+    "                                 elvish or powershell) and exit",
+    "    --args FD                    Parse NUL-separated args from FD",
+    "    --argv0 VALUE                Set argv[0] to the value VALUE before running the program",
+    "    --level-prefix               Prepend e.g. <3> to diagnostic messages",
+    "    --unshare[:try] LIST         Create new namespaces. LIST is a comma-separated list of",
+    "                                 user, ipc, pid, net, uts, cgroup -- or all for every one",
+    "                                 of them. Prefix a name with ^ to exclude it, e.g.",
+    "                                 --unshare all,^net keeps the network namespace.",
+    "                                 :try continues without the namespace if the kernel",
+    "                                 refuses it; only user and cgroup can fail that way.",
+    "    --userns FD                  Use this user namespace (cannot combine with --unshare user)",
+    "    --userns:after-setup FD      Switch to this user namespace once setup has finished;",
+    "                                 only useful alongside --userns",
+    "    --disable-userns             Disable further use of user namespaces inside sandbox",
+    "    --assert-userns-disabled     Fail unless further use of user namespace inside sandbox is disabled",
+    "    --pidns FD                   Use this pid namespace (as parent namespace if using --unshare pid)",
+    "    --uid UID                    Custom uid in the sandbox (requires --unshare user or --userns)",
+    "    --gid GID                    Custom gid in the sandbox (requires --unshare user or --userns)",
+    "    --hostname NAME              Custom hostname in the sandbox (requires --unshare uts)",
+    "    --chdir DIR                  Change directory to DIR",
+    "    --clearenv                   Unset all environment variables",
+    "    --setenv VAR VALUE           Set an environment variable",
+    "    --unsetenv VAR               Unset an environment variable",
+    "    --lock-file DEST             Take a lock on DEST while sandbox is running",
+    "    --sync-fd FD                 Keep this fd open while sandbox is running",
+    "    --bind[:OPTS] SRC DEST       Bind mount the host path SRC on DEST. OPTS is a comma-",
+    "                                 separated list of:",
+    "                                   ro    mount read-only",
+    "                                   dev   allow device access (cannot combine with ro)",
+    "                                   try   ignore a non-existent SRC",
+    "                                   fd    SRC is an open directory or path fd, not a path",
+    "                                 e.g. --bind:ro,try /etc /etc  or  --bind:fd 3 /data",
+    "    --remount-ro DEST            Remount DEST as readonly; does not recursively remount",
+    "    --overlay-src SRC            Read files from SRC in the following overlay",
+    "    --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and",
+    "                                 WORKDIR an empty directory on the same filesystem as RWSRC",
+    "    --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs",
+    "    --ro-overlay DEST            Mount overlayfs read-only on DEST",
+    "    --exec-label LABEL           Exec label for the sandbox (requires SELinux)",
+    "    --file-label LABEL           File label for temporary sandbox content (requires SELinux)",
+    "    --proc DEST                  Mount new procfs on DEST",
+    "    --dev DEST                   Mount new dev on DEST",
+    "    --tmpfs[:OPTS] DEST          Mount new tmpfs on DEST; OPTS may set perms=OCTAL, size=BYTES",
+    "    --mqueue DEST                Mount new mqueue on DEST",
+    "    --dir[:OPTS] DEST            Create dir at DEST; OPTS may set perms=OCTAL",
+    "    --file[:OPTS] FD DEST        Copy from FD to destination DEST; OPTS may set perms=OCTAL",
+    "    --bind-data[:OPTS] FD DEST   Copy from FD to a file bind-mounted on DEST; OPTS may",
+    "                                 include ro and perms=OCTAL",
+    "    --symlink SRC DEST           Create symlink at DEST with target SRC",
+    "    --seccomp FD                 Load and use seccomp rules from FD (repeatable)",
+    "    --block-fd FD                Block on FD until some data to read is available",
+    "    --userns-block-fd FD         Block on FD until the user namespace is ready",
+    "    --status-fd FD               Write container status to FD as JSON Lines: one document",
+    "                                 when the sandbox starts, one when it exits",
+    "    --new-session                Create a new terminal session",
+    "    --die-with-parent            Kills with SIGKILL child process (COMMAND) when sandbox or its parent dies.",
+    "    --as-pid-1                   Do not install a reaper process with PID=1",
+    "    --cap-add CAP                Add cap CAP when running as privileged user",
+    "    --cap-drop CAP               Drop cap CAP when running as privileged user",
+    "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)",
+    "    --not-a-security-boundary    Do not fail hard when some sandbox setup steps fail;",
+    "                                 use only when the sandbox is not a security boundary",
+];
+
 pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
     let a0 = match &st.argv0 {
         None => "sandbox".to_string(),
@@ -31,76 +102,11 @@ pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
     };
 
     let header = format!("usage: {a0} [OPTIONS...] [--] COMMAND [ARGS...]\n\n");
-    let body = "\
-    --help                       Print this help\n\
-    --version                    Print version\n\
-    --args FD                    Parse NUL-separated args from FD\n\
-    --argv0 VALUE                Set argv[0] to the value VALUE before running the program\n\
-    --level-prefix               Prepend e.g. <3> to diagnostic messages\n\
-    --unshare-all                Unshare every namespace we support by default\n\
-    --share-net                  Retain the network namespace (can only combine with --unshare-all)\n\
-    --unshare-user               Create new user namespace (may be automatically implied if not root)\n\
-    --unshare-user-try           Create new user namespace if possible else continue by skipping it\n\
-    --unshare-ipc                Create new ipc namespace\n\
-    --unshare-pid                Create new pid namespace\n\
-    --unshare-net                Create new network namespace\n\
-    --unshare-uts                Create new uts namespace\n\
-    --unshare-cgroup             Create new cgroup namespace\n\
-    --unshare-cgroup-try         Create new cgroup namespace if possible else continue by skipping it\n\
-    --userns FD                  Use this user namespace (cannot combine with --unshare-user)\n\
-    --userns2 FD                 After setup switch to this user namespace, only useful with --userns\n\
-    --disable-userns             Disable further use of user namespaces inside sandbox\n\
-    --assert-userns-disabled     Fail unless further use of user namespace inside sandbox is disabled\n\
-    --pidns FD                   Use this pid namespace (as parent namespace if using --unshare-pid)\n\
-    --uid UID                    Custom uid in the sandbox (requires --unshare-user or --userns)\n\
-    --gid GID                    Custom gid in the sandbox (requires --unshare-user or --userns)\n\
-    --hostname NAME              Custom hostname in the sandbox (requires --unshare-uts)\n\
-    --chdir DIR                  Change directory to DIR\n\
-    --clearenv                   Unset all environment variables\n\
-    --setenv VAR VALUE           Set an environment variable\n\
-    --unsetenv VAR               Unset an environment variable\n\
-    --lock-file DEST             Take a lock on DEST while sandbox is running\n\
-    --sync-fd FD                 Keep this fd open while sandbox is running\n\
-    --bind[:OPTS] SRC DEST       Bind mount the host path SRC on DEST. OPTS is a comma-\n\
-                                 separated list of:\n\
-                                   ro    mount read-only\n\
-                                   dev   allow device access (cannot combine with ro)\n\
-                                   try   ignore a non-existent SRC\n\
-                                   fd    SRC is an open directory or path fd, not a path\n\
-                                 e.g. --bind:ro,try /etc /etc  or  --bind:fd 3 /data\n\
-    --remount-ro DEST            Remount DEST as readonly; does not recursively remount\n\
-    --overlay-src SRC            Read files from SRC in the following overlay\n\
-    --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and\n\
-                                 WORKDIR an empty directory on the same filesystem as RWSRC\n\
-    --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs\n\
-    --ro-overlay DEST            Mount overlayfs read-only on DEST\n\
-    --exec-label LABEL           Exec label for the sandbox (requires SELinux)\n\
-    --file-label LABEL           File label for temporary sandbox content (requires SELinux)\n\
-    --proc DEST                  Mount new procfs on DEST\n\
-    --dev DEST                   Mount new dev on DEST\n\
-    --tmpfs DEST                 Mount new tmpfs on DEST\n\
-    --mqueue DEST                Mount new mqueue on DEST\n\
-    --dir DEST                   Create dir at DEST\n\
-    --file FD DEST               Copy from FD to destination DEST\n\
-    --bind-data FD DEST          Copy from FD to file which is bind-mounted on DEST\n\
-    --ro-bind-data FD DEST       Copy from FD to file which is readonly bind-mounted on DEST\n\
-    --symlink SRC DEST           Create symlink at DEST with target SRC\n\
-    --seccomp FD                 Load and use seccomp rules from FD (not repeatable)\n\
-    --add-seccomp-fd FD          Load and use seccomp rules from FD (repeatable)\n\
-    --block-fd FD                Block on FD until some data to read is available\n\
-    --userns-block-fd FD         Block on FD until the user namespace is ready\n\
-    --info-fd FD                 Write information about the running container to FD\n\
-    --json-status-fd FD          Write container status to FD as multiple JSON documents\n\
-    --new-session                Create a new terminal session\n\
-    --die-with-parent            Kills with SIGKILL child process (COMMAND) when sandbox or its parent dies.\n\
-    --as-pid-1                   Do not install a reaper process with PID=1\n\
-    --cap-add CAP                Add cap CAP when running as privileged user\n\
-    --cap-drop CAP                Drop cap CAP when running as privileged user\n\
-    --perms OCTAL                Set permissions of next argument (--bind-data, --file, etc.)\n\
-    --size BYTES                 Set size of next argument (only for --tmpfs)\n\
-    --chmod OCTAL PATH           Change permissions of PATH (must already exist)\n\
-    --not-a-security-boundary    Do not fail hard when some sandbox setup steps fail;\n\
-                                 use only when the sandbox is not a security boundary\n";
+    let mut body = String::new();
+    for line in USAGE_BODY {
+        body.push_str(line);
+        body.push('\n');
+    }
 
     if use_stdout {
         print!("{header}{body}");
@@ -315,16 +321,12 @@ const BIND_MODIFIERS: &[&str] = &["ro", "dev", "try", "fd"];
 const OPTS: &[OptSpec] = &[
     // Flags (arity 0).
     OptSpec { name: "level-prefix", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-all", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-user", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-user-try", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-ipc", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-pid", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-net", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-uts", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-cgroup", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "unshare-cgroup-try", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "share-net", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec {
+        name: "unshare",
+        arity: 1,
+        short_err: "--unshare takes a namespace list",
+        modifiers: &["try"],
+    },
     OptSpec { name: "disable-userns", arity: 0, short_err: "", modifiers: &[] },
     OptSpec { name: "assert-userns-disabled", arity: 0, short_err: "", modifiers: &[] },
     OptSpec { name: "clearenv", arity: 0, short_err: "", modifiers: &[] },
@@ -350,19 +352,31 @@ const OPTS: &[OptSpec] = &[
     OptSpec { name: "exec-label", arity: 1, short_err: "--exec-label takes an argument", modifiers: &[] },
     OptSpec { name: "file-label", arity: 1, short_err: "--file-label takes an argument", modifiers: &[] },
     OptSpec { name: "dev", arity: 1, short_err: "--dev takes an argument", modifiers: &[] },
-    OptSpec { name: "tmpfs", arity: 1, short_err: "--tmpfs takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "tmpfs",
+        arity: 1,
+        short_err: "--tmpfs takes an argument",
+        modifiers: &["perms=", "size="],
+    },
     OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument", modifiers: &[] },
-    OptSpec { name: "dir", arity: 1, short_err: "--dir takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "dir",
+        arity: 1,
+        short_err: "--dir takes an argument",
+        modifiers: &["perms="],
+    },
     OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument", modifiers: &[] },
     OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument", modifiers: &[] },
     OptSpec { name: "block-fd", arity: 1, short_err: "--block-fd takes an argument", modifiers: &[] },
     OptSpec { name: "userns-block-fd", arity: 1, short_err: "--userns-block-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "info-fd", arity: 1, short_err: "--info-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "json-status-fd", arity: 1, short_err: "--json-status-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "status-fd", arity: 1, short_err: "--status-fd takes an argument", modifiers: &[] },
     OptSpec { name: "seccomp", arity: 1, short_err: "--seccomp takes an argument", modifiers: &[] },
-    OptSpec { name: "add-seccomp-fd", arity: 1, short_err: "--add-seccomp-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "userns", arity: 1, short_err: "--userns takes an argument", modifiers: &[] },
-    OptSpec { name: "userns2", arity: 1, short_err: "--userns2 takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "userns",
+        arity: 1,
+        short_err: "--userns takes an argument",
+        modifiers: &["after-setup"],
+    },
     OptSpec { name: "pidns", arity: 1, short_err: "--pidns takes an argument", modifiers: &[] },
     OptSpec { name: "unsetenv", arity: 1, short_err: "--unsetenv takes an argument", modifiers: &[] },
     OptSpec { name: "uid", arity: 1, short_err: "--uid takes an argument", modifiers: &[] },
@@ -370,8 +384,6 @@ const OPTS: &[OptSpec] = &[
     OptSpec { name: "hostname", arity: 1, short_err: "--hostname takes an argument", modifiers: &[] },
     OptSpec { name: "cap-add", arity: 1, short_err: "--cap-add takes an argument", modifiers: &[] },
     OptSpec { name: "cap-drop", arity: 1, short_err: "--cap-drop takes an argument", modifiers: &[] },
-    OptSpec { name: "perms", arity: 1, short_err: "--perms takes an argument", modifiers: &[] },
-    OptSpec { name: "size", arity: 1, short_err: "--size takes an argument", modifiers: &[] },
     // Two-value options.
     OptSpec {
         name: "bind",
@@ -379,9 +391,18 @@ const OPTS: &[OptSpec] = &[
         short_err: "--bind takes two arguments",
         modifiers: BIND_MODIFIERS,
     },
-    OptSpec { name: "file", arity: 2, short_err: "--file takes two arguments", modifiers: &[] },
-    OptSpec { name: "bind-data", arity: 2, short_err: "--bind-data takes two arguments", modifiers: &[] },
-    OptSpec { name: "ro-bind-data", arity: 2, short_err: "--ro-bind-data takes two arguments", modifiers: &[] },
+    OptSpec {
+        name: "file",
+        arity: 2,
+        short_err: "--file takes two arguments",
+        modifiers: &["perms="],
+    },
+    OptSpec {
+        name: "bind-data",
+        arity: 2,
+        short_err: "--bind-data takes two arguments",
+        modifiers: &["ro", "perms="],
+    },
     OptSpec { name: "symlink", arity: 2, short_err: "--symlink takes two arguments", modifiers: &[] },
     OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments", modifiers: &[] },
     OptSpec { name: "chmod", arity: 2, short_err: "--chmod takes two arguments", modifiers: &[] },
@@ -488,11 +509,112 @@ fn take_fd_arg(fd: RawFd) -> OwnedFd {
 // here with the C parser's exact diagnostics, and the command boundary (`--` or
 // the first bare word) is where the remaining tokens are copied verbatim.
 //
-// Matching the C parser bug-for-bug: the command boundary is only honoured at
-// the top level. When it is reached inside an `--args` fd (in_file), the C code
-// discarded that fd's remainder (it recursed with a throwaway argv/argc and
-// then just advanced past the fd), so the command must live on the original
-// argv, not inside an fd.
+// Options that existed before the command line was reorganised, and what to
+// write instead. Nothing here is accepted -- this is a diagnostic, so that a
+// caller with an existing script is told the answer instead of guessing.
+const RENAMED: &[(&str, &str)] = &[
+    ("ro-bind", "--bind:ro"),
+    ("dev-bind", "--bind:dev"),
+    ("bind-try", "--bind:try"),
+    ("ro-bind-try", "--bind:ro,try"),
+    ("dev-bind-try", "--bind:dev,try"),
+    ("bind-fd", "--bind:fd"),
+    ("ro-bind-fd", "--bind:ro,fd"),
+    ("ro-bind-data", "--bind-data:ro"),
+    ("perms", "the perms= modifier, e.g. --tmpfs:perms=0700"),
+    ("size", "the size= modifier, e.g. --tmpfs:size=10485760"),
+    ("unshare-all", "--unshare all"),
+    ("unshare-user", "--unshare user"),
+    ("unshare-user-try", "--unshare:try user"),
+    ("unshare-ipc", "--unshare ipc"),
+    ("unshare-pid", "--unshare pid"),
+    ("unshare-net", "--unshare net"),
+    ("unshare-uts", "--unshare uts"),
+    ("unshare-cgroup", "--unshare cgroup"),
+    ("unshare-cgroup-try", "--unshare:try cgroup"),
+    ("share-net", "--unshare all,^net"),
+    ("add-seccomp-fd", "--seccomp (now repeatable)"),
+    ("info-fd", "--status-fd"),
+    ("json-status-fd", "--status-fd"),
+    ("userns2", "--userns:after-setup"),
+];
+
+// "Unknown option --foo", plus the closest real option name when there is an
+// obviously intended one. A typo in a sandbox's arguments is worth catching
+// early: the difference between --unshare and a misspelling of it is the
+// difference between a sandbox and no sandbox.
+fn unknown_option_message(given: &CStr) -> String {
+    let given = given.to_string_lossy();
+    let stem = given.trim_start_matches('-');
+    // Compare against the stem, so --bind:nonsense is measured as "bind".
+    let stem = stem.split(':').next().unwrap_or(stem);
+
+    // An option that used to exist gets the actual answer rather than a guess:
+    // these are the spellings a script written against the old command line
+    // will use, and edit distance is a poor guide for them (--unshare-net is
+    // four edits from --unshare, which reads as unrelated).
+    if let Some((_, replacement)) = RENAMED.iter().find(|(old, _)| *old == stem) {
+        return format!("Unknown option {given}; use {replacement} instead");
+    }
+
+    let best = OPTS
+        .iter()
+        .map(|o| (edit_distance(stem, o.name), o.name))
+        // A third of the name may differ before the guess stops being useful.
+        .filter(|&(d, name)| d * 3 <= name.len().max(stem.len()))
+        .min_by_key(|&(d, _)| d);
+
+    match best {
+        Some((_, name)) => format!("Unknown option {given} (did you mean --{name}?)"),
+        None => format!("Unknown option {given}"),
+    }
+}
+
+// Levenshtein distance, two rows at a time. The inputs are option names, so
+// they are short and this is not worth doing more cleverly.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+
+    for (i, ca) in a.chars().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let substitute = prev[j] + usize::from(ca != cb);
+            cur[j + 1] = substitute.min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+// Emit a completion script for `shell` on stdout and exit.
+//
+// Handled here rather than through the option table because it produces output
+// and stops, like --help and --version: there is no sandbox to build.
+//
+// The script completes option names. It cannot complete a `:modifier` suffix,
+// since clap is only told the stem -- the suffixes are lifted out before it
+// sees them -- so `--bind:` completes as far as `--bind` and no further.
+fn print_completions_and_exit(shell: &CStr) -> ! {
+    use clap_complete::Shell;
+
+    let name = shell.to_string_lossy();
+    let Ok(shell) = name.parse::<Shell>() else {
+        die(&format!(
+            "--completions: unknown shell {name:?}; known shells are bash, elvish, fish, powershell, zsh"
+        ));
+    };
+
+    let mut cmd = build_command().name("sandbox").no_binary_name(false);
+    clap_complete::generate(shell, &mut cmd, "sandbox", &mut std::io::stdout());
+    process::exit(0);
+}
+
+// Flatten the token stream: an `--args FD` is replaced by the tokens read from
+// that descriptor, in place, so an option is treated the same wherever it was
+// written. `in_file` marks the recursive call, which exists only to reject a
+// nested --args.
 #[allow(
     clippy::similar_names,
     reason = "`argv`/`argc` are the C argument vector and its length, under the names the ported code uses throughout"
@@ -517,10 +639,15 @@ fn expand_args(
         let a = argv[i].as_c_str();
         let remaining = argc - i;
 
-        if a == c"--help" {
+        if a == c"--help" || a == c"-h" {
             usage(st, EXIT_SUCCESS, true);
-        } else if a == c"--version" {
+        } else if a == c"--version" || a == c"-V" {
             print_version_and_exit();
+        } else if a == c"--completions" {
+            if remaining < 2 {
+                die("--completions takes a shell name");
+            }
+            print_completions_and_exit(&argv[i + 1]);
         } else if a == c"--args" {
             if in_file {
                 die("--args not supported in arguments file");
@@ -573,12 +700,12 @@ fn expand_args(
 
             i += 2;
         } else if a == c"--" {
-            // End of options. At the top level everything after `--` is the
-            // command (clap strips the leading `--`). Inside an arguments file
-            // the C parser discarded the remainder instead of running it.
-            if !in_file {
-                out.extend_from_slice(&argv[i..]);
-            }
+            // End of options: everything after `--` is the command (clap
+            // strips the leading `--`). An arguments file's remainder is
+            // spliced in at the point --args appeared, like every other token
+            // it contributes. Upstream discarded it, so a command written into
+            // an arguments file silently did nothing.
+            out.extend_from_slice(&argv[i..]);
             return;
         } else if let Some(spec) = opt_spec(a) {
             // A known option: emit it together with its value tokens, grabbed by
@@ -589,13 +716,11 @@ fn expand_args(
             out.extend_from_slice(&argv[i..=i + spec.arity as usize]);
             i += 1 + spec.arity as usize;
         } else if a.to_bytes().first() == Some(&b'-') {
-            die(&format!("Unknown option {}", a.to_string_lossy()));
+            die(&unknown_option_message(a));
         } else {
-            // A bare word: the command starts here. Inside an arguments file the
-            // C parser discarded it instead.
-            if !in_file {
-                out.extend_from_slice(&argv[i..]);
-            }
+            // A bare word: the command starts here, whether it came from the
+            // command line or from an arguments file.
+            out.extend_from_slice(&argv[i..]);
             return;
         }
     }
@@ -610,6 +735,9 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
     // it owns and reports whether it consumed the option. The categories are
     // disjoint, so the order of the probes below is immaterial.
     if try_flag_opt(st, name) {
+        return;
+    }
+    if try_unshare_opt(st, name, vals) {
         return;
     }
     if try_mount_opt(st, name, vals, pending) {
@@ -633,30 +761,83 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
 
 // Valueless options that only flip a flag on State: the namespace/unshare
 // switches plus the standalone behaviour toggles.
+// The namespaces --unshare knows, and the State flag each one sets. `try`
+// marks the two the kernel may refuse for reasons outside the caller's control
+// (an unprivileged user namespace may be forbidden outright; cgroup namespaces
+// predate some running kernels), which are the two that have a best-effort
+// form.
+const NAMESPACES: &[&str] = &["user", "ipc", "pid", "net", "uts", "cgroup"];
+
+fn try_unshare_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+    if name != "unshare" {
+        return false;
+    }
+
+    let best_effort = Mods(&vals[0]).has("try");
+
+    for entry in vals[1].to_bytes().split(|&b| b == b',') {
+        // A leading ^ removes a namespace, so a broad selection can be narrowed
+        // in one option: `--unshare all,^net` keeps the network namespace.
+        let (remove, ns) = match entry.strip_prefix(b"^") {
+            Some(rest) => (true, rest),
+            None => (false, entry),
+        };
+        let ns = String::from_utf8_lossy(ns).into_owned();
+
+        if ns == "all" {
+            if remove {
+                die("--unshare: ^all is not meaningful; list what you want instead");
+            }
+            // The same set, with the same tolerance, that --unshare all meant.
+            for ns in NAMESPACES {
+                set_unshare(st, ns, true, ns == &"user" || ns == &"cgroup");
+            }
+            continue;
+        }
+
+        if !NAMESPACES.contains(&ns.as_str()) {
+            die(&format!(
+                "--unshare: unknown namespace {ns:?}; valid namespaces are {} (or all)",
+                NAMESPACES.join(", ")
+            ));
+        }
+        if remove && best_effort {
+            die("--unshare: ^ and try cannot be combined for the same namespace");
+        }
+        set_unshare(st, &ns, !remove, best_effort);
+    }
+
+    true
+}
+
+// Select or deselect one namespace. `best_effort` asks for the tolerant form,
+// which only user and cgroup have: unsharing any of the others either works or
+// is a failure worth reporting, and quietly continuing without one would leave
+// a sandbox weaker than asked for.
+fn set_unshare(st: &mut State, ns: &str, on: bool, best_effort: bool) {
+    if best_effort && !matches!(ns, "user" | "cgroup") {
+        die(&format!(
+            "--unshare: {ns} has no try form; only user and cgroup may fail for reasons outside your control"
+        ));
+    }
+    match (ns, best_effort) {
+        ("user", false) => st.opt_unshare_user = on,
+        ("user", true) => st.opt_unshare_user_try = on,
+        ("cgroup", false) => st.opt_unshare_cgroup = on,
+        ("cgroup", true) => st.opt_unshare_cgroup_try = on,
+        ("ipc", _) => st.opt_unshare_ipc = on,
+        ("pid", _) => st.opt_unshare_pid = on,
+        ("net", _) => st.opt_unshare_net = on,
+        ("uts", _) => st.opt_unshare_uts = on,
+        _ => unreachable!("unvalidated namespace {ns}"),
+    }
+}
+
 fn try_flag_opt(st: &mut State, name: &str) -> bool {
     match name {
         "level-prefix" => {
             st.level_prefix.enable();
         }
-        "unshare-all" => {
-            // Keep in order with the older (legacy) --unshare arguments; use the
-            // --try variants of user and cgroup.
-            st.opt_unshare_user_try = true;
-            st.opt_unshare_ipc = true;
-            st.opt_unshare_pid = true;
-            st.opt_unshare_uts = true;
-            st.opt_unshare_cgroup_try = true;
-            st.opt_unshare_net = true;
-        }
-        "unshare-user" => st.opt_unshare_user = true,
-        "unshare-user-try" => st.opt_unshare_user_try = true,
-        "unshare-ipc" => st.opt_unshare_ipc = true,
-        "unshare-pid" => st.opt_unshare_pid = true,
-        "unshare-net" => st.opt_unshare_net = true,
-        "unshare-uts" => st.opt_unshare_uts = true,
-        "unshare-cgroup" => st.opt_unshare_cgroup = true,
-        "unshare-cgroup-try" => st.opt_unshare_cgroup_try = true,
-        "share-net" => st.opt_unshare_net = false,
         "disable-userns" => st.opt_disable_userns = true,
         "assert-userns-disabled" => st.opt_assert_userns_disabled = true,
         "new-session" => st.opt_new_session = true,
@@ -690,14 +871,12 @@ bitflags::bitflags! {
 impl BindMods {
     fn parse(val: &CStr) -> BindMods {
         let mut mods = BindMods::empty();
-        for m in val.to_bytes().split(|&b| b == b',') {
+        for m in Mods(val).entries() {
             mods |= match m {
                 b"ro" => BindMods::RO,
                 b"dev" => BindMods::DEV,
                 b"try" => BindMods::TRY,
                 b"fd" => BindMods::FD,
-                // Empty is the plain form, `--bind` with no suffix at all.
-                b"" => BindMods::empty(),
                 other => unreachable!("unvalidated bind modifier {other:?}"),
             };
         }
@@ -814,15 +993,14 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             st.opt_needs_devpts = true;
         }
         "tmpfs" => {
+            let mods = Mods(&vals[0]);
             let op = setup_op_new(st, MountTmpfs);
-            st.ops[op].dest = Some(path(0));
-
-            // We historically hard-coded the mode of a tmpfs as 0755.
-            st.ops[op].perms = st.next_perms.take().unwrap_or(0o755);
-
-            // If unset, st.next_size_arg is zero, which yields the default size.
-            st.ops[op].size = st.next_size_arg;
-            st.next_size_arg = 0;
+            st.ops[op].dest = Some(path(1));
+            // 0755 is the mode a tmpfs has had here since before it was
+            // configurable.
+            st.ops[op].perms = mods_perms("tmpfs", mods, 0o755);
+            // Zero means "no size given", which yields the kernel default.
+            st.ops[op].size = mods_size(mods);
         }
         "mqueue" => {
             let op = setup_op_new(st, MountMqueue);
@@ -830,48 +1008,32 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
         }
         "dir" => {
             let op = setup_op_new(st, MakeDir);
-            st.ops[op].dest = Some(path(0));
-
-            // We historically hard-coded the mode of a --dir as 0755.
-            st.ops[op].perms = st.next_perms.take().unwrap_or(0o755);
+            st.ops[op].dest = Some(path(1));
+            st.ops[op].perms = mods_perms("dir", Mods(&vals[0]), 0o755);
         }
         "file" => {
-            let file_fd = parse_fd_arg(&vals[0]);
+            let mods = Mods(&vals[0]);
+            let file_fd = parse_fd_arg(&vals[1]);
             let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = Some(take_fd_arg(file_fd));
-            st.ops[op].dest = Some(path(1));
-
-            // We historically hard-coded the mode of a --file as 0666.
-            st.ops[op].perms = st.next_perms.take().unwrap_or(0o666);
+            st.ops[op].dest = Some(path(2));
+            st.ops[op].perms = mods_perms("file", mods, 0o666);
         }
         "bind-data" => {
-            let file_fd = parse_fd_arg(&vals[0]);
-            let op = setup_op_new(st, MakeBindFile);
+            let mods = Mods(&vals[0]);
+            let file_fd = parse_fd_arg(&vals[1]);
+            // ro selects a different op, as it does for --bind.
+            let kind = if mods.has("ro") {
+                MakeRoBindFile
+            } else {
+                MakeBindFile
+            };
+            let op = setup_op_new(st, kind);
             st.ops[op].fd = Some(take_fd_arg(file_fd));
-            st.ops[op].dest = Some(path(1));
-
-            // Consistent with previous behaviour: mkstemp() gives 0600.
-            st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
+            st.ops[op].dest = Some(path(2));
+            // mkstemp() gives 0600, which is what this has always created.
+            st.ops[op].perms = mods_perms("bind-data", mods, 0o600);
         }
-        "ro-bind-data" => {
-            let file_fd = parse_fd_arg(&vals[0]);
-            let op = setup_op_new(st, MakeRoBindFile);
-            st.ops[op].fd = Some(take_fd_arg(file_fd));
-            st.ops[op].dest = Some(path(1));
-
-            st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
-        }
-        "perms" => {
-            if st.next_perms.is_some() {
-                die("--perms given twice for the same action");
-            }
-            let (perms, ok, _) = strtoul_full(&vals[0], 8);
-            if !ok || perms > 0o7777 {
-                die("--perms takes an octal argument <= 07777");
-            }
-            st.next_perms = Some(u32::try_from(perms).expect("bounded by 07777 above"));
-        }
-        "size" => set_next_size(st, &vals[0]),
         "chmod" => {
             let (perms, ok, _) = strtoul_full(&vals[0], 8);
             if !ok || perms > 0o7777 {
@@ -888,25 +1050,27 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
 }
 
 // --size: the tmpfs size modifier, with the C parser's validation.
-fn set_next_size(st: &mut State, val: &CStr) {
-    if st.next_size_arg != 0 {
-        die("--size given twice for the same action");
-    }
+// A tmpfs size from a `size=` modifier. Zero means none was given, which
+// leaves the kernel default in place.
+fn mods_size(mods: Mods<'_>) -> usize {
+    let Some(val) = mods.value("size") else {
+        return 0;
+    };
+    let val = CString::new(val).expect("an argv element cannot contain a NUL");
+
     // `overflow` stands in for the ERANGE the C code read out of errno.
-    let (size, ok, overflow) = strtoul_full(val, 0);
+    let (size, ok, overflow) = strtoul_full(&val, 0);
     // isdigit: also guards against negative numbers or preceding spaces.
     if overflow || !val.to_bytes().first().is_some_and(u8::is_ascii_digit) || !ok || size == 0 {
-        die("--size takes a non-zero number of bytes");
+        die("--tmpfs: size takes a non-zero number of bytes");
     }
     // The C held this in a size_t; a value too large for one is over the limit
     // anyway, so saturating leaves the accepted set unchanged.
     let size = usize::try_from(size).unwrap_or(usize::MAX);
     if size > MAX_TMPFS_BYTES {
-        die(&format!(
-            "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
-        ));
+        die(&format!("--tmpfs: size is limited to {MAX_TMPFS_BYTES}"));
     }
-    st.next_size_arg = size;
+    size
 }
 
 // Options acting on the environment of the sandboxed process.
@@ -945,46 +1109,33 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             }
             st.opt_userns_block_fd = parse_fd_arg(&vals[0]);
         }
-        "info-fd" => {
-            if st.opt_info_fd != -1 {
-                warn_only_last_option("--info-fd");
+        "status-fd" => {
+            if st.opt_status_fd != -1 {
+                warn_only_last_option("--status-fd");
             }
-            st.opt_info_fd = parse_fd_arg(&vals[0]);
-        }
-        "json-status-fd" => {
-            if st.opt_json_status_fd != -1 {
-                warn_only_last_option("--json-status-fd");
-            }
-            st.opt_json_status_fd = parse_fd_arg(&vals[0]);
+            st.opt_status_fd = parse_fd_arg(&vals[0]);
         }
         "seccomp" => {
-            if !st.seccomp_programs.is_empty() {
-                die("--seccomp cannot be combined with --add-seccomp-fd");
-            }
-            if st.opt_seccomp_fd != -1 {
-                warn_only_last_option("--seccomp");
-            }
-            st.opt_seccomp_fd = parse_fd_arg(&vals[0]);
-        }
-        "add-seccomp-fd" => {
-            if st.opt_seccomp_fd != -1 {
-                die("--add-seccomp-fd cannot be combined with --seccomp");
-            }
-            // seccomp_program_new() reads the fd to EOF and closes it.
+            // Repeatable: every program given is loaded, and the kernel applies
+            // them in turn. seccomp_program_new() reads the fd to EOF and
+            // closes it.
             let the_fd = take_fd_arg(parse_fd_arg(&vals[0]));
             seccomp_program_new(st, the_fd);
         }
         "userns" => {
+            // :after-setup names the namespace to switch into once setup has
+            // finished, rather than the one to join before it.
+            if Mods(&vals[0]).has("after-setup") {
+                if st.opt_userns_after_setup_fd != -1 {
+                    warn_only_last_option("--userns:after-setup");
+                }
+                st.opt_userns_after_setup_fd = parse_fd_arg(&vals[1]);
+                return true;
+            }
             if st.opt_userns_fd != -1 {
                 warn_only_last_option("--userns");
             }
-            st.opt_userns_fd = parse_fd_arg(&vals[0]);
-        }
-        "userns2" => {
-            if st.opt_userns2_fd != -1 {
-                warn_only_last_option("--userns2");
-            }
-            st.opt_userns2_fd = parse_fd_arg(&vals[0]);
+            st.opt_userns_fd = parse_fd_arg(&vals[1]);
         }
         "pidns" => {
             if st.opt_pidns_fd != -1 {
@@ -1175,18 +1326,6 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
     for ev in &events {
         process_option(st, ev.name, &ev.vals, &mut pending_overlay_src);
 
-        // If --perms was set but the current action didn't consume it, --perms
-        // wasn't suitable for this action.
-        let is_modifier = ev.name == "perms" || ev.name == "size";
-        if !is_modifier && st.next_perms.is_some() {
-            die("--perms must be followed by an option that creates a file");
-        }
-
-        // Similarly for --size.
-        if !is_modifier && st.next_size_arg != 0 {
-            die("--size must be followed by --tmpfs");
-        }
-
         // Similarly for --overlay-src.
         if ev.name != "overlay-src" && st.next_overlay_src_count > 0 {
             die("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay");
@@ -1287,21 +1426,86 @@ fn split_modifier_suffixes(flat: &[CString]) -> Vec<CString> {
 
 // Reject a modifier the option does not define, naming the ones it does. An
 // empty list is valid and means the plain form of the option.
+//
+// A vocabulary entry ending in `=` takes a value (`perms=0700`); one without
+// stands alone (`ro`). Spelling either as the other is rejected, so a missing
+// value is caught here rather than becoming a confusing failure later.
 fn check_modifiers(spec: &OptSpec, suffix: &[u8]) {
     if suffix.is_empty() {
         return;
     }
     for m in suffix.split(|&b| b == b',') {
-        let m = String::from_utf8_lossy(m);
-        if !spec.modifiers.contains(&m.as_ref()) {
+        let (key, has_value) = match m.iter().position(|&b| b == b'=') {
+            Some(k) => (&m[..k], true),
+            None => (m, false),
+        };
+        let key = String::from_utf8_lossy(key);
+
+        let takes_value = spec.modifiers.contains(&format!("{key}=").as_str());
+        let stands_alone = spec.modifiers.contains(&key.as_ref());
+
+        if !takes_value && !stands_alone {
             die(&format!(
                 "--{}: unknown modifier {:?}; valid modifiers are {}",
                 spec.name,
-                m,
+                key,
                 spec.modifiers.join(", ")
             ));
         }
+        if takes_value && !has_value {
+            die(&format!(
+                "--{}: modifier {key} takes a value, as {key}=VALUE",
+                spec.name
+            ));
+        }
+        if stands_alone && has_value {
+            die(&format!("--{}: modifier {key} takes no value", spec.name));
+        }
     }
+}
+
+// A parsed `:modifier` list. The lists are a handful of entries at most, so
+// each lookup rescans rather than building a map.
+#[derive(Clone, Copy)]
+struct Mods<'a>(&'a CStr);
+
+impl<'a> Mods<'a> {
+    // An empty entry is skipped, so a bare option -- whose injected list is the
+    // empty string -- simply yields nothing.
+    fn entries(self) -> impl Iterator<Item = &'a [u8]> {
+        self.0
+            .to_bytes()
+            .split(|&b| b == b',')
+            .filter(|m| !m.is_empty())
+    }
+
+    // Whether a standalone modifier was given.
+    fn has(self, name: &str) -> bool {
+        self.entries().any(|m| m == name.as_bytes())
+    }
+
+    // The value of a `key=value` modifier, if it was given.
+    fn value(self, key: &str) -> Option<&'a [u8]> {
+        let prefix = format!("{key}=");
+        self.entries()
+            .find(|m| m.starts_with(prefix.as_bytes()))
+            .map(|m| &m[prefix.len()..])
+    }
+}
+
+// An octal mode from a `perms=` modifier, or the option's historical default.
+fn mods_perms(spec_name: &str, mods: Mods<'_>, default: u32) -> u32 {
+    let Some(val) = mods.value("perms") else {
+        return default;
+    };
+    let val = CString::new(val).expect("an argv element cannot contain a NUL");
+    let (perms, ok, _) = strtoul_full(&val, 8);
+    if !ok || perms > 0o7777 {
+        die(&format!(
+            "--{spec_name}: perms takes an octal value <= 07777"
+        ));
+    }
+    u32::try_from(perms).expect("bounded by 07777 above")
 }
 
 pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {

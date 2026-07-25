@@ -2,7 +2,7 @@
 //!
 //! Ported from the shell tests `tests/test-specifying-userns.sh` and
 //! `tests/test-specifying-pidns.sh`. These exercise creating fresh user/pid
-//! namespaces (`--unshare-user`/`--unshare-pid`) and joining pre-existing
+//! namespaces (`--unshare user`/`--unshare pid`) and joining pre-existing
 //! namespaces via an inherited file descriptor (`--userns FD` / `--pidns FD`),
 //! asserting that the sandboxed process lands in the expected namespace by
 //! comparing `/proc/<pid>/ns/*` identities and pid==1 under a fresh pidns.
@@ -49,7 +49,7 @@ fn make_pipe() -> (OwnedFd, OwnedFd) {
 /// invocation can join those namespaces via `/proc/<pid>/ns/*`.
 struct Holder {
     child: Child,
-    /// Host-visible pid of the sandboxed process (from `--info-fd`).
+    /// Host-visible pid of the sandboxed process (from `--status-fd`).
     sandbox_pid: String,
     /// Write end of the pipe feeding the sandbox's `cat`; closing it sends EOF
     /// so the sandbox exits. Wrapped in `Option` so `Drop` can close it
@@ -67,7 +67,7 @@ impl Holder {
         let info_w_raw = info_w.as_raw_fd();
 
         let mut cmd = Command::new(SANDBOX);
-        cmd.args(["--bind", "/", "/", "--info-fd", "42"])
+        cmd.args(["--bind", "/", "/", "--status-fd", "42"])
             .args(extra_args)
             .args(["cat"])
             // The sandbox's stdin is the read end of the release pipe; `cat`
@@ -77,7 +77,7 @@ impl Holder {
             .stderr(Stdio::null());
 
         // Move the info-fd write end onto fd 42 in the child so sandbox's
-        // `--info-fd 42` writes the child-pid JSON where we can read it.
+        // `--status-fd 42` writes the child-pid JSON where we can read it.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::dup2(info_w_raw, 42) < 0 {
@@ -126,7 +126,7 @@ impl Drop for Holder {
 
 /// Block until the sandboxed process's user namespace has been mapped.
 ///
-/// `--info-fd` reports `child-pid` from the monitor, which writes that JSON
+/// `--status-fd` reports `child-pid` from the monitor, which writes that JSON
 /// *before* the sandboxed child writes its own `uid_map`. A joiner that acts on
 /// the pid immediately can therefore `setns()` into a user namespace with no
 /// mapping yet, and any subsequent uid-dependent operation fails with EOVERFLOW
@@ -160,7 +160,7 @@ fn wait_for_uid_map(pid: &str) {
     );
 }
 
-/// Read the `child-pid` value from a sandbox `--info-fd` JSON stream.
+/// Read the `child-pid` value from a sandbox `--status-fd` JSON stream.
 fn read_child_pid(info_r: OwnedFd) -> String {
     let mut reader = BufReader::new(std::fs::File::from(info_r));
     let mut line = String::new();
@@ -225,7 +225,7 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-/// Fresh user namespace: `--unshare-user` puts the sandbox in a new user
+/// Fresh user namespace: `--unshare user` puts the sandbox in a new user
 /// namespace (distinct inode from the host) with uid/gid mapped to the
 /// values passed via `--uid`/`--gid`.
 #[test]
@@ -235,7 +235,8 @@ fn fresh_user_namespace() {
             "--bind",
             "/",
             "/",
-            "--unshare-user",
+            "--unshare",
+            "user",
             "--uid",
             "0",
             "--gid",
@@ -277,7 +278,8 @@ fn fresh_user_namespace_custom_ids() {
             "--bind",
             "/",
             "/",
-            "--unshare-user",
+            "--unshare",
+            "user",
             "--uid",
             "1000",
             "--gid",
@@ -298,7 +300,7 @@ fn fresh_user_namespace_custom_ids() {
     assert_eq!(lines, vec!["1000", "1000"], "uid/gid mapping mismatch");
 }
 
-/// Fresh pid namespace: `--unshare-pid` with `--as-pid-1` puts the sandboxed
+/// Fresh pid namespace: `--unshare pid` with `--as-pid-1` puts the sandboxed
 /// command as pid 1 in a new pid namespace (distinct inode from the host).
 #[test]
 fn fresh_pid_namespace() {
@@ -309,8 +311,10 @@ fn fresh_pid_namespace() {
             "/",
             "--proc",
             "/proc",
-            "--unshare-user",
-            "--unshare-pid",
+            "--unshare",
+            "user",
+            "--unshare",
+            "pid",
             "--as-pid-1",
             "sh",
             "-c",
@@ -346,7 +350,7 @@ fn fresh_pid_namespace() {
 /// `/proc/<pid>/ns/user` fd and must land in the *same* user namespace.
 #[test]
 fn join_user_namespace() {
-    let holder = Holder::spawn(&["--unshare-user"]);
+    let holder = Holder::spawn(&["--unshare", "user"]);
     let holder_userns = holder.ns_id("user");
     assert_ne!(
         holder_userns,
@@ -370,7 +374,7 @@ fn join_user_namespace() {
 /// `/proc/<pid>/ns/{user,pid}` fds and must land in the same pid namespace.
 #[test]
 fn join_pid_namespace() {
-    let holder = Holder::spawn(&["--unshare-user", "--unshare-pid"]);
+    let holder = Holder::spawn(&["--unshare", "user", "--unshare", "pid"]);
     let holder_pidns = holder.ns_id("pid");
     assert_ne!(
         holder_pidns,

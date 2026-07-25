@@ -45,18 +45,31 @@ specified.
 
 ### General options
 
-**`--help`**
+**`--help`**, **`-h`**
 
 Print help and exit.
 
-**`--version`**
+**`--version`**, **`-V`**
 
-Print version.
+Print version and exit.
+
+**`--completions SHELL`**
+
+Print a shell completion script for SHELL on standard output and exit. SHELL
+is one of `bash`, `zsh`, `fish`, `elvish` or `powershell`.
+
+The script completes option names. It does not complete a `:modifier` suffix,
+so `--bind` completes but `--bind:ro` must be typed out.
 
 **`--args FD`**
 
 Parse NUL-separated arguments from the given file descriptor. This option can
-be used multiple times to parse options from multiple sources.
+be used multiple times to parse arguments from multiple sources.
+
+The arguments read from FD are spliced in where `--args` appeared, exactly as
+if they had been written there, so a file may end with the command to run.
+Anything written after `--args` on the command line follows the file's
+arguments. An arguments file may not itself contain `--args`.
 
 **`--argv0 VALUE`**
 
@@ -74,48 +87,44 @@ parsed by tools compatible with `logger --prio-prefix` (see logger(1)) or
 
 ### Options related to kernel namespaces
 
-**`--unshare-user`**
+**`--unshare[:try] LIST`**
 
-Create a new user namespace.
+Create new namespaces. LIST is a comma-separated list of namespace names:
 
-**`--unshare-user-try`**
+`user`
+: A new user namespace. May be implied automatically when not running as root.
 
-Create a new user namespace if possible, else skip it.
+`ipc`
+: A new IPC namespace.
 
-**`--unshare-ipc`**
+`pid`
+: A new PID namespace.
 
-Create a new ipc namespace.
+`net`
+: A new network namespace.
 
-**`--unshare-pid`**
+`uts`
+: A new UTS namespace, which is what makes `--hostname` possible.
 
-Create a new pid namespace.
+`cgroup`
+: A new cgroup namespace.
 
-**`--unshare-net`**
+`all`
+: Every namespace above. User and cgroup are requested in their best-effort
+  form, since those are the two a kernel may refuse.
 
-Create a new network namespace.
+Prefixing a name with `^` removes it from the selection, so one option can
+express a broad choice with an exception: `--unshare all,^net` creates every
+namespace except the network one, leaving the sandbox on the host network.
 
-**`--unshare-uts`**
+The `try` modifier continues without a namespace the kernel refuses, rather
+than failing. Only `user` and `cgroup` accept it: unsharing any of the others
+either works or is a failure worth reporting, and quietly continuing without
+one would leave a sandbox weaker than the caller asked for. Asking for `try`
+on a namespace that has no best-effort form is an error rather than a no-op.
 
-Create a new uts namespace.
-
-**`--unshare-cgroup`**
-
-Create a new cgroup namespace.
-
-**`--unshare-cgroup-try`**
-
-Create a new cgroup namespace if possible, else skip it.
-
-**`--unshare-all`**
-
-Unshare all possible namespaces. Currently equivalent to:
-`--unshare-user-try --unshare-ipc --unshare-pid --unshare-net --unshare-uts
---unshare-cgroup-try`.
-
-**`--share-net`**
-
-Retain the network namespace, overriding an earlier `--unshare-all` or
-`--unshare-net`.
+Selections accumulate across occurrences and within one list, left to right,
+so `--unshare all --unshare ^net` and `--unshare all,^net` mean the same thing.
 
 **`--userns FD`**
 
@@ -124,13 +133,13 @@ must fulfil the permission requirements for `setns()`, which generally means
 that it must be a descendant of the currently active user namespace, owned by
 the same user.
 
-**`--userns2 FD`**
+**`--userns:after-setup FD`**
 
 After setting up the new namespace, switch into the specified namespace. For
 this to work the specified namespace must be a descendant of the user
 namespace used for the setup, so this is only useful in combination with
 `--userns`. This is useful because `sandbox` itself sometimes creates nested
-user namespaces (to work around some kernel issues), and `--userns2` can be
+user namespaces (to work around some kernel issues), and `--userns:after-setup` can be
 used to enter these.
 
 **`--disable-userns`**
@@ -140,7 +149,7 @@ that it cannot rearrange the filesystem namespace or do other more complex
 namespace modification. This is currently implemented by setting the
 `user.max_user_namespaces` sysctl to 1, and then entering a nested user
 namespace which is unable to raise that limit in the outer namespace. This
-option requires `--unshare-user`.
+option requires `--unshare user`.
 
 **`--assert-userns-disabled`**
 
@@ -156,23 +165,23 @@ Use an existing pid namespace instead of creating one. This is often used
 with `--userns`, because the pid namespace must be owned by the same user
 namespace that `sandbox` uses.
 
-Note that this can be combined with `--unshare-pid`, and in that case it
+Note that this can be combined with `--unshare pid`, and in that case it
 means that the sandbox will be in its own pid namespace, which is a child of
 the passed-in one.
 
 **`--uid UID`**
 
-Use a custom user id in the sandbox (requires `--unshare-user` or
+Use a custom user id in the sandbox (requires `--unshare user` or
 `--userns`).
 
 **`--gid GID`**
 
-Use a custom group id in the sandbox (requires `--unshare-user` or
+Use a custom group id in the sandbox (requires `--unshare user` or
 `--userns`).
 
 **`--hostname NAME`**
 
-Use a custom hostname in the sandbox (requires `--unshare-uts`).
+Use a custom hostname in the sandbox (requires `--unshare uts`).
 
 ### Options about environment setup
 
@@ -211,32 +220,14 @@ in the filesystem. They are applied in the order they are given as arguments.
 
 Any missing parent directories that are required to create a specified
 destination are automatically created as needed. Their permissions are normally
-set to 0755 (rwxr-xr-x). However, if a `--perms` option is in effect, and it
-sets the permissions for group or other to zero, then newly-created parent
-directories will also have their corresponding permission set to zero.
-`--size` modifies the size of the created mount when preceding a `--tmpfs`
-action; `--perms` and `--size` can be combined.
+set to 0755 (rwxr-xr-x). However, if the operation sets a `perms=` modifier
+that zeroes the group or other permissions, newly-created parent directories
+have the corresponding permission zeroed too.
 
-**`--perms OCTAL`**
-
-This option does nothing on its own, and must be followed by one of the
-options that it affects. It sets the permissions for the next operation to
-OCTAL. Subsequent operations are not affected: for example,
-`--perms 0700 --tmpfs /a --tmpfs /b` will mount `/a` with permissions 0700,
-then return to the default permissions for `/b`. Note that `--perms` and
-`--size` can be combined: `--perms 0700 --size 10485760 --tmpfs /s` will
-apply permissions as well as a maximum size to the created tmpfs.
-
-**`--size BYTES`**
-
-This option does nothing on its own, and must be followed by `--tmpfs`. It
-sets the size in bytes for the next tmpfs. For example,
-`--size 10485760 --tmpfs /tmp` will create a tmpfs at `/tmp` of size 10MiB.
-Subsequent operations are not affected: for example,
-`--size 10485760 --tmpfs /a --tmpfs /b` will mount `/a` with size 10MiB, then
-return to the default size for `/b`. Note that `--perms` and `--size` can be
-combined: `--size 10485760 --perms 0700 --tmpfs /s` will apply permissions as
-well as a maximum size to the created tmpfs.
+Several of these options take a `:OPTS` modifier list, described with each
+option. A modifier belongs to the single occurrence it is written on, so
+`--tmpfs /a --tmpfs:perms=0700 /b` mounts `/a` with the default mode and `/b`
+with 0700, whatever order they appear in.
 
 **`--bind[:OPTS] SRC DEST`**
 
@@ -330,44 +321,49 @@ Mount procfs on DEST.
 
 Mount new devtmpfs on DEST.
 
-**`--tmpfs DEST`**
+**`--tmpfs[:OPTS] DEST`**
 
-Mount new tmpfs on DEST. If the previous option was `--perms`, it sets the
-mode of the tmpfs. Otherwise, the tmpfs has mode 0755. If the previous option
-was `--size`, it sets the size in bytes of the tmpfs. Otherwise, the tmpfs
-has the default size.
+Mount new tmpfs on DEST. OPTS may include:
+
+`perms=OCTAL`
+: The mode of the tmpfs. Defaults to 0755.
+
+`size=BYTES`
+: The size of the tmpfs in bytes. Defaults to the kernel's own default.
+
+For example, `--tmpfs:perms=0700,size=10485760 /s` applies both.
 
 **`--mqueue DEST`**
 
 Mount new mqueue on DEST.
 
-**`--dir DEST`**
+**`--dir[:OPTS] DEST`**
 
 Create a directory at DEST. If the directory already exists, its permissions
-are unmodified, ignoring `--perms` (use `--chmod` if the permissions of an
-existing directory need to be changed). If the directory is newly created and
-the previous option was `--perms`, it sets the mode of the directory.
-Otherwise, newly-created directories have mode 0755.
+are unmodified, ignoring `perms=` (use `--chmod` if the permissions of an
+existing directory need to be changed).
 
-**`--file FD DEST`**
+`perms=OCTAL`
+: The mode of a newly-created directory. Defaults to 0755.
 
-Copy from the file descriptor FD to DEST. If the previous option was
-`--perms`, it sets the mode of the new file. Otherwise, the file has mode
-0666 (note that this is not the same as `--bind-data`).
+**`--file[:OPTS] FD DEST`**
 
-**`--bind-data FD DEST`**
+Copy from the file descriptor FD to DEST.
 
-Copy from the file descriptor FD to a file which is bind-mounted on DEST. If
-the previous option was `--perms`, it sets the mode of the new file.
-Otherwise, the file has mode 0600 (note that this is not the same as
-`--file`).
+`perms=OCTAL`
+: The mode of the new file. Defaults to 0666 (note that this is not the same
+  default as `--bind-data`).
 
-**`--ro-bind-data FD DEST`**
+**`--bind-data[:OPTS] FD DEST`**
 
-Copy from the file descriptor FD to a file which is bind-mounted read-only on
-DEST. If the previous option was `--perms`, it sets the mode of the new file.
-Otherwise, the file has mode 0600 (note that this is not the same as
-`--file`).
+Copy from the file descriptor FD to a file which is bind-mounted on DEST.
+
+`ro`
+: Bind the file read-only.
+
+`perms=OCTAL`
+: The mode of the new file. Defaults to 0600 (note that this is not the same
+  default as `--file`).
 
 **`--symlink SRC DEST`**
 
@@ -383,19 +379,12 @@ Set the permissions of PATH, which must already exist, to OCTAL.
 **`--seccomp FD`**
 
 Load and use seccomp rules from FD. The rules need to be in the form of a
-compiled cBPF program, as generated by `seccomp_export_bpf`. If this option
-is given more than once, only the last one is used. Use `--add-seccomp-fd` if
-multiple seccomp programs are needed.
+compiled cBPF program, as generated by `seccomp_export_bpf`.
 
-**`--add-seccomp-fd FD`**
-
-Load and use seccomp rules from FD. The rules need to be in the form of a
-compiled cBPF program, as generated by `seccomp_export_bpf`. This option can
-be repeated, in which case all the seccomp programs will be loaded in the
-order given (note that the kernel will evaluate them in reverse order, so the
-last program on the command line is evaluated first). All of them, except
-possibly the last, must allow use of the `PR_SET_SECCOMP` prctl. This option
-cannot be combined with `--seccomp`.
+This option can be repeated, in which case all the programs are loaded in the
+order given. Note that the kernel evaluates them in reverse order, so the last
+program on the command line is evaluated first. All of them, except possibly
+the last, must allow use of the `PR_SET_SECCOMP` prctl.
 
 **`--exec-label LABEL`**
 
@@ -419,27 +408,23 @@ Do not initialize the user namespace but wait on FD until it is ready. This
 allows external processes (like `newuidmap`/`newgidmap`) to set up the user
 namespace before it is used by the sandbox process.
 
-**`--info-fd FD`**
+**`--status-fd FD`**
 
-Write information in JSON format about the sandbox to FD.
+Write the sandbox's status to FD as JSON Lines: one JSON object per line.
 
-**`--json-status-fd FD`**
+Once `sandbox` has started the child process inside the sandbox, it writes an
+object with a `child-pid` member, whose value is the process ID of the child
+in the pid namespace `sandbox` was run from. Where they are available, the
+namespace IDs are included in that same object.
 
-Multiple JSON documents are written to FD, one per line ("JSON lines"
-format). Each line is a single JSON object. After `sandbox` has started the
-child process inside the sandbox, it writes an object with a `child-pid`
-member to the `--json-status-fd` (this duplicates the older `--info-fd`). The
-corresponding value is the process ID of the child process in the pid
-namespace from which `sandbox` was run. If available, the namespace IDs are
-also included in the object with the `child-pid`; again, this duplicates the
-older `--info-fd`. When the child process inside the sandbox exits, `sandbox`
-writes an object with an `exit-code` member, and then closes the
-`--json-status-fd`. The value corresponding to `exit-code` is the exit status
-of the child, in the usual shell encoding (n if it exited normally with
-status n, or 128+n if it was killed by signal n). Other members may be added
-to those objects in future versions, and other JSON objects may be added
-before or after the current objects, so readers must ignore members and
-objects that they do not understand.
+When the child exits, `sandbox` writes an object with an `exit-code` member
+and closes FD. The value is the exit status of the child in the usual shell
+encoding: n if it exited normally with status n, or 128+n if it was killed by
+signal n.
+
+Members may be added to these objects in future versions, and further objects
+may appear before or after them, so a reader must ignore members and objects
+it does not understand.
 
 **`--new-session`**
 

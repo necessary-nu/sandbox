@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 bitflags = "2"
 clap = { version = "4", default-features = false, features = ["std", "error-context"] }
+clap_complete = "4.6.7"
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "mount", "process", "thread", "pipe", "system", "net", "std", "event", "termios", "stdio"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

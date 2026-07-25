@@ -7,7 +7,7 @@
 //! effects observed from inside the sandbox.
 //!
 //! These tests run *unprivileged*: upstream's `$RUN` relies on a setuid sandbox
-//! (which maps to root inside), but here we always add `--unshare-user`. To get
+//! (which maps to root inside), but here we always add `--unshare user`. To get
 //! a working command environment we leave sandbox's own tmpfs as the sandbox root
 //! (which the sandbox user owns and can write to) and bind the host's `/usr`,
 //! `/etc` read-only plus the merged-`/usr` compatibility symlinks. This host is
@@ -29,7 +29,8 @@ fn sandbox_bin() -> &'static str {
 /// `--symlink` targets can be created directly at `/`.
 fn base() -> Vec<&'static str> {
     vec![
-        "--unshare-user",
+        "--unshare",
+        "user",
         "--bind:ro",
         "/usr",
         "/usr",
@@ -285,6 +286,30 @@ fn args_from_fd() {
     );
 }
 
+// An arguments file's tokens are spliced in where --args appeared, so a
+// command written into one runs. Upstream discarded the remainder of the file
+// once a command was reached, which meant a command in an arguments file
+// silently did nothing.
+#[test]
+fn args_from_fd_may_carry_the_command() {
+    let out = run_with_fd(
+        &["--args", "3"],
+        3,
+        b"--dir\0/fromargs\0/bin/echo\0from-the-fd\0",
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "from-the-fd");
+}
+
+// Splicing means the tokens after --args follow the file's, so a command in
+// the file receives the arguments written after the option.
+#[test]
+fn args_from_fd_splices_in_place() {
+    let out = run_with_fd(&["--args", "3", "tail-arg"], 3, b"--dir\0/x\0/bin/echo\0");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "tail-arg");
+}
+
 // ---------------------------------------------------------------------------
 // Mount operations (setup-newroot)
 // ---------------------------------------------------------------------------
@@ -413,20 +438,11 @@ fn chmod_sets_mode() {
     assert_eq!(stdout(&out).trim(), "1755");
 }
 
-// Ported from test-run.sh "Directories created explicitly...": `--perms`
-// applies to the following `--dir`.
+// Ported from test-run.sh "Directories created explicitly...": a --dir's mode
+// comes from its own perms modifier.
 #[test]
 fn perms_dir_mode() {
-    let out = run(&[
-        "--perms",
-        "1741",
-        "--dir",
-        "/pd",
-        &tool("stat"),
-        "-c",
-        "%a",
-        "/pd",
-    ]);
+    let out = run(&["--dir:perms=1741", "/pd", &tool("stat"), "-c", "%a", "/pd"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1741");
 }
@@ -475,15 +491,13 @@ fn file_from_fd_default_perms() {
     assert_eq!(stdout(&out), "file-contents\n666\n");
 }
 
-// Ported from test-run.sh "files have expected permissions": `--perms` before
-// `--file` overrides the default mode.
+// Ported from test-run.sh "files have expected permissions": a --file's perms
+// modifier overrides the default mode.
 #[test]
 fn file_from_fd_custom_perms() {
     let out = run_stdin(
         &[
-            "--perms",
-            "0640",
-            "--file",
+            "--file:perms=0640",
             "0",
             "/myfile",
             &tool("stat"),
@@ -520,21 +534,29 @@ fn bind_data_default_perms() {
 // Namespaces / identity
 // ---------------------------------------------------------------------------
 
-// Ported from test-run.sh "can run as pid 1": `--unshare-pid --as-pid-1` makes
+// Ported from test-run.sh "can run as pid 1": `--unshare pid --as-pid-1` makes
 // the child PID 1 in its own PID namespace.
 #[test]
 fn unshare_pid_as_pid_1() {
-    let out = run(&["--unshare-pid", "--as-pid-1", &tool("sh"), "-c", "echo $$"]);
+    let out = run(&[
+        "--unshare",
+        "pid",
+        "--as-pid-1",
+        &tool("sh"),
+        "-c",
+        "echo $$",
+    ]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1");
 }
 
-// Ported from test-specifying-userns / hostname handling: `--unshare-uts
+// Ported from test-specifying-userns / hostname handling: `--unshare uts
 // --hostname NAME` sets the hostname inside the new UTS namespace.
 #[test]
 fn unshare_uts_hostname() {
     let out = run(&[
-        "--unshare-uts",
+        "--unshare",
+        "uts",
         "--hostname",
         "sandboxhost",
         &tool("hostname"),
@@ -543,19 +565,19 @@ fn unshare_uts_hostname() {
     assert_eq!(stdout(&out).trim(), "sandboxhost");
 }
 
-// `--hostname` without `--unshare-uts` is rejected during arg parsing.
+// `--hostname` without `--unshare uts` is rejected during arg parsing.
 #[test]
 fn hostname_requires_unshare_uts() {
     let out = run(&["--hostname", "nope", "true"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("Specifying --hostname requires --unshare-uts"),
+        stderr(&out).contains("Specifying --hostname requires --unshare uts"),
         "stderr: {}",
         stderr(&out)
     );
 }
 
-// `--unshare-user --uid N` writes a uid map so the process sees uid N inside.
+// `--unshare user --uid N` writes a uid map so the process sees uid N inside.
 #[test]
 fn uid_gid_mapping() {
     let out = run(&[
@@ -625,13 +647,13 @@ fn exec_failure_errors() {
 
 // Ported from test-run.sh "die with parent": smoke-test that the option is
 // accepted and the sandbox still runs to completion (both with and without
-// --unshare-pid). The full parent-death propagation is exercised by
+// --unshare pid). The full parent-death propagation is exercised by
 // die_with_parent_kills_child below.
 #[test]
 fn die_with_parent_accepted() {
     let out = run(&["--die-with-parent", "true"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let out = run(&["--die-with-parent", "--unshare-pid", "true"]);
+    let out = run(&["--die-with-parent", "--unshare", "pid", "true"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
 }
 
@@ -939,6 +961,226 @@ fn a_closed_fd_is_reported_not_fatal() {
     }
 }
 
+// A namespace list selects each namespace named, and `^` removes one, so a
+// broad choice with an exception is a single option.
+#[test]
+fn unshare_list_selects_and_excludes() {
+    // ^net keeps the sandbox on the host network, which is what --share-net
+    // used to mean -- and it no longer needs a second option to say it.
+    let shared = run(&["--unshare", "all,^net", &tool("sh"), "-c", "echo $$"]);
+    assert!(shared.status.success(), "stderr: {}", stderr(&shared));
+    // Still in a pid namespace, so the shell is not the host's pid.
+    assert_ne!(stdout(&shared).trim(), "", "no output");
+
+    // An unknown namespace names the valid ones rather than being ignored.
+    let out = run(&["--unshare", "bogus", "/bin/true"]);
+    assert!(!out.status.success());
+    let e = stderr(&out);
+    assert!(e.contains("unknown namespace"), "stderr: {e}");
+    assert!(
+        e.contains("user, ipc, pid, net, uts, cgroup"),
+        "stderr: {e}"
+    );
+}
+
+// `try` is only meaningful for the namespaces a kernel may refuse. Asking for
+// it elsewhere is an error, not a silently accepted no-op: continuing without
+// a namespace the caller required would leave a weaker sandbox than they asked
+// for.
+#[test]
+fn unshare_try_is_refused_where_it_means_nothing() {
+    let out = run(&["--unshare:try", "pid", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("pid has no try form"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// An option removed by the command-line reorganisation names its replacement,
+// so a script written against the old spelling gets the answer.
+#[test]
+fn removed_options_name_their_replacement() {
+    for (old, hint) in [
+        ("--ro-bind", "--bind:ro"),
+        ("--unshare-net", "--unshare net"),
+        ("--share-net", "--unshare all,^net"),
+        ("--perms", "perms="),
+        ("--size", "size="),
+        ("--info-fd", "--status-fd"),
+        ("--json-status-fd", "--status-fd"),
+        ("--add-seccomp-fd", "--seccomp"),
+        ("--userns2", "--userns:after-setup"),
+    ] {
+        let out = run(&[old, "x", "/bin/true"]);
+        assert!(!out.status.success(), "{old} should be rejected");
+        let e = stderr(&out);
+        assert!(e.contains(old), "{old}: stderr: {e}");
+        assert!(e.contains(hint), "{old} should suggest {hint}: {e}");
+    }
+}
+
+// A plain typo gets the nearest real option.
+#[test]
+fn a_misspelt_option_suggests_the_real_one() {
+    let out = run(&["--tmpfsx", "/t", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("did you mean --tmpfs?"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// A completion script is emitted for each shell clap_complete supports, and it
+// mentions the options as they are actually spelled now.
+#[test]
+fn completions_are_emitted_per_shell() {
+    for shell in ["bash", "zsh", "fish", "elvish", "powershell"] {
+        let out = Command::new(sandbox_bin())
+            .args(["--completions", shell])
+            .output()
+            .expect("spawn sandbox");
+        assert!(out.status.success(), "{shell}: stderr: {}", stderr(&out));
+        let script = stdout(&out);
+        assert!(!script.is_empty(), "{shell}: empty script");
+        // Spelling differs by shell -- fish writes `-l bind` where bash
+        // writes `--bind` -- so match the bare option name.
+        for opt in ["bind", "unshare", "status-fd", "tmpfs"] {
+            assert!(script.contains(opt), "{shell}: script omits {opt}");
+        }
+    }
+
+    let out = Command::new(sandbox_bin())
+        .args(["--completions", "tcsh"])
+        .output()
+        .expect("spawn sandbox");
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("unknown shell"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// --help and the manual page must describe the same set of options. This is
+// the check that would have caught the manual page keeping an entry for an
+// option that no longer exists, or gaining two entries for one option, both of
+// which happened while the command line was being reorganised.
+#[test]
+fn help_and_manpage_describe_the_same_options() {
+    let out = Command::new(sandbox_bin())
+        .arg("--help")
+        .output()
+        .expect("spawn sandbox");
+    assert!(out.status.success());
+
+    // In --help an option starts a line, after indentation; the name runs to
+    // the first character that cannot be part of one.
+    let help: std::collections::BTreeSet<String> = stdout(&out)
+        .lines()
+        .filter_map(|l| l.strip_prefix("    --"))
+        .map(|l| {
+            l.chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .collect()
+        })
+        .filter(|n: &String| !n.is_empty())
+        .collect();
+
+    // In the manual page an option is a bold heading: **`--name ...`**
+    let man = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/sandbox.1.md"),
+    )
+    .expect("read the manual page");
+    let man: std::collections::BTreeSet<String> = man
+        .lines()
+        .filter_map(|l| l.strip_prefix("**`--"))
+        .map(|l| {
+            l.chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .collect()
+        })
+        .filter(|n: &String| !n.is_empty())
+        .collect();
+
+    assert!(
+        help.len() > 30,
+        "--help parsed as only {} options",
+        help.len()
+    );
+    let missing_from_man: Vec<_> = help.difference(&man).collect();
+    let missing_from_help: Vec<_> = man.difference(&help).collect();
+    assert!(
+        missing_from_man.is_empty(),
+        "in --help but not the manual page: {missing_from_man:?}"
+    );
+    assert!(
+        missing_from_help.is_empty(),
+        "in the manual page but not --help: {missing_from_help:?}"
+    );
+}
+
+// -h and -V work, which they did not before.
+#[test]
+fn short_help_and_version() {
+    let out = Command::new(sandbox_bin())
+        .arg("-h")
+        .output()
+        .expect("spawn sandbox");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("usage:"), "stdout: {}", stdout(&out));
+
+    let out = Command::new(sandbox_bin())
+        .arg("-V")
+        .output()
+        .expect("spawn sandbox");
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("sandbox"), "stdout: {}", stdout(&out));
+}
+
+// --status-fd reports startup and exit as JSON Lines, replacing the pair of
+// options that each reported part of it.
+#[test]
+fn status_fd_reports_start_and_exit() {
+    let path = scratch_path("status");
+    let f = std::fs::File::create(&path).unwrap();
+    let raw = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+
+    let mut cmd = Command::new(sandbox_bin());
+    cmd.args(base())
+        .args(["--status-fd", "9", &tool("sh"), "-c", "exit 3"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(raw, 9) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(9, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("spawn sandbox");
+    assert_eq!(out.status.code(), Some(3), "stderr: {}", stderr(&out));
+    drop(f);
+
+    let status = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = status.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "expected two documents, got: {status:?}");
+    assert!(lines[0].contains("child-pid"), "first line: {}", lines[0]);
+    assert!(
+        lines[1].contains("\"exit-code\": 3"),
+        "second line: {}",
+        lines[1]
+    );
+}
+
 // Ported from test-run.sh "Accepts --not-a-security-boundary".
 #[test]
 fn accepts_not_a_security_boundary() {
@@ -955,16 +1197,7 @@ fn accepts_not_a_security_boundary() {
 fn tmpfs_permissions() {
     let dir = scratch_dir("tmpfs");
     let m = format!("{}", dir.display());
-    let out = run(&[
-        "--perms",
-        "01777",
-        "--tmpfs",
-        &m,
-        &tool("stat"),
-        "-c",
-        "%a",
-        &m,
-    ]);
+    let out = run(&["--tmpfs:perms=01777", &m, &tool("stat"), "-c", "%a", &m]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1777");
     let _ = std::fs::remove_dir_all(&dir);

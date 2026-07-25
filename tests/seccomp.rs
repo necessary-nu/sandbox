@@ -2,7 +2,7 @@
 //!
 //! The Python original uses the `seccomp` (libseccomp) Python bindings to build
 //! BPF programs, exports them to a temporary file, and passes the file
-//! descriptor to `sandbox` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
+//! descriptor to `sandbox` via `--seccomp FD` / `--seccomp FD`. It then
 //! runs the `try_syscall` helper inside the sandbox and asserts that each
 //! syscall is either blocked (fails with a specific errno) or allowed (runs and
 //! fails with its "natural" errno such as `EFAULT`/`EBADF`).
@@ -169,9 +169,9 @@ impl Drop for SeccompPipe {
 /// applied, and return the exit code (0..255) of the helper.
 ///
 /// `use_add_fd`: when false, use `--seccomp FD` (single program, exercises the
-/// `--seccomp` parse path); when true, use one `--add-seccomp-fd FD` per filter
+/// `--seccomp` parse path); when true, use one `--seccomp FD` per filter
 /// (exercises stacking and the multi-program apply loop).
-fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscall: &str) -> i32 {
+fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], syscall: &str) -> i32 {
     let sandbox = env!("CARGO_BIN_EXE_sandbox");
     let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
 
@@ -184,13 +184,9 @@ fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscal
     let mut cmd = Command::new(sandbox);
     cmd.arg("--bind:ro").arg("/").arg("/");
 
-    if use_add_fd {
-        for p in &pipes {
-            cmd.arg("--add-seccomp-fd").arg(p.read_fd.to_string());
-        }
-    } else {
-        assert_eq!(pipes.len(), 1, "--seccomp takes exactly one program");
-        cmd.arg("--seccomp").arg(pipes[0].read_fd.to_string());
+    // --seccomp is repeatable; each occurrence loads one more program.
+    for p in &pipes {
+        cmd.arg("--seccomp").arg(p.read_fd.to_string());
     }
 
     cmd.arg(try_syscall).arg(syscall);
@@ -271,27 +267,27 @@ fn seccomp_denylist_single() {
 
     // chmod is on the denylist -> blocked with ECONNREFUSED.
     assert_eq!(
-        run_with_seccomp(std::slice::from_ref(&denylist), false, "chmod"),
+        run_with_seccomp(std::slice::from_ref(&denylist), "chmod"),
         ECONNREFUSED_I,
         "chmod must be blocked by the seccomp denylist",
     );
 
     // listen is not on the denylist -> allowed, fails naturally with EBADF.
     assert_eq!(
-        run_with_seccomp(std::slice::from_ref(&denylist), false, "listen"),
+        run_with_seccomp(std::slice::from_ref(&denylist), "listen"),
         EBADF,
         "listen must be allowed through the seccomp denylist",
     );
 
     // ioctl TIOCNOTTY is not on the denylist -> allowed, EBADF.
     assert_eq!(
-        run_with_seccomp(std::slice::from_ref(&denylist), false, "ioctl TIOCNOTTY"),
+        run_with_seccomp(std::slice::from_ref(&denylist), "ioctl TIOCNOTTY"),
         EBADF,
         "ioctl must be allowed through the seccomp denylist",
     );
 }
 
-// Two stacked programs added via `--add-seccomp-fd`: the first denies chmod,
+// Two stacked programs added via `--seccomp`: the first denies chmod,
 // the second denies listen; each allows everything else. The kernel runs both
 // filters and the more restrictive (ERRNO) action wins, so *both* syscalls end
 // up blocked. This exercises appending multiple programs and the apply loop
@@ -306,21 +302,21 @@ fn seccomp_stacked_add_fd() {
 
     // chmod blocked by the first program.
     assert_eq!(
-        run_with_seccomp(&filters, true, "chmod"),
+        run_with_seccomp(&filters, "chmod"),
         ECONNREFUSED_I,
         "chmod must be blocked by the first stacked program",
     );
 
     // listen blocked by the second program (more restrictive action wins).
     assert_eq!(
-        run_with_seccomp(&filters, true, "listen"),
+        run_with_seccomp(&filters, "listen"),
         ECONNREFUSED_I,
         "listen must be blocked by the second stacked program",
     );
 
     // ioctl TIOCNOTTY blocked by neither -> allowed, EBADF.
     assert_eq!(
-        run_with_seccomp(&filters, true, "ioctl TIOCNOTTY"),
+        run_with_seccomp(&filters, "ioctl TIOCNOTTY"),
         EBADF,
         "ioctl must be allowed through both stacked programs",
     );
@@ -335,7 +331,7 @@ fn seccomp_invalid_args() {
 
     // Negative fd.
     let out = Command::new(sandbox)
-        .args(["--bind:ro", "/", "/", "--add-seccomp-fd", "-1", "true"])
+        .args(["--bind:ro", "/", "/", "--seccomp", "-1", "true"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
@@ -359,32 +355,32 @@ fn seccomp_invalid_args() {
         String::from_utf8_lossy(&out.stderr),
     );
 
-    // --seccomp cannot be combined with --add-seccomp-fd. Use two real,
-    // inheritable fds so parsing reaches the mutual-exclusion check.
+    // Repeating --seccomp is no longer an error: it used to be split across a
+    // non-repeatable --seccomp and a repeatable --add-seccomp-fd, which could
+    // not be combined with each other.
     let empty = build_denylist(&[]);
-    let p_add = SeccompPipe::new(&program_bytes(&empty));
-    let p_sec = SeccompPipe::new(&program_bytes(&empty));
+    let p_one = SeccompPipe::new(&program_bytes(&empty));
+    let p_two = SeccompPipe::new(&program_bytes(&empty));
     let out = Command::new(sandbox)
         .args([
             "--bind:ro",
             "/",
             "/",
-            "--add-seccomp-fd",
-            &p_add.read_fd.to_string(),
             "--seccomp",
-            &p_sec.read_fd.to_string(),
+            &p_one.read_fd.to_string(),
+            "--seccomp",
+            &p_two.read_fd.to_string(),
             "true",
         ])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
-    assert_eq!(out.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("--seccomp cannot be combined with --add-seccomp-fd"),
-        "stderr was: {}",
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "two --seccomp programs must both load; stderr was: {}",
         String::from_utf8_lossy(&out.stderr),
     );
-    drop(p_add);
-    drop(p_sec);
+    drop(p_one);
+    drop(p_two);
 }
