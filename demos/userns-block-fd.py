@@ -27,8 +27,8 @@ else:
     os.set_inheritable(pipe_info[1], True)
     os.set_inheritable(userns_block[0], True)
 
-    args = ["bwrap",
-            "bwrap",
+    args = ["sandbox",
+            "sandbox",
             "--unshare-all",
             "--unshare-user",
             "--userns-block-fd", "%i" % userns_block[0],
