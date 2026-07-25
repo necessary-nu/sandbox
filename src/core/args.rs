@@ -541,11 +541,34 @@ fn expand_args(
 // parser. `vals` holds the option's values as owned CStrings; `pending` carries
 // the not-yet-consumed --overlay-src sources.
 fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) {
-    // An option value that names a path. The value was built by
-    // CString::new() when the arguments were collected, so a path with an
-    // interior NUL has already been rejected there, as in C.
-    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+    // Dispatch is split by category: each handler matches only the option names
+    // it owns and reports whether it consumed the option. The categories are
+    // disjoint, so the order of the probes below is immaterial.
+    if try_flag_opt(st, name) {
+        return;
+    }
+    if try_mount_opt(st, name, vals, pending) {
+        return;
+    }
+    if try_fs_opt(st, name, vals) {
+        return;
+    }
+    if try_env_opt(name, vals) {
+        return;
+    }
+    if try_fd_opt(st, name, vals) {
+        return;
+    }
+    if try_id_opt(st, name, vals) {
+        return;
+    }
 
+    unreachable!("unhandled option {name}")
+}
+
+// Valueless options that only flip a flag on State: the namespace/unshare
+// switches plus the standalone behaviour toggles.
+fn try_flag_opt(st: &mut State, name: &str) -> bool {
     match name {
         "level-prefix" => {
             BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
@@ -571,24 +594,23 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
         "share-net" => st.opt_unshare_net = false,
         "disable-userns" => st.opt_disable_userns = true,
         "assert-userns-disabled" => st.opt_assert_userns_disabled = true,
-        "clearenv" => utils::xclearenv(),
         "new-session" => st.opt_new_session = true,
         "die-with-parent" => st.opt_die_with_parent = true,
         "as-pid-1" => st.opt_as_pid_1 = true,
         "not-a-security-boundary" => st.opt_not_a_security_boundary = true,
+        _ => return false,
+    }
+    true
+}
 
-        "argv0" => {
-            if st.opt_argv0.is_some() {
-                die("--argv0 used multiple times");
-            }
-            st.opt_argv0 = Some(vals[0].clone());
-        }
-        "chdir" => {
-            if st.opt_chdir_path.is_some() {
-                warn_only_last_option("--chdir");
-            }
-            st.opt_chdir_path = Some(path(0));
-        }
+// Options that queue a bind, overlay or link setup op.
+fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) -> bool {
+    // An option value that names a path. The value was built by CString::new()
+    // when the arguments were collected, so a path with an interior NUL has
+    // already been rejected there, as in C.
+    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+
+    match name {
         "remount-ro" => {
             let op = setup_op_new(st, RemountRoNoRecursive);
             st.ops[op].dest = Some(path(0));
@@ -660,26 +682,32 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].dest = Some(path(0));
             make_setup_overlay_src_ops(st, pending);
         }
+        "symlink" => {
+            let op = setup_op_new(st, MakeSymlink);
+            st.ops[op].source = Some(path(0));
+            st.ops[op].dest = Some(path(1));
+        }
+        "lock-file" => {
+            lock_file_new(st, path(0));
+        }
+        _ => return false,
+    }
+    true
+}
+
+// Options that populate the sandbox filesystem (mounted kernel filesystems,
+// created directories and files) plus the --perms/--size modifiers and --chmod
+// that go with them.
+fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+    // An option value that names a path. The value was built by CString::new()
+    // when the arguments were collected, so a path with an interior NUL has
+    // already been rejected there, as in C.
+    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+
+    match name {
         "proc" => {
             let op = setup_op_new(st, MountProc);
             st.ops[op].dest = Some(path(0));
-        }
-        "exec-label" => {
-            if st.opt_exec_label.is_some() {
-                warn_only_last_option("--exec-label");
-            }
-            st.opt_exec_label = Some(vals[0].clone());
-            utils::die_unless_label_valid(&vals[0]);
-        }
-        "file-label" => {
-            if st.opt_file_label.is_some() {
-                warn_only_last_option("--file-label");
-            }
-            st.opt_file_label = Some(vals[0].clone());
-            utils::die_unless_label_valid(&vals[0]);
-            if !utils::label_create_file(Some(&vals[0])) {
-                die_with_error("--file-label setup failed");
-            }
         }
         "dev" => {
             let op = setup_op_new(st, MountDev);
@@ -734,14 +762,69 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
 
             st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
         }
-        "symlink" => {
-            let op = setup_op_new(st, MakeSymlink);
-            st.ops[op].source = Some(path(0));
+        "perms" => {
+            if st.next_perms.is_some() {
+                die("--perms given twice for the same action");
+            }
+            let (perms, ok, _) = strtoul_full(&vals[0], 8);
+            if !ok || perms > 0o7777 {
+                die("--perms takes an octal argument <= 07777");
+            }
+            st.next_perms = Some(perms as u32);
+        }
+        "size" => set_next_size(st, &vals[0]),
+        "chmod" => {
+            let (perms, ok, _) = strtoul_full(&vals[0], 8);
+            if !ok || perms > 0o7777 {
+                die("--chmod takes an octal argument <= 07777");
+            }
+            let op = setup_op_new(st, Chmod);
+            st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
+            st.ops[op].perms = perms as u32;
             st.ops[op].dest = Some(path(1));
         }
-        "lock-file" => {
-            lock_file_new(st, path(0));
+        _ => return false,
+    }
+    true
+}
+
+// --size: the tmpfs size modifier, with the C parser's validation.
+fn set_next_size(st: &mut State, val: &CStr) {
+    if st.next_size_arg != 0 {
+        die("--size given twice for the same action");
+    }
+    // `overflow` stands in for the ERANGE the C code read out of errno.
+    let (size, ok, overflow) = strtoul_full(val, 0);
+    // isdigit: also guards against negative numbers or preceding spaces.
+    if overflow || !val.to_bytes().first().is_some_and(u8::is_ascii_digit) || !ok || size == 0 {
+        die("--size takes a non-zero number of bytes");
+    }
+    if size as usize > MAX_TMPFS_BYTES {
+        die(&format!(
+            "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
+        ));
+    }
+    st.next_size_arg = size as usize;
+}
+
+// Options acting on the environment of the sandboxed process.
+fn try_env_opt(name: &str, vals: &[CString]) -> bool {
+    match name {
+        "clearenv" => utils::xclearenv(),
+        "setenv" => {
+            utils::xsetenv(&vals[0], &vals[1], true);
         }
+        "unsetenv" => {
+            utils::xunsetenv(&vals[0]);
+        }
+        _ => return false,
+    }
+    true
+}
+
+// Options whose argument is a file descriptor.
+fn try_fd_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+    match name {
         "sync-fd" => {
             if st.opt_sync_fd != -1 {
                 warn_only_last_option("--sync-fd");
@@ -808,34 +891,48 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             }
             st.opt_pidns_fd = parse_fd_arg(&vals[0]);
         }
-        "setenv" => {
-            utils::xsetenv(&vals[0], &vals[1], true);
-        }
-        "unsetenv" => {
-            utils::xunsetenv(&vals[0]);
-        }
-        "uid" => {
-            if st.opt_sandbox_uid != libc::uid_t::MAX {
-                warn_only_last_option("--uid");
+        _ => return false,
+    }
+    true
+}
+
+// Options describing the identity the sandboxed process runs with: credentials,
+// capabilities, security labels, and the process' own name/cwd/hostname.
+fn try_id_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+
+    match name {
+        "argv0" => {
+            if st.opt_argv0.is_some() {
+                die("--argv0 used multiple times");
             }
-            let (the_uid_l, ok) = strtol_full(&vals[0], 10);
-            let the_uid = the_uid_l as i32;
-            if !ok || the_uid < 0 {
-                die(&format!("Invalid uid: {}", vals[0].to_string_lossy()));
-            }
-            st.opt_sandbox_uid = the_uid as libc::uid_t;
+            st.opt_argv0 = Some(vals[0].clone());
         }
-        "gid" => {
-            if st.opt_sandbox_gid != libc::gid_t::MAX {
-                warn_only_last_option("--gid");
+        "chdir" => {
+            if st.opt_chdir_path.is_some() {
+                warn_only_last_option("--chdir");
             }
-            let (the_gid_l, ok) = strtol_full(&vals[0], 10);
-            let the_gid = the_gid_l as i32;
-            if !ok || the_gid < 0 {
-                die(&format!("Invalid gid: {}", vals[0].to_string_lossy()));
-            }
-            st.opt_sandbox_gid = the_gid as libc::gid_t;
+            st.opt_chdir_path = Some(path(0));
         }
+        "exec-label" => {
+            if st.opt_exec_label.is_some() {
+                warn_only_last_option("--exec-label");
+            }
+            st.opt_exec_label = Some(vals[0].clone());
+            utils::die_unless_label_valid(&vals[0]);
+        }
+        "file-label" => {
+            if st.opt_file_label.is_some() {
+                warn_only_last_option("--file-label");
+            }
+            st.opt_file_label = Some(vals[0].clone());
+            utils::die_unless_label_valid(&vals[0]);
+            if !utils::label_create_file(Some(&vals[0])) {
+                die_with_error("--file-label setup failed");
+            }
+        }
+        "uid" => set_sandbox_uid(st, &vals[0]),
+        "gid" => set_sandbox_gid(st, &vals[0]),
         "hostname" => {
             if st.opt_sandbox_hostname.is_some() {
                 warn_only_last_option("--hostname");
@@ -845,85 +942,72 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.opt_sandbox_hostname = Some(vals[0].clone());
         }
-        "cap-add" => {
-            st.opt_cap_add_or_drop_used = true;
-            if cap_name_is_all(&vals[0]) {
-                st.requested_caps[0] = 0xFFFFFFFF;
-                st.requested_caps[1] = 0xFFFFFFFF;
-            } else {
-                let mut cap: c_int = 0;
-                // SAFETY: see cap_from_name(); the libcap symbol resolved at
-                // runtime is assumed to have the documented signature.
-                if unsafe { cap_from_name(&vals[0], &mut cap) } < 0 {
-                    die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
-                }
-                if cap < 32 {
-                    st.requested_caps[0] |= cap_to_mask_0(cap as c_ulong);
-                } else {
-                    st.requested_caps[1] |= cap_to_mask_1(cap as c_ulong);
-                }
-            }
+        "cap-add" => apply_cap_add(st, &vals[0]),
+        "cap-drop" => apply_cap_drop(st, &vals[0]),
+        _ => return false,
+    }
+    true
+}
+
+fn set_sandbox_uid(st: &mut State, val: &CStr) {
+    if st.opt_sandbox_uid != libc::uid_t::MAX {
+        warn_only_last_option("--uid");
+    }
+    let (the_uid_l, ok) = strtol_full(val, 10);
+    let the_uid = the_uid_l as i32;
+    if !ok || the_uid < 0 {
+        die(&format!("Invalid uid: {}", val.to_string_lossy()));
+    }
+    st.opt_sandbox_uid = the_uid as libc::uid_t;
+}
+
+fn set_sandbox_gid(st: &mut State, val: &CStr) {
+    if st.opt_sandbox_gid != libc::gid_t::MAX {
+        warn_only_last_option("--gid");
+    }
+    let (the_gid_l, ok) = strtol_full(val, 10);
+    let the_gid = the_gid_l as i32;
+    if !ok || the_gid < 0 {
+        die(&format!("Invalid gid: {}", val.to_string_lossy()));
+    }
+    st.opt_sandbox_gid = the_gid as libc::gid_t;
+}
+
+// The capability number named by --cap-add/--cap-drop, or None for "ALL".
+fn cap_number(val: &CStr) -> Option<c_int> {
+    if cap_name_is_all(val) {
+        return None;
+    }
+    let mut cap: c_int = 0;
+    // SAFETY: see cap_from_name(); the libcap symbol resolved at runtime is
+    // assumed to have the documented signature.
+    if unsafe { cap_from_name(val, &mut cap) } < 0 {
+        die(&format!("unknown cap: {}", val.to_string_lossy()));
+    }
+    Some(cap)
+}
+
+fn apply_cap_add(st: &mut State, val: &CStr) {
+    st.opt_cap_add_or_drop_used = true;
+    match cap_number(val) {
+        None => {
+            st.requested_caps[0] = 0xFFFFFFFF;
+            st.requested_caps[1] = 0xFFFFFFFF;
         }
-        "cap-drop" => {
-            st.opt_cap_add_or_drop_used = true;
-            if cap_name_is_all(&vals[0]) {
-                st.requested_caps[0] = 0;
-                st.requested_caps[1] = 0;
-            } else {
-                let mut cap: c_int = 0;
-                // SAFETY: as in --cap-add above.
-                if unsafe { cap_from_name(&vals[0], &mut cap) } < 0 {
-                    die(&format!("unknown cap: {}", vals[0].to_string_lossy()));
-                }
-                if cap < 32 {
-                    st.requested_caps[0] &= !cap_to_mask_0(cap as c_ulong);
-                } else {
-                    st.requested_caps[1] &= !cap_to_mask_1(cap as c_ulong);
-                }
-            }
+        Some(cap) if cap < 32 => st.requested_caps[0] |= cap_to_mask_0(cap as c_ulong),
+        Some(cap) => st.requested_caps[1] |= cap_to_mask_1(cap as c_ulong),
+    }
+}
+
+fn apply_cap_drop(st: &mut State, val: &CStr) {
+    st.opt_cap_add_or_drop_used = true;
+    match cap_number(val) {
+        None => {
+            st.requested_caps[0] = 0;
+            st.requested_caps[1] = 0;
         }
-        "perms" => {
-            if st.next_perms.is_some() {
-                die("--perms given twice for the same action");
-            }
-            let (perms, ok, _) = strtoul_full(&vals[0], 8);
-            if !ok || perms > 0o7777 {
-                die("--perms takes an octal argument <= 07777");
-            }
-            st.next_perms = Some(perms as u32);
-        }
-        "size" => {
-            if st.next_size_arg != 0 {
-                die("--size given twice for the same action");
-            }
-            // `overflow` stands in for the ERANGE the C code read out of errno.
-            let (size, ok, overflow) = strtoul_full(&vals[0], 0);
-            // isdigit: also guards against negative numbers or preceding spaces.
-            if overflow
-                || !vals[0].to_bytes().first().is_some_and(u8::is_ascii_digit)
-                || !ok
-                || size == 0
-            {
-                die("--size takes a non-zero number of bytes");
-            }
-            if size as usize > MAX_TMPFS_BYTES {
-                die(&format!(
-                    "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
-                ));
-            }
-            st.next_size_arg = size as usize;
-        }
-        "chmod" => {
-            let (perms, ok, _) = strtoul_full(&vals[0], 8);
-            if !ok || perms > 0o7777 {
-                die("--chmod takes an octal argument <= 07777");
-            }
-            let op = setup_op_new(st, Chmod);
-            st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
-            st.ops[op].perms = perms as u32;
-            st.ops[op].dest = Some(path(1));
-        }
-        _ => unreachable!("unhandled option {name}"),
+        Some(cap) if cap < 32 => st.requested_caps[0] &= !cap_to_mask_0(cap as c_ulong),
+        Some(cap) => st.requested_caps[1] &= !cap_to_mask_1(cap as c_ulong),
     }
 }
 
