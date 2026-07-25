@@ -265,12 +265,15 @@ unsafe fn monitor_child(
             match rustix::io::read(fd, &mut val) {
                 // Only a full 8-byte read carries a status.
                 Ok(8) => {
-                    let exitc = u64::from_ne_bytes(val) as i32 - 1;
+                    // do_init() writes the initial child's exit status plus
+                    // one, which is a small positive number; the C stored it
+                    // in an int, which for that range is the same value.
+                    let val = i32::try_from(u64::from_ne_bytes(val)).unwrap_or(i32::MAX);
+                    let exitc = val - 1;
                     report_child_exit_status(st, exitc, setup_finished_fd);
                     return exitc;
                 }
-                Ok(_) => {}
-                Err(Errno::INTR | Errno::AGAIN) => {}
+                Ok(_) | Err(Errno::INTR | Errno::AGAIN) => {}
                 Err(e) => die_with_error("read eventfd", e),
             }
         }
@@ -281,8 +284,7 @@ unsafe fn monitor_child(
         // stands in for it.
         let mut fdsi = [0u8; mem::size_of::<libc::signalfd_siginfo>()];
         match rustix::io::read(signal_fd.as_fd(), &mut fdsi) {
-            Ok(_) => {}
-            Err(Errno::INTR | Errno::AGAIN) => {}
+            Ok(_) | Err(Errno::INTR | Errno::AGAIN) => {}
             Err(e) => die_with_error("read signalfd", e),
         }
 
@@ -367,7 +369,9 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
                     initial_exit_status = propagate_exit_status(status);
 
                     if event_fd != -1 {
-                        let val: u64 = initial_exit_status as u64 + 1;
+                        // propagate_exit_status() only ever yields a
+                        // non-negative status, so this is the same number.
+                        let val: u64 = u64::from(initial_exit_status.cast_unsigned()) + 1;
                         let fd = BorrowedFd::borrow_raw(event_fd);
                         let _res = retry_on_intr(|| rustix::io::write(fd, &val.to_ne_bytes()));
                         // Ignore res, if e.g. the parent died and closed event_fd we
@@ -398,8 +402,9 @@ fn read_overflowids(st: &mut State) {
         .unwrap_or_else(|e| die_with_error("Can't read /proc/sys/kernel/overflowuid", e));
 
     // As C's strtol(): the numeric prefix, ignoring the trailing newline, and 0
-    // for anything unparseable (which the check below rejects).
-    st.overflow_uid = c_strtol(&uid_data, 10).0 as libc::uid_t;
+    // for anything unparseable (which the check below rejects). A value outside
+    // the range of a uid_t is likewise not an id: the C truncated it into one.
+    st.overflow_uid = u32::try_from(c_strtol(&uid_data, 10).0).unwrap_or(0);
     if st.overflow_uid == 0 {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
@@ -408,7 +413,7 @@ fn read_overflowids(st: &mut State) {
         .unwrap_or_else(|e| die_with_error("Can't read /proc/sys/kernel/overflowgid", e));
 
     // As above.
-    st.overflow_gid = c_strtol(&gid_data, 10).0 as libc::gid_t;
+    st.overflow_gid = u32::try_from(c_strtol(&gid_data, 10).0).unwrap_or(0);
     if st.overflow_gid == 0 {
         die("Can't parse /proc/sys/kernel/overflowgid");
     }
@@ -431,10 +436,7 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         let stat_buf = statat(ns_fd.as_fd(), name, AtFlags::empty());
 
         // if we can't get the information, ignore it
-        let stat_buf = match stat_buf {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(stat_buf) = stat_buf else { continue };
 
         st.ns_infos[idx].id = stat_buf.st_ino;
     }
@@ -768,7 +770,14 @@ fn prepare_intermediate_pids(st: &State) -> Option<(OwnedFd, OwnedFd)> {
 fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
     // SAFETY: a clone() with a NULL child stack, i.e. a fork(): the child
     // returns from it on its own stack. Both branches are handled below.
-    let pid_raw = unsafe { raw_clone(clone_flags as libc::c_ulong, ptr::null_mut()) };
+    // The flag word is built from the CLONE_* constants, all of which are
+    // positive, so widening it to the unsigned type clone(2) takes is exact.
+    let pid_raw = unsafe {
+        raw_clone(
+            libc::c_ulong::from(clone_flags.cast_unsigned()),
+            ptr::null_mut(),
+        )
+    };
     if pid_raw == -1 {
         let err = io::Error::last_os_error();
         if st.opt_unshare_user {
@@ -798,7 +807,7 @@ fn run_monitor_parent(
     intermediate_pids_sockets: Option<(OwnedFd, OwnedFd)>,
     child_wait_fd: OwnedFd,
     event_fd: RawFd,
-    setup_finished_pipe: &[RawFd; 2],
+    setup_finished_pipe: [RawFd; 2],
 ) -> i32 {
     let mut pid = pid;
 
@@ -934,6 +943,10 @@ fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: OwnedFd) {
 /// In the unprivileged case the uid/gid maps have to be written in the child,
 /// because we have no caps in the parent. Returns the ids we ended up with,
 /// which are 0/0 rather than the sandbox ids when devpts needs a mapped root.
+#[allow(
+    clippy::similar_names,
+    reason = "`ns_uid`/`ns_gid` name the two halves of the same namespace mapping; anything more distinct would read worse"
+)]
 fn write_child_uid_gid_map(st: &State) -> (libc::uid_t, libc::gid_t) {
     let mut ns_uid = st.opt_sandbox_uid;
     let mut ns_gid = st.opt_sandbox_gid;
@@ -1108,6 +1121,10 @@ fn pivot_into_newroot() {
 /// Join --userns2 if asked, create the second-level user namespace inside the
 /// first one when the ids still have to change (or --disable-userns was
 /// requested), and verify that further user namespaces are really blocked.
+#[allow(
+    clippy::similar_names,
+    reason = "`ns_uid`/`ns_gid` name the two halves of the same namespace mapping; anything more distinct would read worse"
+)]
 fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
     if st.opt_userns2_fd != -1 {
         // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
@@ -1214,7 +1231,7 @@ fn restore_umask_and_enter_cwd(
         if let Err(e) = rustix::process::chdir(chdir_path) {
             die_with_error(&format!("Can't chdir to {}", chdir_path.display()), e);
         }
-        new_cwd = chdir_path.clone();
+        new_cwd.clone_from(chdir_path);
     } else if old_cwd
         .as_deref()
         .is_some_and(|c| rustix::process::chdir(c).is_ok())
@@ -1362,6 +1379,10 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
 /// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
 /// included, as a C `main()` would have received it.
 #[must_use]
+#[allow(
+    clippy::similar_names,
+    reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
+)]
 pub fn run(argv: &[CString]) -> i32 {
     let mut state = State::new();
     let st = &mut state;
@@ -1420,7 +1441,7 @@ pub fn run(argv: &[CString]) -> i32 {
             intermediate_pids_sockets,
             child_wait_fd,
             event_fd,
-            &setup_finished_pipe,
+            setup_finished_pipe,
         );
     }
 

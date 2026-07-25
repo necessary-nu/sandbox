@@ -39,16 +39,32 @@ fn enabled_under(fs: &Path) -> bool {
 /// Writing to `/sys/fs/selinux/context` is the kernel's context-validation
 /// entry point: it accepts the write only for a well-formed context that the
 /// loaded policy knows.
+///
+/// # Errors
+///
+/// Returns the error from opening or writing `/sys/fs/selinux/context`: the
+/// kernel rejects an invalid context with `EINVAL`, and the file is absent
+/// altogether when `SELinux` is not enabled.
 pub fn context_is_valid(context: &CStr) -> io::Result<()> {
     write_attr(&Path::new(SELINUX_FS).join("context"), context)
 }
 
 /// Set the context the next `execve(2)` will transition to.
+///
+/// # Errors
+///
+/// Returns the error from opening or writing `/proc/self/attr/exec`, which the
+/// kernel refuses for a context the policy does not permit.
 pub fn set_exec_context(context: &CStr) -> io::Result<()> {
     write_attr(Path::new("/proc/self/attr/exec"), context)
 }
 
 /// Set the context files created by this process will be labelled with.
+///
+/// # Errors
+///
+/// Returns the error from opening or writing `/proc/self/attr/fscreate`, which
+/// the kernel refuses for a context the policy does not permit.
 pub fn set_fscreate_context(context: &CStr) -> io::Result<()> {
     write_attr(Path::new("/proc/self/attr/fscreate"), context)
 }
@@ -74,6 +90,11 @@ fn write_attr(path: &Path, context: &CStr) -> io::Result<()> {
 ///
 /// This one never needed libselinux — it is only string assembly, and the
 /// kernel parses the result — so it works whether or not `SELinux` is enabled.
+///
+/// # Panics
+///
+/// Only if an assembled option string contained an interior NUL, which it
+/// cannot: both parts come from `&CStr`, whose contents are NUL-free.
 #[must_use]
 pub fn mount_options_with_label(
     opt: Option<&CStr>,

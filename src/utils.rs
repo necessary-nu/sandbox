@@ -70,12 +70,15 @@ pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 fn log_message(severity: i32, message: &str, detail: Option<&str>) {
     let mut line = String::new();
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
-        line.push_str(&format!("<{severity}>"));
+        line.push('<');
+        line.push_str(&severity.to_string());
+        line.push('>');
     }
     line.push_str("sandbox: ");
     line.push_str(message);
     if let Some(detail) = detail {
-        line.push_str(&format!(": {detail}"));
+        line.push_str(": ");
+        line.push_str(detail);
     }
     line.push('\n');
     eprint!("{line}");
@@ -206,6 +209,10 @@ pub fn xunsetenv(name: &CStr) {
     env::remove_var(OsStr::from_bytes(name.to_bytes()));
 }
 
+/// # Panics
+///
+/// Only if the concatenation contained an interior NUL byte, which it cannot:
+/// the inputs come from `&CStr`, whose contents are NUL-free by construction.
 #[must_use]
 pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
@@ -218,6 +225,10 @@ pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     CString::new(res).unwrap()
 }
 
+/// # Panics
+///
+/// Only if the concatenation contained an interior NUL byte, which it cannot:
+/// the inputs come from `&CStr`, whose contents are NUL-free by construction.
 #[must_use]
 pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
@@ -247,7 +258,7 @@ pub fn xasprintf(formatted: &str) -> CString {
 // callback abort the walk by returning non-zero and propagated that value out;
 // no caller ever did, so the callback simply returns nothing.
 pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
-    let dfd = match retry_on_intr(|| {
+    let Ok(dfd) = retry_on_intr(|| {
         rustix::fs::openat(
             proc_fd,
             c"self/fd",
@@ -258,9 +269,8 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
                 | OFlags::NOCTTY,
             Mode::empty(),
         )
-    }) {
-        Ok(fd) => fd,
-        Err(_) => return,
+    }) else {
+        return;
     };
 
     // The directory fd is consumed by `Dir`; remember its raw value so we can
@@ -268,11 +278,8 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     let dirfd_raw = dfd.as_raw_fd();
     if let Ok(mut dir) = Dir::new(dfd) {
         while let Some(entry) = dir.read() {
-            let entry = match entry {
-                Ok(e) => e,
-                // readdir() returning an error is treated like end-of-directory.
-                Err(_) => break,
-            };
+            // readdir() returning an error is treated like end-of-directory.
+            let Ok(entry) = entry else { break };
             let name = entry.file_name().to_bytes();
 
             if name.first() == Some(&b'.') {
@@ -281,16 +288,18 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
 
             // The C code uses strtol() and requires the whole name to be a
             // decimal number with no trailing garbage and no overflow.
-            let l: i64 = match std::str::from_utf8(name).ok().and_then(|s| s.parse().ok()) {
-                Some(v) => v,
-                None => continue,
+            let Some(l) = std::str::from_utf8(name)
+                .ok()
+                .and_then(|s| s.parse::<i64>().ok())
+            else {
+                continue;
             };
 
-            let fd = l as RawFd;
-
-            if i64::from(fd) != l {
+            // ...and then requires it to fit an int, as the C `(int) l != l`
+            // check did: a number that large is not a descriptor.
+            let Ok(fd) = RawFd::try_from(l) else {
                 continue;
-            }
+            };
 
             if fd == dirfd_raw {
                 continue;
@@ -310,7 +319,11 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     // conversion for this fallback walk, the query stays as it was.
     // SAFETY: `sysconf` is a pure query; it takes a plain int and touches no
     // caller memory.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as RawFd;
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    // glibc already clamps this limit to INT_MAX (and reports "no limit known"
+    // as -1), so the conversion never actually saturates; the C code stored the
+    // same value in an int.
+    let open_max = RawFd::try_from(open_max).unwrap_or(RawFd::MAX);
 
     let mut fd = 0;
     while fd < open_max {
@@ -319,7 +332,12 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     }
 }
 
-// Fails with ENOSPC on a short write.
+/// Write all of `content` to `fd`.
+///
+/// # Errors
+///
+/// Returns the `write(2)` error, or `ENOSPC` if a write reported zero bytes
+/// written, which is not expected when writing to a file.
 pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> io::Result<()> {
     let mut off = 0usize;
     let mut len = content.len();
@@ -334,7 +352,8 @@ pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> io::Result<()> {
                 len -= n;
                 off += n;
             }
-            Err(rustix::io::Errno::INTR) => continue,
+            // EINTR: retry the write.
+            Err(rustix::io::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -342,7 +361,12 @@ pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-// Fails with ENOSPC on a short write.
+/// Open `path` relative to `dfd` and write `content` to it, if any.
+///
+/// # Errors
+///
+/// Returns the `openat(2)` error, or the write error from [`write_to_fd`]
+/// (including `ENOSPC` on a short write).
 pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -> io::Result<()> {
     let fd = retry_on_intr(|| {
         rustix::fs::openat(dfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
@@ -355,7 +379,12 @@ pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -
     }
 }
 
-// Fails with ENOSPC on a short write.
+/// Create (or truncate) `path` with `mode` and write `content` to it, if any.
+///
+/// # Errors
+///
+/// Returns the `open(2)` error, or the write error from [`write_to_fd`]
+/// (including `ENOSPC` on a short write).
 pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> io::Result<()> {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = retry_on_intr(|| {
@@ -372,6 +401,12 @@ pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> i
     }
 }
 
+/// Make sure a non-directory exists at `path`, creating it with `mode` if not.
+///
+/// # Errors
+///
+/// Returns the error from creating the file, except `EEXIST`: another process
+/// creating it first is not a failure.
 pub fn ensure_file(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
@@ -393,7 +428,12 @@ pub fn ensure_file(path: &Path, mode: libc::mode_t) -> io::Result<()> {
 
 const BUFSIZE: usize = 8192;
 
-// Fails with ENOSPC on a short write.
+/// Copy the contents of `sfd` to `dfd` until end of file.
+///
+/// # Errors
+///
+/// Returns the `read(2)` error, or the write error from [`write_to_fd`]
+/// (including `ENOSPC` on a short write).
 pub fn copy_file_data(sfd: BorrowedFd<'_>, dfd: BorrowedFd<'_>) -> io::Result<()> {
     let mut buffer = [0u8; BUFSIZE];
 
@@ -414,7 +454,12 @@ pub fn copy_file_data(sfd: BorrowedFd<'_>, dfd: BorrowedFd<'_>) -> io::Result<()
     Ok(())
 }
 
-// Fails with ENOSPC on a short write.
+/// Copy `src_path` to a newly created `dst_path` with `mode`.
+///
+/// # Errors
+///
+/// Returns the error from opening either file, or the copy error from
+/// [`copy_file_data`] (including `ENOSPC` on a short write).
 pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> io::Result<()> {
     let sfd = retry_on_intr(|| {
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
@@ -432,27 +477,36 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> io::Re
     copy_file_data(sfd.as_fd(), dfd.as_fd())
 }
 
-// Always ensures a terminating zero.
+/// Read `fd` to end of file. The returned bytes always end in a NUL.
+///
+/// # Errors
+///
+/// Returns the `read(2)` error, or `EFBIG` if the contents would need a buffer
+/// larger than half of `SSIZE_MAX`.
 pub fn load_file_data(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
+    // The C carried these as ssize_t; both are counts of bytes already read or
+    // allocated and so never go negative, but the EFBIG ceiling stays exactly
+    // where C put it, at SSIZE_MAX / 2.
+    const MAX_LEN: usize = libc::ssize_t::MAX.cast_unsigned() / 2;
+
     let mut data: Vec<u8> = Vec::new();
-    let mut data_read: libc::ssize_t = 0;
-    let mut data_len: libc::ssize_t = 4080;
-    data.resize(data_len as usize, 0);
+    let mut data_read: usize = 0;
+    let mut data_len: usize = 4080;
+    data.resize(data_len, 0);
 
     loop {
         if data_len == data_read + 1 {
-            if data_len > libc::ssize_t::MAX / 2 {
+            if data_len > MAX_LEN {
                 return Err(io::Error::from_raw_os_error(libc::EFBIG));
             }
 
             data_len *= 2;
-            data.resize(data_len as usize, 0);
+            data.resize(data_len, 0);
         }
 
-        let start = data_read as usize;
-        let count = (data_len - data_read - 1) as usize;
-        let res = retry_on_intr(|| rustix::io::read(fd, &mut data[start..start + count]))?
-            as libc::ssize_t;
+        let start = data_read;
+        let count = data_len - data_read - 1;
+        let res = retry_on_intr(|| rustix::io::read(fd, &mut data[start..start + count]))?;
 
         data_read += res;
 
@@ -461,13 +515,18 @@ pub fn load_file_data(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
         }
     }
 
-    data[data_read as usize] = 0;
-    data.truncate(data_read as usize + 1);
+    data[data_read] = 0;
+    data.truncate(data_read + 1);
 
     Ok(data)
 }
 
-// Always ensures a terminating zero.
+/// Read the file at `path` relative to `dfd`. The returned bytes always end in
+/// a NUL.
+///
+/// # Errors
+///
+/// Returns the `openat(2)` error, or the read error from [`load_file_data`].
 pub fn load_file_at(dfd: BorrowedFd<'_>, path: &Path) -> io::Result<Vec<u8>> {
     let fd = retry_on_intr(|| {
         rustix::fs::openat(dfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
@@ -476,13 +535,23 @@ pub fn load_file_at(dfd: BorrowedFd<'_>, path: &Path) -> io::Result<Vec<u8>> {
     load_file_data(fd.as_fd())
 }
 
-// The file-type bits (S_IFMT) of `pathname`.
+/// The file-type bits (`S_IFMT`) of `pathname`.
+///
+/// # Errors
+///
+/// Returns the `stat(2)` error.
 pub fn get_file_mode(pathname: &Path) -> io::Result<u32> {
     let buf = rustix::fs::stat(pathname)?;
 
     Ok((buf.st_mode & libc::S_IFMT) as u32)
 }
 
+/// Make sure a directory exists at `path`, creating it with `mode` if not.
+///
+/// # Errors
+///
+/// Returns `ENOTDIR` if `path` exists and is not a directory, or the `mkdir(2)`
+/// error, except `EEXIST`: another process creating it first is not a failure.
 pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
@@ -502,6 +571,13 @@ pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     }
 }
 
+/// Create every missing directory along `pathname`, and the final component
+/// too if `create_last`.
+///
+/// # Errors
+///
+/// Returns `EINVAL` for an empty path, or the first [`ensure_dir`] error along
+/// the way.
 pub fn mkdir_with_parents(
     pathname: &Path,
     mode: libc::mode_t,
@@ -609,6 +685,11 @@ pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     die("No pid returned on socket");
 }
 
+/// The target of the symbolic link at `pathname`.
+///
+/// # Errors
+///
+/// Returns the `readlink(2)` error.
 pub fn readlink_malloc(pathname: &Path) -> io::Result<PathBuf> {
     // rustix::fs::readlink grows its buffer internally and returns a NUL-
     // terminated CString of the link target (never containing an interior NUL).
@@ -637,6 +718,10 @@ pub fn readlink_malloc(pathname: &Path) -> io::Result<PathBuf> {
 ///
 /// Returns the raw `clone(2)` result: the child pid in the parent, 0 in the
 /// child, or -1 with errno set.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "FFI boundary: syscall(2) returns a c_long that here holds a pid_t-sized value (a pid, 0, or -1), exactly as the C cast assumed"
+)]
 pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> libc::pid_t {
     // On s390 and cris the order of the first and second arguments of the raw
     // clone() system call is reversed.
@@ -663,6 +748,10 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> libc:
 ///
 /// Returns the raw syscall status: 0 on success, -1 with errno set on failure.
 #[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "FFI boundary: syscall(2) returns a c_long that here holds only 0 or -1, exactly as the C cast assumed"
+)]
 pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
     // The raw syscall needs NUL-terminated bytes; both locals outlive the call.
     let new_root = path_to_cstring(new_root);
@@ -678,6 +767,10 @@ pub fn label_mount(opt: Option<&CStr>, mount_label: Option<&CStr>) -> Option<CSt
 
 /// Label files this process creates from here on. A no-op when no label was
 /// requested or `SELinux` is not enabled.
+///
+/// # Errors
+///
+/// Returns the error from writing `/proc/self/attr/fscreate`.
 pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
     match file_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_fscreate_context(label),
@@ -687,6 +780,10 @@ pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
 
 /// Set the context the sandboxed command will transition to on exec. A no-op
 /// when no label was requested or `SELinux` is not enabled.
+///
+/// # Errors
+///
+/// Returns the error from writing `/proc/self/attr/exec`.
 pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
     match exec_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_exec_context(label),

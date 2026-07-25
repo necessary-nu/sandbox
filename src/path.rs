@@ -35,6 +35,11 @@ pub fn cstr_to_path(str: &CStr) -> &Path {
 /// `*const c_char`. Paths reach us from argv, from `CStr`s and from readlink,
 /// none of which can carry an interior NUL, so this reproduces the
 /// `CString::new (…).unwrap ()` such a value used to be built with.
+///
+/// # Panics
+///
+/// Panics if `path` does contain an interior NUL, which none of the sources
+/// above can produce.
 #[must_use]
 pub fn path_to_cstring(path: &Path) -> CString {
     CString::new(path_bytes(path)).expect("path contains an interior NUL")

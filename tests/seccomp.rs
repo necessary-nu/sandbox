@@ -74,7 +74,9 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 ///   [3+N]       ALLOW
 ///   [3+N+1]     ERRNO(ECONNREFUSED)
 fn build_denylist(blocked: &[libc::c_long]) -> Vec<libc::sock_filter> {
-    let n = blocked.len() as u8;
+    // The jump distances below are u8, so the program has to be short; every
+    // denylist these tests build is a handful of syscalls.
+    let n = u8::try_from(blocked.len()).expect("denylist fits in a u8 jump distance");
     let mut prog = Vec::new();
 
     // Load arch, allow anything that is not our audit arch (mirrors the Python
@@ -93,8 +95,9 @@ fn build_denylist(blocked: &[libc::c_long]) -> Vec<libc::sock_filter> {
     for (i, &nr) in blocked.iter().enumerate() {
         // This test is at index (3 + i). ERRNO is at index (3 + N + 1).
         // Relative jump-true distance = (3 + N + 1) - (3 + i + 1) = N - i.
-        let jt = n - i as u8;
-        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr as u32, jt, 0));
+        let jt = n - u8::try_from(i).expect("index is within the denylist");
+        let nr = u32::try_from(nr).expect("a syscall number is a small positive integer");
+        prog.push(jump(BPF_JMP | BPF_JEQ | BPF_K, nr, jt, 0));
     }
 
     prog.push(stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));

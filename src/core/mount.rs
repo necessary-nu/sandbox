@@ -223,8 +223,11 @@ fn setup_op_overlay(
         c"overlay",
         dest,
         c"overlay",
-        MountFlags::from_bits_retain(libc::MS_MGC_VAL as u32)
-            | MountFlags::NOSUID
+        // MS_MGC_VAL is the historical mount(2) magic word (0xC0ED0000); like
+        // every other MS_* bit it lives in the kernel's 32-bit flag word.
+        MountFlags::from_bits_retain(
+            u32::try_from(libc::MS_MGC_VAL).expect("MS_MGC_VAL fits in 32 bits"),
+        ) | MountFlags::NOSUID
             | MountFlags::NODEV,
         Some(data.as_c_str()),
     ) {
@@ -616,6 +619,10 @@ fn resolve_op_source_mode(st: &State, i: usize, source: &Path, op_source: &Path)
 }
 
 // Create the parent directories of the op's destination under /newroot.
+#[allow(
+    clippy::verbose_bit_mask,
+    reason = "the two tests below mask the group and other permission bits; spelling one of them as trailing_zeros() would hide that symmetry"
+)]
 fn create_dest_parents(st: &State, i: usize, op_dest: &Path) -> PathBuf {
     let mut parent_mode: libc::mode_t = 0o755;
 

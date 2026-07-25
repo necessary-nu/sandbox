@@ -55,11 +55,11 @@ pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
             len: 0,
             filter: ptr::null_mut(),
         },
-        _data: filters,
+        data: filters,
     });
     let idx = st.seccomp_programs.len() - 1;
-    let count = st.seccomp_programs[idx]._data.len();
-    let filter = st.seccomp_programs[idx]._data.as_mut_ptr();
+    let count = st.seccomp_programs[idx].data.len();
+    let filter = st.seccomp_programs[idx].data.as_mut_ptr();
     st.seccomp_programs[idx].program.len =
         c_ushort::try_from(count).unwrap_or_else(|_| die("seccomp program too long"));
     st.seccomp_programs[idx].program.filter = filter;

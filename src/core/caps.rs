@@ -111,12 +111,14 @@ const CAP_NAMES: [&str; 41] = [
 ///
 /// Matches libcap's `cap_from_name`: the `cap_` prefix is required and the
 /// comparison is case-insensitive.
-pub(super) fn cap_from_name(name: &CStr) -> Option<c_int> {
+pub(super) fn cap_from_name(name: &CStr) -> Option<u32> {
     let name = std::str::from_utf8(name.to_bytes()).ok()?;
+    // A capability number is a bit position in the two-word capability set, so
+    // it is unsigned here; the table has 41 entries, so the index always fits.
     CAP_NAMES
         .iter()
         .position(|c| c.eq_ignore_ascii_case(name))
-        .map(|i| i as c_int)
+        .map(|i| u32::try_from(i).expect("CAP_NAMES is 41 entries long"))
 }
 
 // Whether a --cap-add/--cap-drop argument is the special name "ALL". The C code
@@ -177,7 +179,7 @@ fn has_caps() -> bool {
 
 // Most of the code here is used both to add caps to the ambient capabilities
 // and drop caps from the bounding set.
-fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
+fn prctl_caps(caps: [u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
     // We ignore both EINVAL and EPERM, as we are actually relying on
     // PR_SET_NO_NEW_PRIVS to ensure the right capabilities are available.
     let mut cap: c_ulong = 0;
@@ -228,14 +230,14 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
 pub(super) fn drop_cap_bounding_set(st: &State, drop_all: bool) {
     if drop_all {
         let no_caps: [u32; 2] = [0, 0];
-        prctl_caps(&no_caps, true, false);
+        prctl_caps(no_caps, true, false);
     } else {
-        prctl_caps(&st.requested_caps, true, false);
+        prctl_caps(st.requested_caps, true, false);
     }
 }
 
 pub(super) fn set_ambient_capabilities(st: &State) {
-    prctl_caps(&st.requested_caps, false, true);
+    prctl_caps(st.requested_caps, false, true);
 }
 
 pub(super) fn acquire_privs(st: &mut State) {
@@ -318,6 +320,10 @@ pub(super) fn drop_privs(st: &State, keep_requested_caps: bool) {
 // Kept as a wide parameter list because it mirrors the C function's signature
 // one-for-one, and the ordering of its writes is security-critical.
 #[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::similar_names,
+    reason = "the uid/gid pairs are named after the /proc/PID/{uid,gid}_map fields they are written to; renaming them apart would obscure which map each belongs to"
+)]
 pub(super) fn write_uid_gid_map(
     st: &State,
     sandbox_uid: libc::uid_t,
@@ -404,7 +410,7 @@ mod tests {
         // table knows, so a capability the kernel gained since is still
         // dropped rather than left in the set.
         assert_eq!(CAP_NAMES.len(), 41);
-        assert!(CAP_ABI_MAX as usize >= CAP_NAMES.len());
+        assert!(usize::try_from(CAP_ABI_MAX).unwrap() >= CAP_NAMES.len());
     }
 
     /// Matching libcap's `cap_from_name`: case-insensitive, `cap_` required.

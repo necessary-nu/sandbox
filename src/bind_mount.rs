@@ -85,7 +85,6 @@ fn skip_token(line: &[u8], mut i: usize, eat_whitespace: bool) -> usize {
     i
 }
 
-#[allow(clippy::identity_op)]
 fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
     let res = start;
 
@@ -102,10 +101,13 @@ fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
         // truncated sequence; a sequence that would not fit is instead copied
         // through literally.
         if escaped[e] == b'\\' && e + 3 < end {
-            escaped[unescaped] = (((i32::from(escaped[e + 1]) - i32::from(b'0')) << 6)
-                | ((i32::from(escaped[e + 2]) - i32::from(b'0')) << 3)
-                | ((i32::from(escaped[e + 3]) - i32::from(b'0')) << 0))
-                as u8;
+            // The C did this arithmetic in `int` and stored the low 8 bits; a
+            // digit is only ever '0'..'7' here, and doing it in `u8` keeps the
+            // same low 8 bits for anything else the kernel might emit.
+            let d1 = escaped[e + 1].wrapping_sub(b'0');
+            let d2 = escaped[e + 2].wrapping_sub(b'0');
+            let d3 = escaped[e + 3].wrapping_sub(b'0');
+            escaped[unescaped] = (d1 << 6) | (d2 << 3) | d3;
             unescaped += 1;
             e += 4;
         } else {
@@ -199,8 +201,8 @@ struct MountInfoLine {
     mountpoint: PathBuf,
     options: CString,
     covered: bool,
-    id: i32,
-    parent_id: i32,
+    id: usize,
+    parent_id: usize,
     first_child: Option<usize>,
     next_sibling: Option<usize>,
 }
@@ -265,10 +267,9 @@ fn collect_mounts(info: &mut MountTab, lines: &[MountInfoLine], line: usize) {
 // the C `%n` records, relative to the start of the line, added to the line
 // pointer).
 fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize) {
-    let is_space =
-        |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == 0x0b || c == 0x0c || c == b'\r';
-
-    fn parse_signed(data: &[u8], mut i: usize) -> Option<(i64, usize)> {
+    // The C `%d` stores an `int`, so a number too large for one is not a
+    // conversion this parser can report as successful.
+    fn parse_signed(data: &[u8], mut i: usize) -> Option<(i32, usize)> {
         let mut neg = false;
         if data[i] == b'+' || data[i] == b'-' {
             neg = data[i] == b'-';
@@ -277,20 +278,27 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
         let ds = i;
         let mut val: i64 = 0;
         while data[i].is_ascii_digit() {
-            val = val * 10 + i64::from(data[i] - b'0');
+            // A run of digits long enough to overflow is likewise not a number
+            // `%d` could have stored.
+            val = val
+                .checked_mul(10)?
+                .checked_add(i64::from(data[i] - b'0'))?;
             i += 1;
         }
         if i == ds {
             return None;
         }
-        Some((if neg { -val } else { val }, i))
+        let val = i32::try_from(if neg { -val } else { val }).ok()?;
+        Some((val, i))
     }
 
     fn parse_unsigned(data: &[u8], mut i: usize) -> Option<(u64, usize)> {
         let ds = i;
         let mut val: u64 = 0;
         while data[i].is_ascii_digit() {
-            val = val * 10 + u64::from(data[i] - b'0');
+            val = val
+                .checked_mul(10)?
+                .checked_add(u64::from(data[i] - b'0'))?;
             i += 1;
         }
         if i == ds {
@@ -298,6 +306,9 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
         }
         Some((val, i))
     }
+
+    let is_space =
+        |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == 0x0b || c == 0x0c || c == b'\r';
 
     let mut i = start;
     let mut rc = 0usize;
@@ -310,7 +321,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
     }
     match parse_signed(data, i) {
         Some((v, ni)) => {
-            id = v as i32;
+            id = v;
             i = ni;
             rc += 1;
         }
@@ -323,7 +334,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
     }
     match parse_signed(data, i) {
         Some((v, ni)) => {
-            parent_id = v as i32;
+            parent_id = v;
             i = ni;
             rc += 1;
         }
@@ -384,17 +395,25 @@ fn extract_path(data: &[u8], start: usize) -> PathBuf {
     path_from_bytes(extract_bytes(data, start)).to_owned()
 }
 
-fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
-    let mut mountinfo = load_file_at(proc_fd, Path::new("self/mountinfo"))
-        .unwrap_or_else(|e| die_with_error("Can't open /proc/self/mountinfo", e));
+// Everything the mountinfo buffer yields: one node per line, the index of the
+// line describing the root mount (if it is there at all), and the largest mount
+// id seen, which sizes the id lookup table.
+struct MountInfoLines {
+    lines: Vec<MountInfoLine>,
+    root: Option<usize>,
+    max_id: usize,
+}
 
-    let n_lines = count_lines(&mountinfo);
+// Splits the buffer into lines, NUL-terminating each in place as the C did, and
+// parses every one into a `MountInfoLine`.
+fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLines {
+    let n_lines = count_lines(mountinfo);
     let mut lines: Vec<MountInfoLine> = Vec::with_capacity(n_lines);
 
-    let mut max_id: i32 = 0;
+    let mut max_id: usize = 0;
     let mut line = 0usize;
     let mut i = 0usize;
-    let mut root: isize = -1;
+    let mut root: Option<usize> = None;
     while line < mountinfo.len() && mountinfo[line] != 0 {
         assert!(i < n_lines);
 
@@ -411,27 +430,33 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
             next_line = end; // line + strlen (line), i.e. the NUL
         }
 
-        let (rc, id, parent_id, consumed) = parse_mountinfo_prefix(&mountinfo, line);
+        let (rc, id, parent_id, consumed) = parse_mountinfo_prefix(mountinfo, line);
         if rc != 4 {
             die("Can't parse mountinfo line");
         }
+        // Both ids index the lookup table the caller builds. The kernel only
+        // ever emits non-negative ones, and a negative id is a line this parser
+        // cannot use (the C indexed its table with it regardless).
+        let (Ok(id), Ok(parent_id)) = (usize::try_from(id), usize::try_from(parent_id)) else {
+            die("Can't parse mountinfo line");
+        };
         let mut rest = consumed;
 
-        rest = skip_token(&mountinfo, rest, true); // mountroot
+        rest = skip_token(mountinfo, rest, true); // mountroot
         let mountpoint = rest;
-        rest = skip_token(&mountinfo, rest, false); // mountpoint
+        rest = skip_token(mountinfo, rest, false); // mountpoint
         let mountpoint_end = rest;
         rest += 1;
         let options = rest;
-        rest = skip_token(&mountinfo, rest, false); // vfs options
+        rest = skip_token(mountinfo, rest, false); // vfs options
         let options_end = rest;
 
         mountinfo[mountpoint_end] = 0;
-        let mp_start = unescape_inline(&mut mountinfo, mountpoint);
-        let mp = extract_path(&mountinfo, mp_start);
+        let mp_start = unescape_inline(mountinfo, mountpoint);
+        let mp = extract_path(mountinfo, mp_start);
 
         mountinfo[options_end] = 0;
-        let opt = extract_cstring(&mountinfo, options);
+        let opt = extract_cstring(mountinfo, options);
 
         if id > max_id {
             max_id = id;
@@ -452,7 +477,7 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
             next_sibling: None,
         });
         if is_root {
-            root = i as isize;
+            root = Some(i);
         }
 
         i += 1;
@@ -460,16 +485,33 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
     }
     assert!(i == n_lines);
 
-    if root == -1 {
+    MountInfoLines {
+        lines,
+        root,
+        max_id,
+    }
+}
+
+fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
+    let mut mountinfo = load_file_at(proc_fd, Path::new("self/mountinfo"))
+        .unwrap_or_else(|e| die_with_error("Can't open /proc/self/mountinfo", e));
+
+    let MountInfoLines {
+        mut lines,
+        root,
+        max_id,
+    } = parse_mountinfo_lines(&mut mountinfo, root_mount);
+
+    let Some(root) = root else {
         return vec![MountInfo {
             mountpoint: None,
             options: 0,
         }];
-    }
+    };
 
-    let mut by_id: Vec<Option<usize>> = vec![None; (max_id + 1) as usize];
+    let mut by_id: Vec<Option<usize>> = vec![None; max_id + 1];
     for (idx, l) in lines.iter().enumerate() {
-        by_id[l.id as usize] = Some(idx);
+        by_id[l.id] = Some(idx);
     }
 
     let n = lines.len();
@@ -481,9 +523,8 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
             continue;
         }
 
-        let parent = match by_id[lines[this].parent_id as usize] {
-            None => continue,
-            Some(p) => p,
+        let Some(parent) = by_id[lines[this].parent_id] else {
+            continue;
         };
 
         // A byte comparison, as the C strcmp() was: Path's own PartialEq
@@ -529,10 +570,10 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
         }
     }
 
-    let n_mounts = count_mounts(&lines, root as usize);
+    let n_mounts = count_mounts(&lines, root);
     let mut mount_tab: MountTab = Vec::with_capacity(n_mounts + 1);
 
-    collect_mounts(&mut mount_tab, &lines, root as usize);
+    collect_mounts(&mut mount_tab, &lines, root);
     assert!(mount_tab.len() == n_mounts);
     mount_tab.push(MountInfo {
         mountpoint: None,
@@ -542,6 +583,88 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
     mount_tab
 }
 
+// The flag word a `mount(2)` remount is issued with. The `MS_*` constants are
+// `c_ulong`, but the kernel's flag word (and `MountFlags`) is 32 bits wide, and
+// every bit that can appear here comes from that fixed set of constants.
+fn remount_flags(new_flags: c_ulong) -> MountFlags {
+    let flags = libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags;
+    MountFlags::from_bits_retain(u32::try_from(flags).expect("MS_* flags fit in 32 bits"))
+}
+
+// Apply the flags to the submounts of a recursive bind mount. A bind mount does
+// not apply them itself, so each mount below the destination is remounted in
+// turn. Note: this does not apply the flags to mounts which are later
+// propagated into this namespace.
+fn bind_mount_submounts(
+    mount_tab: &MountTab,
+    options: BindOptions,
+    mut failing_path: Option<&mut Option<PathBuf>>,
+) -> Result<(), BindMountError> {
+    let readonly = options.contains(BindOptions::READONLY);
+    let devices = options.contains(BindOptions::DEVICES);
+
+    let mut i = 1usize;
+    while mount_tab[i].mountpoint.is_some() {
+        let current_flags = mount_tab[i].options;
+        let new_flags = current_flags
+            | (if devices { 0 } else { libc::MS_NODEV })
+            | libc::MS_NOSUID
+            | (if readonly { libc::MS_RDONLY } else { 0 });
+        if new_flags != current_flags {
+            let mp = mount_tab[i].mountpoint.as_deref().unwrap();
+            if let Err(e) = mount(c"none", mp, c"", remount_flags(new_flags), None) {
+                let err = io::Error::from(e);
+                // If we can't read the mountpoint we can't remount it, but that should
+                // be safe to ignore because its not something the user can access.
+                if err.raw_os_error() != Some(libc::EACCES) {
+                    // And if we don't need a security boundary, we can also
+                    // ignore other remount errors for submounts.
+                    if options.contains(BindOptions::FAIL_OPEN) {
+                        warn(&format!(
+                            "Can't remount {} submount ({}), ignoring error",
+                            mp.display(),
+                            error_message(&err)
+                        ));
+                        i += 1;
+                        continue;
+                    }
+
+                    if let Some(fp) = failing_path.as_deref_mut() {
+                        *fp = Some(mp.to_owned());
+                    }
+
+                    return Err(BindMountError {
+                        res: ErrorRemountSubmount,
+                        err,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(())
+}
+
+/// Bind `src` onto `dest` (or, with no `src`, adjust an existing mount at
+/// `dest`) with the flags `options` asks for.
+///
+/// On failure, `failing_path` (if given) receives the path the failing step was
+/// working on.
+///
+/// # Errors
+///
+/// Returns the step that failed together with the error it reported: the bind
+/// `mount(2)` itself, resolving or reopening the destination, reading it back
+/// through `/proc/self/fd`, finding it in the mount table, or remounting it (or
+/// one of its submounts) with the requested flags.
+///
+/// # Panics
+///
+/// Panics if the mount table entry found for the destination is not the
+/// destination after all, or if `/proc/self/mountinfo` reports flags that do not
+/// fit the kernel's 32-bit `mount(2)` flag word. Neither is something the kernel
+/// can produce.
 pub fn bind_mount(
     proc_fd: BorrowedFd<'_>,
     src: Option<&Path>,
@@ -656,10 +779,7 @@ pub fn bind_mount(
         | libc::MS_NOSUID
         | (if readonly { libc::MS_RDONLY } else { 0 });
     if new_flags != current_flags {
-        let flags = MountFlags::from_bits_retain(
-            (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
-        );
-        if let Err(e) = mount(c"none", &resolved_dest, c"", flags, None) {
+        if let Err(e) = mount(c"none", &resolved_dest, c"", remount_flags(new_flags), None) {
             if let Some(fp) = failing_path.as_deref_mut() {
                 *fp = Some(resolved_dest);
             }
@@ -671,52 +791,8 @@ pub fn bind_mount(
         }
     }
 
-    // We need to work around the fact that a bind mount does not apply the flags, so we need to manually
-    // apply the flags to all submounts in the recursive case.
-    // Note: This does not apply the flags to mounts which are later propagated into this namespace.
     if recursive {
-        let mut i = 1usize;
-        while mount_tab[i].mountpoint.is_some() {
-            let current_flags = mount_tab[i].options;
-            let new_flags = current_flags
-                | (if devices { 0 } else { libc::MS_NODEV })
-                | libc::MS_NOSUID
-                | (if readonly { libc::MS_RDONLY } else { 0 });
-            if new_flags != current_flags {
-                let mp = mount_tab[i].mountpoint.as_deref().unwrap();
-                let flags = MountFlags::from_bits_retain(
-                    (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
-                );
-                if let Err(e) = mount(c"none", mp, c"", flags, None) {
-                    let err = io::Error::from(e);
-                    // If we can't read the mountpoint we can't remount it, but that should
-                    // be safe to ignore because its not something the user can access.
-                    if err.raw_os_error() != Some(libc::EACCES) {
-                        // And if we don't need a security boundary, we can also
-                        // ignore other remount errors for submounts.
-                        if options.contains(BindOptions::FAIL_OPEN) {
-                            warn(&format!(
-                                "Can't remount {} submount ({}), ignoring error",
-                                mp.display(),
-                                error_message(&err)
-                            ));
-                            i += 1;
-                            continue;
-                        }
-
-                        if let Some(fp) = failing_path.as_deref_mut() {
-                            *fp = Some(mp.to_owned());
-                        }
-
-                        return Err(BindMountError {
-                            res: ErrorRemountSubmount,
-                            err,
-                        });
-                    }
-                }
-            }
-            i += 1;
-        }
+        bind_mount_submounts(&mount_tab, options, failing_path)?;
     }
 
     Ok(())
@@ -779,7 +855,9 @@ pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, mes
     let mut out = String::new();
 
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
-        out.push_str(&format!("<{}>", libc::LOG_ERR));
+        out.push('<');
+        out.push_str(&libc::LOG_ERR.to_string());
+        out.push('>');
     }
 
     out.push_str("sandbox: ");
@@ -788,23 +866,22 @@ pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, mes
 
     let mut want_errno = true;
     let message = bind_mount_result_to_string(res, failing_path, Some(&mut want_errno));
-    out.push_str(&format!(": {}", message.to_string_lossy()));
+    out.push_str(": ");
+    out.push_str(&message.to_string_lossy());
     // message is leaked in C, but we're exiting unsuccessfully anyway, so ignore
 
     if want_errno {
-        match res {
-            ErrorMount | ErrorRemountDest | ErrorRemountSubmount => {
-                out.push_str(&format!(": {}", mount_error_message(&e.err)));
-            }
+        let detail = match res {
+            ErrorMount | ErrorRemountDest | ErrorRemountSubmount => mount_error_message(&e.err),
 
             ErrorRealpathDest
             | ErrorReopenDest
             | ErrorReadlinkDestProcFd
             | ErrorFindDestMount
-            | Success => {
-                out.push_str(&format!(": {}", error_message(&e.err)));
-            }
-        }
+            | Success => error_message(&e.err),
+        };
+        out.push_str(": ");
+        out.push_str(&detail);
     }
 
     out.push('\n');

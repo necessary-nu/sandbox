@@ -26,11 +26,53 @@ use rustix::net::{
     SendFlags, SocketFlags, SocketType,
 };
 
-// getpid(), matching the C calls in this file. `rustix` issues the raw syscall
-// (no caching), so the value is identical to `libc::getpid()`.
-fn getpid() -> libc::pid_t {
-    rustix::process::getpid().as_raw_nonzero().get()
+// getpid(), matching the C calls in this file, as the u32 the netlink pid
+// field holds. `rustix` issues the raw syscall (no caching), so the value is
+// identical to `libc::getpid()`; a pid is always positive, so it always fits.
+fn getpid() -> u32 {
+    let pid = rustix::process::getpid().as_raw_nonzero().get();
+    u32::try_from(pid).expect("a pid is always positive")
 }
+
+// `libc` declares the netlink and socket constants written to the wire below as
+// `c_int` / `c_uint`, but the fields they occupy are narrower. These helpers
+// narrow such a constant to the field width and assert that the value actually
+// fits; every caller is a `const`, so the assertion is evaluated at compile
+// time and a constant that did not fit would fail the build rather than
+// silently truncate.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "range asserted immediately above the cast; callers are consts, so it is checked at compile time"
+)]
+const fn narrow_u16(value: c_int) -> u16 {
+    assert!(value >= 0 && value <= 0xffff, "constant does not fit a u16");
+    value as u16
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "range asserted immediately above the cast; callers are consts, so it is checked at compile time"
+)]
+const fn narrow_u8(value: c_int) -> u8 {
+    assert!(value >= 0 && value <= 0xff, "constant does not fit a u8");
+    value as u8
+}
+
+// The kernel constants this file puts on the wire, in their wire widths.
+const NLMSG_ERROR: u16 = narrow_u16(libc::NLMSG_ERROR);
+const NLMSG_DONE: u16 = narrow_u16(libc::NLMSG_DONE);
+const NLM_F_REQUEST: u16 = narrow_u16(libc::NLM_F_REQUEST);
+const NLM_F_CREATE: u16 = narrow_u16(libc::NLM_F_CREATE);
+const NLM_F_EXCL: u16 = narrow_u16(libc::NLM_F_EXCL);
+const NLM_F_ACK: u16 = narrow_u16(libc::NLM_F_ACK);
+const AF_INET: u8 = narrow_u8(libc::AF_INET);
+const AF_UNSPEC: u8 = narrow_u8(libc::AF_UNSPEC);
+// IFA_F_PERMANENT (0x80) is declared unsigned, so it only needs narrowing;
+// IFF_UP (0x1) is a positive `c_int` that the wire field holds unsigned.
+const IFA_F_PERMANENT: u8 = narrow_u8(libc::IFA_F_PERMANENT.cast_signed());
+const IFF_UP: u32 = libc::IFF_UP.cast_unsigned();
 
 // Kernel netlink/rtnetlink alignment macros. `libc` does not expose these, so
 // they are hand-rolled here to match <linux/netlink.h> and <linux/rtnetlink.h>:
@@ -162,7 +204,8 @@ fn nlmsg_len(msg: &[u8]) -> usize {
 }
 
 fn set_nlmsg_len(msg: &mut [u8], len: usize) {
-    write_u32(msg, NLMSGHDR_LEN_OFF, len as u32);
+    let len = u32::try_from(len).expect("a netlink message length fits in u32");
+    write_u32(msg, NLMSGHDR_LEN_OFF, len);
 }
 
 //
@@ -178,7 +221,10 @@ fn add_rta(buffer: &mut [u8], type_: u16, size: usize) -> usize {
 
     let rta = nlmsg_align(nlmsg_len(buffer));
     write_u16(buffer, rta + RTATTR_TYPE_OFF, type_);
-    write_u16(buffer, rta + RTATTR_LEN_OFF, rta_size as u16);
+    // rta_len is a u16 on the wire; the attributes built here are a handful of
+    // bytes, far below that, and `buffer` could not hold a larger one anyway.
+    let rta_len = u16::try_from(rta_size).expect("an rtattr length fits in u16");
+    write_u16(buffer, rta + RTATTR_LEN_OFF, rta_len);
 
     set_nlmsg_len(buffer, rta + rta_size);
 
@@ -207,11 +253,12 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> io::Result<()> {
         let (received, _) = retry_on_intr(|| recv(rtnl_fd, &mut buffer[..], RecvFlags::empty()))?;
 
         // NLMSG_NEXT walks the buffer by advancing an offset while decrementing
-        // the remaining byte count; `remaining` is signed because the C
-        // `received` is an ssize_t that may go negative on a truncated tail.
+        // the remaining byte count. The C `remaining` is an ssize_t that goes
+        // negative on a truncated tail and so fails the loop test; saturating
+        // the subtraction at zero ends the loop on exactly the same messages.
         let mut offset = 0usize;
-        let mut remaining = received as isize;
-        while remaining >= NLMSG_HDRLEN as isize {
+        let mut remaining = received;
+        while remaining >= NLMSG_HDRLEN {
             // offset == received - remaining, so `remaining >= NLMSG_HDRLEN`
             // guarantees a whole header is in bounds here.
             let rheader = &buffer[offset..];
@@ -219,18 +266,18 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> io::Result<()> {
             if read_u32(rheader, NLMSGHDR_SEQ_OFF) != seq_nr {
                 return Err(bad_msg());
             }
-            if read_u32(rheader, NLMSGHDR_PID_OFF) as libc::pid_t != getpid() {
+            if read_u32(rheader, NLMSGHDR_PID_OFF) != getpid() {
                 return Err(bad_msg());
             }
             let nlmsg_type = read_u16(rheader, NLMSGHDR_TYPE_OFF);
-            if nlmsg_type == libc::NLMSG_ERROR as u16 {
+            if nlmsg_type == NLMSG_ERROR {
                 // The payload is a `struct nlmsgerr`, whose leading `error` is
                 // zero for an ACK and a negative errno otherwise. A truncated
                 // message carries no such word; the C read one anyway.
-                if remaining < (NLMSG_DATA_OFF + 4) as isize {
+                if remaining < NLMSG_DATA_OFF + 4 {
                     return Err(bad_msg());
                 }
-                let err = read_u32(rheader, NLMSG_DATA_OFF) as i32;
+                let err = read_u32(rheader, NLMSG_DATA_OFF).cast_signed();
                 if err == 0 {
                     return Ok(());
                 }
@@ -239,7 +286,7 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> io::Result<()> {
                 // callers could only report that something went wrong.
                 return Err(io::Error::from_raw_os_error(err.saturating_neg()));
             }
-            if nlmsg_type == libc::NLMSG_DONE as u16 {
+            if nlmsg_type == NLMSG_DONE {
                 return Ok(());
             }
 
@@ -251,7 +298,7 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> io::Result<()> {
             }
             let aligned = nlmsg_align(claimed);
             offset += aligned;
-            remaining -= aligned as isize;
+            remaining = remaining.saturating_sub(aligned);
         }
     }
 }
@@ -266,37 +313,43 @@ fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> io::Result<()> {
 // Zeroes and initialises a netlink header at the start of `buffer`; the
 // payload begins at NLMSG_DATA_OFF.
 fn rtnl_setup_request(buffer: &mut [u8], type_: u16, flags: u16, size: usize) {
-    let len = nlmsg_length(size);
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    let len = nlmsg_length(size);
 
     buffer[..len].fill(0);
 
-    write_u32(buffer, NLMSGHDR_LEN_OFF, len as u32);
+    set_nlmsg_len(buffer, len);
     write_u16(buffer, NLMSGHDR_TYPE_OFF, type_);
-    write_u16(
-        buffer,
-        NLMSGHDR_FLAGS_OFF,
-        flags | libc::NLM_F_REQUEST as u16,
-    );
+    write_u16(buffer, NLMSGHDR_FLAGS_OFF, flags | NLM_F_REQUEST);
     // static uint32_t counter = 0; header->nlmsg_seq = counter++;
     write_u32(
         buffer,
         NLMSGHDR_SEQ_OFF,
         COUNTER.fetch_add(1, Ordering::Relaxed),
     );
-    write_u32(buffer, NLMSGHDR_PID_OFF, getpid() as u32);
+    write_u32(buffer, NLMSGHDR_PID_OFF, getpid());
 }
 
+/// Brings the loopback interface up inside the sandbox's network namespace.
+///
+/// # Panics
+///
+/// Panics if a built request does not fit the 1 KiB message buffer; both
+/// requests are fixed-size and a few dozen bytes long, so this cannot happen.
 pub fn loopback_setup() {
     let mut buffer = [0u8; 1024];
     // struct sockaddr_nl src_addr = { AF_NETLINK, 0 }; src_addr.nl_pid = getpid ();
-    let src_addr = SocketAddrNetlink::new(getpid() as u32, 0);
+    let src_addr = SocketAddrNetlink::new(getpid(), 0);
 
     // SAFETY: `if_nametoindex` reads the NUL-terminated string it is given and
     // returns an integer; the literal is a valid C string. `rustix` has no
     // equivalent, so this stays on libc.
-    let if_loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) } as c_int;
-    if if_loopback <= 0 {
+    let if_loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+    // if_nametoindex() reports failure as 0, and an ifindex is a positive
+    // kernel `int`; the C stored the result in an int and rejected `<= 0`,
+    // which rejects exactly the same set of values.
+    if if_loopback == 0 || c_int::try_from(if_loopback).is_err() {
         utils::die_with_error("loopback: Failed to look up lo", io::Error::last_os_error());
     }
 
@@ -321,21 +374,17 @@ pub fn loopback_setup() {
     rtnl_setup_request(
         &mut buffer,
         libc::RTM_NEWADDR,
-        (libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK) as u16,
+        NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
         IFADDRMSG_SIZE,
     );
 
     // addmsg = NLMSG_DATA (header)
     let addmsg = NLMSG_DATA_OFF;
-    buffer[addmsg + IFADDRMSG_FAMILY_OFF] = libc::AF_INET as u8;
+    buffer[addmsg + IFADDRMSG_FAMILY_OFF] = AF_INET;
     buffer[addmsg + IFADDRMSG_PREFIXLEN_OFF] = 8;
-    buffer[addmsg + IFADDRMSG_FLAGS_OFF] = libc::IFA_F_PERMANENT as u8;
+    buffer[addmsg + IFADDRMSG_FLAGS_OFF] = IFA_F_PERMANENT;
     buffer[addmsg + IFADDRMSG_SCOPE_OFF] = libc::RT_SCOPE_HOST;
-    write_u32(
-        &mut buffer,
-        addmsg + IFADDRMSG_INDEX_OFF,
-        if_loopback as u32,
-    );
+    write_u32(&mut buffer, addmsg + IFADDRMSG_INDEX_OFF, if_loopback);
 
     // ip_addr->s_addr = htonl (INADDR_LOOPBACK): the big-endian 127.0.0.1
     // stored as native bytes, i.e. 7f 00 00 01 on the wire.
@@ -350,32 +399,15 @@ pub fn loopback_setup() {
     rtnl_do_request(rtnl_fd.as_fd(), &buffer)
         .unwrap_or_else(|e| utils::die_with_error("loopback: Failed RTM_NEWADDR", e));
 
-    rtnl_setup_request(
-        &mut buffer,
-        libc::RTM_NEWLINK,
-        libc::NLM_F_ACK as u16,
-        IFINFOMSG_SIZE,
-    );
+    rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, NLM_F_ACK, IFINFOMSG_SIZE);
 
     // infomsg = NLMSG_DATA (header)
     let infomsg = NLMSG_DATA_OFF;
-    buffer[infomsg + IFINFOMSG_FAMILY_OFF] = libc::AF_UNSPEC as u8;
+    buffer[infomsg + IFINFOMSG_FAMILY_OFF] = AF_UNSPEC;
     write_u16(&mut buffer, infomsg + IFINFOMSG_TYPE_OFF, 0);
-    write_u32(
-        &mut buffer,
-        infomsg + IFINFOMSG_INDEX_OFF,
-        if_loopback as u32,
-    );
-    write_u32(
-        &mut buffer,
-        infomsg + IFINFOMSG_FLAGS_OFF,
-        libc::IFF_UP as u32,
-    );
-    write_u32(
-        &mut buffer,
-        infomsg + IFINFOMSG_CHANGE_OFF,
-        libc::IFF_UP as u32,
-    );
+    write_u32(&mut buffer, infomsg + IFINFOMSG_INDEX_OFF, if_loopback);
+    write_u32(&mut buffer, infomsg + IFINFOMSG_FLAGS_OFF, IFF_UP);
+    write_u32(&mut buffer, infomsg + IFINFOMSG_CHANGE_OFF, IFF_UP);
 
     assert!(nlmsg_len(&buffer) < buffer.len());
 
@@ -450,26 +482,22 @@ mod tests {
     fn test_rtm_newaddr_wire_image() {
         let _seq_guard = lock_seq();
         let mut buffer = [0u8; 1024];
-        let if_loopback: c_int = 1;
+        let if_loopback: u32 = 1;
 
         rtnl_setup_request(
             &mut buffer,
             libc::RTM_NEWADDR,
-            (libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK) as u16,
+            NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
             IFADDRMSG_SIZE,
         );
         let seq = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
 
         let addmsg = NLMSG_DATA_OFF;
-        buffer[addmsg + IFADDRMSG_FAMILY_OFF] = libc::AF_INET as u8;
+        buffer[addmsg + IFADDRMSG_FAMILY_OFF] = AF_INET;
         buffer[addmsg + IFADDRMSG_PREFIXLEN_OFF] = 8;
-        buffer[addmsg + IFADDRMSG_FLAGS_OFF] = libc::IFA_F_PERMANENT as u8;
+        buffer[addmsg + IFADDRMSG_FLAGS_OFF] = IFA_F_PERMANENT;
         buffer[addmsg + IFADDRMSG_SCOPE_OFF] = libc::RT_SCOPE_HOST;
-        write_u32(
-            &mut buffer,
-            addmsg + IFADDRMSG_INDEX_OFF,
-            if_loopback as u32,
-        );
+        write_u32(&mut buffer, addmsg + IFADDRMSG_INDEX_OFF, if_loopback);
 
         let ip_addr = add_rta(&mut buffer, libc::IFA_LOCAL, IN_ADDR_SIZE);
         write_u32(&mut buffer, ip_addr, libc::INADDR_LOOPBACK.to_be());
@@ -484,16 +512,18 @@ mod tests {
         expected.extend_from_slice(&40u32.to_ne_bytes()); // nlmsg_len
         expected.extend_from_slice(&libc::RTM_NEWADDR.to_ne_bytes()); // nlmsg_type
         expected.extend_from_slice(
-            &((libc::NLM_F_REQUEST | libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK)
-                as u16)
-                .to_ne_bytes(),
+            &u16::try_from(
+                libc::NLM_F_REQUEST | libc::NLM_F_CREATE | libc::NLM_F_EXCL | libc::NLM_F_ACK,
+            )
+            .unwrap()
+            .to_ne_bytes(),
         ); // nlmsg_flags
         expected.extend_from_slice(&seq.to_ne_bytes()); // nlmsg_seq
-        expected.extend_from_slice(&(getpid() as u32).to_ne_bytes()); // nlmsg_pid
-                                                                      // struct ifaddrmsg
-        expected.push(libc::AF_INET as u8); // ifa_family
+        expected.extend_from_slice(&getpid().to_ne_bytes()); // nlmsg_pid
+                                                             // struct ifaddrmsg
+        expected.push(u8::try_from(libc::AF_INET).unwrap()); // ifa_family
         expected.push(8); // ifa_prefixlen
-        expected.push(libc::IFA_F_PERMANENT as u8); // ifa_flags
+        expected.push(u8::try_from(libc::IFA_F_PERMANENT).unwrap()); // ifa_flags
         expected.push(libc::RT_SCOPE_HOST); // ifa_scope
         expected.extend_from_slice(&1u32.to_ne_bytes()); // ifa_index
                                                          // IFA_LOCAL = 127.0.0.1
@@ -513,34 +543,17 @@ mod tests {
     fn test_rtm_newlink_wire_image() {
         let _seq_guard = lock_seq();
         let mut buffer = [0u8; 1024];
-        let if_loopback: c_int = 1;
+        let if_loopback: u32 = 1;
 
-        rtnl_setup_request(
-            &mut buffer,
-            libc::RTM_NEWLINK,
-            libc::NLM_F_ACK as u16,
-            IFINFOMSG_SIZE,
-        );
+        rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, NLM_F_ACK, IFINFOMSG_SIZE);
         let seq = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
 
         let infomsg = NLMSG_DATA_OFF;
-        buffer[infomsg + IFINFOMSG_FAMILY_OFF] = libc::AF_UNSPEC as u8;
+        buffer[infomsg + IFINFOMSG_FAMILY_OFF] = AF_UNSPEC;
         write_u16(&mut buffer, infomsg + IFINFOMSG_TYPE_OFF, 0);
-        write_u32(
-            &mut buffer,
-            infomsg + IFINFOMSG_INDEX_OFF,
-            if_loopback as u32,
-        );
-        write_u32(
-            &mut buffer,
-            infomsg + IFINFOMSG_FLAGS_OFF,
-            libc::IFF_UP as u32,
-        );
-        write_u32(
-            &mut buffer,
-            infomsg + IFINFOMSG_CHANGE_OFF,
-            libc::IFF_UP as u32,
-        );
+        write_u32(&mut buffer, infomsg + IFINFOMSG_INDEX_OFF, if_loopback);
+        write_u32(&mut buffer, infomsg + IFINFOMSG_FLAGS_OFF, IFF_UP);
+        write_u32(&mut buffer, infomsg + IFINFOMSG_CHANGE_OFF, IFF_UP);
 
         // 16 (nlmsghdr) + 16 (ifinfomsg)
         assert_eq!(nlmsg_len(&buffer), 32);
@@ -549,16 +562,19 @@ mod tests {
         expected.extend_from_slice(&32u32.to_ne_bytes()); // nlmsg_len
         expected.extend_from_slice(&libc::RTM_NEWLINK.to_ne_bytes()); // nlmsg_type
         expected.extend_from_slice(
-            &((libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16).to_ne_bytes(), // nlmsg_flags
+            &u16::try_from(libc::NLM_F_REQUEST | libc::NLM_F_ACK)
+                .unwrap()
+                .to_ne_bytes(), // nlmsg_flags
         );
         expected.extend_from_slice(&seq.to_ne_bytes()); // nlmsg_seq
-        expected.extend_from_slice(&(getpid() as u32).to_ne_bytes()); // nlmsg_pid
-        expected.push(libc::AF_UNSPEC as u8); // ifi_family
+        expected.extend_from_slice(&getpid().to_ne_bytes()); // nlmsg_pid
+        expected.push(u8::try_from(libc::AF_UNSPEC).unwrap()); // ifi_family
         expected.push(0); // __ifi_pad
         expected.extend_from_slice(&0u16.to_ne_bytes()); // ifi_type
         expected.extend_from_slice(&1i32.to_ne_bytes()); // ifi_index
-        expected.extend_from_slice(&(libc::IFF_UP as u32).to_ne_bytes()); // ifi_flags
-        expected.extend_from_slice(&(libc::IFF_UP as u32).to_ne_bytes()); // ifi_change
+        let iff_up = u32::try_from(libc::IFF_UP).unwrap();
+        expected.extend_from_slice(&iff_up.to_ne_bytes()); // ifi_flags
+        expected.extend_from_slice(&iff_up.to_ne_bytes()); // ifi_change
 
         assert_eq!(&buffer[..32], &expected[..]);
     }

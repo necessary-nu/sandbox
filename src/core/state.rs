@@ -26,6 +26,13 @@ pub(super) struct NsInfo {
 // seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
 // owned `PathBuf`s where they name a path and owned `CString`s otherwise, with
 // C's `NULL` spelled `None`.
+// Many of the fields below are independent on/off command-line options, so
+// they are the plain flags the C globals were rather than a set of enums or a
+// bitflags type.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is an independent --option; grouping them would only obscure which flag is which"
+)]
 pub(super) struct State {
     // Kept to avoid getuid(), since the uid/gid changes at runtime.
     pub(super) real_uid: libc::uid_t,
@@ -326,5 +333,5 @@ pub(super) struct SeccompProgram {
     // allocation is stable even when the outer Vec reallocates. Held as
     // `sock_filter` rather than bytes so the pointer handed to the kernel is
     // correctly aligned without a cast.
-    pub(super) _data: Vec<libc::sock_filter>,
+    pub(super) data: Vec<libc::sock_filter>,
 }

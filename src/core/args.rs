@@ -5,7 +5,7 @@
 use crate::utils;
 use utils::{cstr_to_path, die, die_with_error, load_file_data, warn, BWRAP_LEVEL_PREFIX};
 
-use std::ffi::{c_int, c_ulong, CStr, CString};
+use std::ffi::{c_ulong, CStr, CString};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -222,6 +222,9 @@ pub(super) fn c_strtol(bytes: &[u8], base: u32) -> (i64, usize) {
     } else {
         i64::MAX as u64
     };
+    // `acc` is at most `limit` here: 2^63 for a negative number, whose
+    // reinterpretation is i64::MIN and negates to itself, and i64::MAX
+    // otherwise, so neither reinterpretation loses anything.
     let v = if overflow || acc > limit {
         if negative {
             i64::MIN
@@ -229,9 +232,9 @@ pub(super) fn c_strtol(bytes: &[u8], base: u32) -> (i64, usize) {
             i64::MAX
         }
     } else if negative {
-        (acc as i64).wrapping_neg()
+        acc.cast_signed().wrapping_neg()
     } else {
-        acc as i64
+        acc.cast_signed()
     };
     (v, consumed)
 }
@@ -261,11 +264,7 @@ pub(super) fn c_strtoul(bytes: &[u8], base: u32) -> (u64, usize, bool) {
 /// before the cast keeps the accepted set the same (`0..=i32::MAX`) while
 /// refusing what used to wrap.
 fn narrow_to_i32(v: i64) -> Option<i32> {
-    if (0..=i64::from(i32::MAX)).contains(&v) {
-        Some(v as i32)
-    } else {
-        None
-    }
+    i32::try_from(v).ok().filter(|&v| v >= 0)
 }
 
 fn strtol_full(s: &CStr, base: u32) -> (i64, bool) {
@@ -460,6 +459,10 @@ fn take_fd_arg(fd: RawFd) -> OwnedFd {
 // discarded that fd's remainder (it recursed with a throwaway argv/argc and
 // then just advanced past the fd), so the command must live on the original
 // argv, not inside an fd.
+#[allow(
+    clippy::similar_names,
+    reason = "`argv`/`argc` are the C argument vector and its length, under the names the ported code uses throughout"
+)]
 fn expand_args(
     st: &mut State,
     argv: &[CString],
@@ -535,7 +538,6 @@ fn expand_args(
             expand_args(st, &data_argv, true, total_parsed_argc, out);
 
             i += 2;
-            continue;
         } else if a == c"--" {
             // End of options. At the top level everything after `--` is the
             // command (clap strips the leading `--`). Inside an arguments file
@@ -552,7 +554,6 @@ fn expand_args(
             }
             out.extend_from_slice(&argv[i..=i + spec.arity as usize]);
             i += 1 + spec.arity as usize;
-            continue;
         } else if a.to_bytes().first() == Some(&b'-') {
             die(&format!("Unknown option {}", a.to_string_lossy()));
         } else {
@@ -803,7 +804,7 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             if !ok || perms > 0o7777 {
                 die("--perms takes an octal argument <= 07777");
             }
-            st.next_perms = Some(perms as u32);
+            st.next_perms = Some(u32::try_from(perms).expect("bounded by 07777 above"));
         }
         "size" => set_next_size(st, &vals[0]),
         "chmod" => {
@@ -813,7 +814,7 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             }
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
-            st.ops[op].perms = perms as u32;
+            st.ops[op].perms = u32::try_from(perms).expect("bounded by 07777 above");
             st.ops[op].dest = Some(path(1));
         }
         _ => return false,
@@ -832,12 +833,15 @@ fn set_next_size(st: &mut State, val: &CStr) {
     if overflow || !val.to_bytes().first().is_some_and(u8::is_ascii_digit) || !ok || size == 0 {
         die("--size takes a non-zero number of bytes");
     }
-    if size as usize > MAX_TMPFS_BYTES {
+    // The C held this in a size_t; a value too large for one is over the limit
+    // anyway, so saturating leaves the accepted set unchanged.
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    if size > MAX_TMPFS_BYTES {
         die(&format!(
             "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
         ));
     }
-    st.next_size_arg = size as usize;
+    st.next_size_arg = size;
 }
 
 // Options acting on the environment of the sandboxed process.
@@ -990,7 +994,8 @@ fn set_sandbox_uid(st: &mut State, val: &CStr) {
     if !ok || the_uid < 0 {
         die(&format!("Invalid uid: {}", val.to_string_lossy()));
     }
-    st.opt_sandbox_uid = the_uid as libc::uid_t;
+    // Non-negative by the test above, so this is the same number.
+    st.opt_sandbox_uid = the_uid.cast_unsigned();
 }
 
 fn set_sandbox_gid(st: &mut State, val: &CStr) {
@@ -1002,11 +1007,12 @@ fn set_sandbox_gid(st: &mut State, val: &CStr) {
     if !ok || the_gid < 0 {
         die(&format!("Invalid gid: {}", val.to_string_lossy()));
     }
-    st.opt_sandbox_gid = the_gid as libc::gid_t;
+    // Non-negative by the test above, so this is the same number.
+    st.opt_sandbox_gid = the_gid.cast_unsigned();
 }
 
 // The capability number named by --cap-add/--cap-drop, or None for "ALL".
-fn cap_number(val: &CStr) -> Option<c_int> {
+fn cap_number(val: &CStr) -> Option<u32> {
     if cap_name_is_all(val) {
         return None;
     }
@@ -1020,11 +1026,11 @@ fn apply_cap_add(st: &mut State, val: &CStr) {
     st.opt_cap_add_or_drop_used = true;
     match cap_number(val) {
         None => {
-            st.requested_caps[0] = 0xFFFFFFFF;
-            st.requested_caps[1] = 0xFFFFFFFF;
+            st.requested_caps[0] = 0xFFFF_FFFF;
+            st.requested_caps[1] = 0xFFFF_FFFF;
         }
-        Some(cap) if cap < 32 => st.requested_caps[0] |= cap_to_mask_0(cap as c_ulong),
-        Some(cap) => st.requested_caps[1] |= cap_to_mask_1(cap as c_ulong),
+        Some(cap) if cap < 32 => st.requested_caps[0] |= cap_to_mask_0(c_ulong::from(cap)),
+        Some(cap) => st.requested_caps[1] |= cap_to_mask_1(c_ulong::from(cap)),
     }
 }
 
@@ -1035,8 +1041,8 @@ fn apply_cap_drop(st: &mut State, val: &CStr) {
             st.requested_caps[0] = 0;
             st.requested_caps[1] = 0;
         }
-        Some(cap) if cap < 32 => st.requested_caps[0] &= !cap_to_mask_0(cap as c_ulong),
-        Some(cap) => st.requested_caps[1] &= !cap_to_mask_1(cap as c_ulong),
+        Some(cap) if cap < 32 => st.requested_caps[0] &= !cap_to_mask_0(c_ulong::from(cap)),
+        Some(cap) => st.requested_caps[1] &= !cap_to_mask_1(c_ulong::from(cap)),
     }
 }
 
