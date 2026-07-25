@@ -684,59 +684,6 @@ pub fn mount_error_message(err: &io::Error) -> String {
     error_message(err)
 }
 
-// The C struct carries an explicit `size` (capacity) alongside `str` and
-// `offset`, and every append does its own overflow-checked capacity
-// arithmetic. `Vec` owns the capacity, so only the buffer and the write
-// position remain.
-#[derive(Default)]
-pub struct StringBuilder {
-    // Accumulated bytes followed by a NUL terminator, preserving the C
-    // invariant that `str` is always a valid C string. Empty before the first
-    // append, mirroring the C `{0}` initializer's NULL `str`.
-    str: Vec<u8>,
-    // Write position: the number of accumulated bytes, i.e. the index of the
-    // terminating NUL.
-    offset: usize,
-}
-
-impl StringBuilder {
-    // Append raw bytes, keeping the terminator at the end of the buffer.
-    fn append(&mut self, bytes: &[u8]) {
-        self.str.truncate(self.offset);
-        self.str.extend_from_slice(bytes);
-        self.offset = self.str.len();
-        self.str.push(0);
-    }
-}
-
-pub fn strappend(dest: &mut StringBuilder, src: &CStr) {
-    dest.append(src.to_bytes());
-}
-
-// C's varargs strappendf: callers pre-format and pass the result.
-pub fn strappendf(dest: &mut StringBuilder, formatted: &str) {
-    let src = CString::new(formatted).unwrap_or_else(|e| die_with_error("vsnprintf", e));
-    strappend(dest, &src);
-}
-
-pub fn strappend_escape_for_mount_options(dest: &mut StringBuilder, src: &CStr) {
-    // The C loop carries an `unescaped` flag: on hitting one of the three
-    // special bytes it emits a backslash, clears the flag and *reprocesses the
-    // same source byte*, which then falls through to the default arm (emitting
-    // the byte verbatim) and sets the flag again. The flag is therefore true at
-    // the start of every source byte, so the net effect — and the only
-    // observable one — is exactly one backslash before each '\', ',' and ':',
-    // with every other byte copied verbatim.
-    let mut escaped = Vec::with_capacity(src.to_bytes().len());
-    for &c in src.to_bytes() {
-        if matches!(c, b'\\' | b',' | b':') {
-            escaped.push(b'\\');
-        }
-        escaped.push(c);
-    }
-    dest.append(&escaped);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -749,12 +696,6 @@ mod tests {
     // Helper to build a `&Path` argument from a string literal.
     fn p(s: &str) -> &Path {
         Path::new(s)
-    }
-
-    // Read the accumulated bytes of a StringBuilder (excluding the trailing
-    // NUL). In-file test module has access to the private fields.
-    fn content(sb: &StringBuilder) -> &[u8] {
-        &sb.str[..sb.offset]
     }
 
     #[test]
@@ -844,39 +785,5 @@ mod tests {
             error_message(&io::Error::from_raw_os_error(libc::ENOENT)),
             "No such file or directory"
         );
-    }
-
-    #[test]
-    fn test_string_builder() {
-        let mut sb = StringBuilder::default();
-
-        strappend(&mut sb, &cs("aaa"));
-        assert_eq!(content(&sb), b"aaa");
-        strappend(&mut sb, &cs("bbb"));
-        assert_eq!(content(&sb), b"aaabbb");
-        // C test uses strappendf(&sb, "c%dc%s", 9, "x"); callers pre-format.
-        strappendf(&mut sb, &format!("c{}c{}", 9, "x"));
-        assert_eq!(content(&sb), b"aaabbbc9cx");
-        strappend_escape_for_mount_options(&mut sb, &cs("/path :,\\"));
-        assert_eq!(content(&sb), b"aaabbbc9cx/path \\:\\,\\\\");
-        strappend(&mut sb, &cs("zzz"));
-        assert_eq!(content(&sb), b"aaabbbc9cx/path \\:\\,\\\\zzz");
-    }
-
-    #[test]
-    fn test_string_builder_escape_plain() {
-        // Nothing to escape: content is passed through unchanged.
-        let mut sb = StringBuilder::default();
-        strappend_escape_for_mount_options(&mut sb, &cs("aaa"));
-        assert_eq!(content(&sb), b"aaa");
-    }
-
-    #[test]
-    fn test_string_builder_escape_growth() {
-        // A 64-byte input exercises buffer growth in the escape path.
-        let mut sb = StringBuilder::default();
-        let input = "a".repeat(64);
-        strappend_escape_for_mount_options(&mut sb, &cs(&input));
-        assert_eq!(content(&sb), input.as_bytes());
     }
 }

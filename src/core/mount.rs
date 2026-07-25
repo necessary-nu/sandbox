@@ -788,3 +788,45 @@ pub(super) fn resolve_symlinks_in_ops(st: &mut State) {
         i += 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mount-option escaping. The kernel parses these option strings with `,`
+    /// as the separator and `:` as the `lowerdir` separator, so a path
+    /// containing either would otherwise be misread as extra options; `\` has
+    /// to be escaped for the escape itself to be unambiguous.
+    ///
+    /// Escaping wrong here would let a crafted path inject mount options, so
+    /// these cases are pinned rather than left to inspection.
+    #[test]
+    fn escape_for_mount_options() {
+        let esc = |s: &str| {
+            let mut out = Vec::new();
+            sb_append_escape_for_mount_options(&mut out, s.as_bytes());
+            out
+        };
+
+        // The three special bytes each gain exactly one backslash.
+        assert_eq!(esc("/path :,\\"), b"/path \\:\\,\\\\");
+        // Anything else is passed through untouched.
+        assert_eq!(esc("aaa"), b"aaa");
+        assert_eq!(esc(""), b"");
+        // A long run needs no special handling.
+        let long = "a".repeat(64);
+        assert_eq!(esc(&long), long.as_bytes());
+        // Consecutive specials each get their own backslash.
+        assert_eq!(esc(",,"), b"\\,\\,");
+        assert_eq!(esc("\\\\"), b"\\\\\\\\");
+    }
+
+    /// Appending is plain concatenation — it must not escape.
+    #[test]
+    fn append_does_not_escape() {
+        let mut out = Vec::new();
+        sb_append(&mut out, b"a,b");
+        sb_append(&mut out, b":c");
+        assert_eq!(out, b"a,b:c");
+    }
+}
