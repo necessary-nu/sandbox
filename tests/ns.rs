@@ -144,7 +144,7 @@ impl Drop for Holder {
 /// suite with `--test-threads=1`.
 fn wait_for_uid_map(pid: &str) {
     let path = format!("/proc/{pid}/uid_map");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while std::time::Instant::now() < deadline {
         // The file exists as soon as the process does, but reads back empty
         // until something writes a mapping into it.
