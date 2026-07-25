@@ -12,9 +12,9 @@ use utils::{
 };
 
 use std::ffi::{c_char, CStr, CString};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rustix::fd::BorrowedFd;
 use rustix::fs::{access, chmod, fstat, lstat, mkdir, symlink, unlink, Access, Mode};
 use rustix::mount::{mount, MountFlags};
 
@@ -28,7 +28,7 @@ fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path
     // We always bind directories recursively, otherwise this would let us
     // access files that are otherwise covered on the host.
     let bind_result = bind_mount(
-        st.proc_fd,
+        st.proc_fd(),
         Some(src),
         dest,
         BindOptions::RECURSIVE | options,
@@ -149,14 +149,15 @@ fn setup_op_bind(
 
     setup_op_bind_mount(st, bind_flags, source, dest);
 
-    if st.ops[i].fd >= 0 {
+    // Taken out of the op here, so that it is closed by dropping it at the end
+    // of this block -- where the C code closed it -- and cleared either way.
+    if let Some(op_fd) = st.ops[i].fd.take() {
         // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
-        // SAFETY: the fd is owned by the op and still open here.
-        let fd_st = match fstat(unsafe { BorrowedFd::borrow_raw(st.ops[i].fd) }) {
+        let fd_st = match fstat(op_fd.as_fd()) {
             Ok(s) => s,
             Err(e) => {
                 set_errno_from(e);
-                die_with_error(&format!("Can't stat fd {}", st.ops[i].fd));
+                die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()));
             }
         };
         let mount_st = match lstat(dest) {
@@ -170,10 +171,6 @@ fn setup_op_bind(
         if fd_st.st_ino != mount_st.st_ino || fd_st.st_dev != mount_st.st_dev {
             die_with_error("Race condition binding dirfd");
         }
-
-        // SAFETY: the fd is owned by the op and is cleared below.
-        unsafe { libc::close(st.ops[i].fd) };
-        st.ops[i].fd = -1;
     }
 }
 
@@ -260,7 +257,7 @@ fn setup_op_remount_ro(st: &State, dest: &Path) {
     let mut failing_path: Option<PathBuf> = None;
 
     let bind_result = bind_mount(
-        st.proc_fd,
+        st.proc_fd(),
         None,
         dest,
         BindOptions::READONLY,
@@ -479,15 +476,14 @@ fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
     if dest_fd == -1 {
         die_with_error(&format!("Can't create file {}", op_dest.display()));
     }
+    // SAFETY: creat() just handed us this descriptor, so we own it; it is
+    // closed by dropping it at the end of this function.
+    let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
 
-    if !copy_file_data(st.ops[i].fd, dest_fd) {
+    let src_fd = st.ops[i].fd.take().expect("--file op without an fd");
+    if !copy_file_data(src_fd.as_fd(), dest_fd.as_fd()) {
         die_with_error(&format!("Can't write data to file {}", op_dest.display()));
     }
-
-    // SAFETY: both descriptors are owned here and not used again.
-    unsafe { libc::close(st.ops[i].fd) };
-    st.ops[i].fd = -1;
-    unsafe { libc::close(dest_fd) };
 }
 
 fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
@@ -501,9 +497,12 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
     if dest_fd == -1 {
         die_with_error(&format!("Can't create tmpfile for {}", op_dest.display()));
     }
+    // SAFETY: mkstemp() just handed us this descriptor, so we own it; it is
+    // closed by dropping it below.
+    let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
 
     // SAFETY: dest_fd was just opened by mkstemp().
-    if unsafe { libc::fchmod(dest_fd, st.ops[i].perms as libc::mode_t) } != 0 {
+    if unsafe { libc::fchmod(dest_fd.as_raw_fd(), st.ops[i].perms as libc::mode_t) } != 0 {
         die_with_error(&format!(
             "Can't set mode {} on file to be used for {}",
             octal_hash(st.ops[i].perms),
@@ -511,14 +510,15 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
         ));
     }
 
-    if !copy_file_data(st.ops[i].fd, dest_fd) {
+    let src_fd = st.ops[i].fd.take().expect("--bind-data op without an fd");
+    if !copy_file_data(src_fd.as_fd(), dest_fd.as_fd()) {
         die_with_error(&format!("Can't write data to file {}", op_dest.display()));
     }
 
-    // SAFETY: both descriptors are owned here and not used again.
-    unsafe { libc::close(st.ops[i].fd) };
-    st.ops[i].fd = -1;
-    unsafe { libc::close(dest_fd) };
+    // Both descriptors have served their purpose; close them before the bind,
+    // as the C code did.
+    drop(src_fd);
+    drop(dest_fd);
 
     if !ensure_file(dest, 0o444) {
         die_with_error(&format!("Can't create file at {}", op_dest.display()));
@@ -749,11 +749,8 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
 pub(super) fn close_ops_fd(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
-        if st.ops[i].fd != -1 {
-            // SAFETY: the descriptor is owned by the op and is cleared below.
-            unsafe { libc::close(st.ops[i].fd) };
-            st.ops[i].fd = -1;
-        }
+        // Dropping the op's descriptor closes it.
+        st.ops[i].fd = None;
         i += 1;
     }
 }

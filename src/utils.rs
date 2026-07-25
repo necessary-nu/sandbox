@@ -5,14 +5,12 @@
 // other C `char *` values map to `&CStr` / `CString`, and the `die*` family
 // maps to `-> !` functions that exit the process.
 //
-// File descriptors are passed around as `RawFd` (borrowed, not owned: the
-// caller keeps them open across the call), so handing one to `rustix` needs
-// `BorrowedFd::borrow_raw`. Those one-line `unsafe` blocks all share the same
-// justification and are not commented individually:
-//
-//   SAFETY: the fd is supplied by the caller, who owns it and keeps it open
-//   across the call; the borrow never escapes the function it is created in,
-//   so it cannot outlive the descriptor.
+// File descriptors are typed: a helper that only *uses* a descriptor takes a
+// `BorrowedFd<'_>` (the caller owns it and keeps it open across the call), and
+// one that hands a descriptor back returns an `OwnedFd`, which closes it on
+// drop. `RawFd` survives only where a descriptor is genuinely a bare number:
+// the `fdwalk` callback, which is handed every open descriptor of the process
+// by number so that the caller can close ones it does not own.
 //
 // `c_int` survives only where a value really is handed to (or comes back from)
 // libc: errno itself, `strerror`, and the `setenv` overwrite flag.
@@ -20,12 +18,11 @@
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustix::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::retry_on_intr;
 use rustix::net::{
@@ -229,11 +226,10 @@ pub fn xasprintf(formatted: &str) -> CString {
 // Invoke `cb` for every open descriptor of the process. The C helper let the
 // callback abort the walk by returning non-zero and propagated that value out;
 // no caller ever did, so the callback simply returns nothing.
-pub fn fdwalk(proc_fd: RawFd, cb: &mut dyn FnMut(RawFd)) {
-    let proc = unsafe { BorrowedFd::borrow_raw(proc_fd) };
+pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     let dfd = match retry_on_intr(|| {
         rustix::fs::openat(
-            proc,
+            proc_fd,
             c"self/fd",
             OFlags::DIRECTORY
                 | OFlags::RDONLY
@@ -299,11 +295,10 @@ pub fn fdwalk(proc_fd: RawFd, cb: &mut dyn FnMut(RawFd)) {
 }
 
 // Returns false and sets errno on error, ENOSPC on short write.
-pub fn write_to_fd(fd: RawFd, content: &[u8]) -> bool {
+pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> bool {
     let mut off = 0usize;
     let mut len = content.len();
 
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     while len > 0 {
         match rustix::io::write(fd, &content[off..]) {
             Ok(0) => {
@@ -327,10 +322,9 @@ pub fn write_to_fd(fd: RawFd, content: &[u8]) -> bool {
 }
 
 // Returns false and sets errno on error, ENOSPC on short write.
-pub fn write_file_at(dfd: RawFd, path: &Path, content: Option<&CStr>) -> bool {
-    let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
+pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -> bool {
     let fd = match retry_on_intr(|| {
-        rustix::fs::openat(dirfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
+        rustix::fs::openat(dfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
     }) {
         Ok(fd) => fd,
         Err(e) => {
@@ -341,7 +335,7 @@ pub fn write_file_at(dfd: RawFd, path: &Path, content: Option<&CStr>) -> bool {
 
     let mut res = true;
     if let Some(content) = content {
-        res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
+        res = write_to_fd(fd.as_fd(), content.to_bytes());
     }
 
     // Preserve the errno from the write across the (rustix) close on drop.
@@ -371,7 +365,7 @@ pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> b
 
     let mut res = true;
     if let Some(content) = content {
-        res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
+        res = write_to_fd(fd.as_fd(), content.to_bytes());
     }
 
     let errsv = errno();
@@ -404,12 +398,11 @@ pub fn ensure_file(path: &Path, mode: libc::mode_t) -> bool {
 const BUFSIZE: usize = 8192;
 
 // Returns false and sets errno on error, ENOSPC on short write.
-pub fn copy_file_data(sfd: RawFd, dfd: RawFd) -> bool {
+pub fn copy_file_data(sfd: BorrowedFd<'_>, dfd: BorrowedFd<'_>) -> bool {
     let mut buffer = [0u8; BUFSIZE];
 
-    let src = unsafe { BorrowedFd::borrow_raw(sfd) };
     loop {
-        let bytes_read = match rustix::io::read(src, &mut buffer) {
+        let bytes_read = match rustix::io::read(sfd, &mut buffer) {
             Ok(n) => n,
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => {
@@ -458,7 +451,7 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> bool {
         }
     };
 
-    let res = copy_file_data(sfd.as_raw_fd(), dfd.as_raw_fd());
+    let res = copy_file_data(sfd.as_fd(), dfd.as_fd());
 
     let errsv = errno();
     drop(sfd);
@@ -469,13 +462,12 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> bool {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_data(fd: RawFd) -> Option<Vec<u8>> {
+pub fn load_file_data(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     let mut data: Vec<u8> = Vec::new();
     let mut data_read: libc::ssize_t = 0;
     let mut data_len: libc::ssize_t = 4080;
     data.resize(data_len as usize, 0);
 
-    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     loop {
         if data_len == data_read + 1 {
             if data_len > libc::ssize_t::MAX / 2 {
@@ -511,10 +503,9 @@ pub fn load_file_data(fd: RawFd) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_at(dfd: RawFd, path: &Path) -> Option<Vec<u8>> {
-    let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
+pub fn load_file_at(dfd: BorrowedFd<'_>, path: &Path) -> Option<Vec<u8>> {
     let fd = match retry_on_intr(|| {
-        rustix::fs::openat(dirfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
+        rustix::fs::openat(dfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
     }) {
         Ok(fd) => fd,
         Err(e) => {
@@ -523,7 +514,7 @@ pub fn load_file_at(dfd: RawFd, path: &Path) -> Option<Vec<u8>> {
         }
     };
 
-    let data = load_file_data(fd.as_raw_fd());
+    let data = load_file_data(fd.as_fd());
 
     let errsv = errno();
     drop(fd);
@@ -616,7 +607,7 @@ pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool
 
 // Send a ucred with current pid/uid/gid over a socket, read back with
 // read_pid_from_socket(); the kernel translates it between namespaces.
-pub fn send_pid_on_socket(sockfd: RawFd) {
+pub fn send_pid_on_socket(sockfd: BorrowedFd<'_>) {
     let buf = [0u8; 1];
     let iov = [IoSlice::new(&buf)];
 
@@ -629,14 +620,14 @@ pub fn send_pid_on_socket(sockfd: RawFd) {
     };
     cmsg_buf.push(SendAncillaryMessage::ScmCredentials(cred));
 
-    let sockfd = unsafe { BorrowedFd::borrow_raw(sockfd) };
     if let Err(e) = retry_on_intr(|| sendmsg(sockfd, &iov, &mut cmsg_buf, SendFlags::empty())) {
         set_errno_from(e);
         die_with_error("Can't send pid");
     }
 }
 
-pub fn create_pid_socketpair(sockets: &mut [RawFd; 2]) {
+// Both ends are returned owned: the caller closes each by dropping it.
+pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
     let (sock0, sock1) = match socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -650,27 +641,22 @@ pub fn create_pid_socketpair(sockets: &mut [RawFd; 2]) {
         }
     };
 
-    // Keep raw fds; ownership is intentionally leaked so the fds stay open for
-    // the caller, which closes them itself.
-    sockets[0] = sock0.into_raw_fd();
-    sockets[1] = sock1.into_raw_fd();
-
-    let sock0 = unsafe { BorrowedFd::borrow_raw(sockets[0]) };
-    if let Err(e) = rustix::net::sockopt::set_socket_passcred(sock0, true) {
+    if let Err(e) = rustix::net::sockopt::set_socket_passcred(sock0.as_fd(), true) {
         set_errno_from(e);
         die_with_error("Can't set SO_PASSCRED");
     }
+
+    (sock0, sock1)
 }
 
-pub fn read_pid_from_socket(sockfd: RawFd) -> libc::pid_t {
+pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     let mut recv_buf = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut recv_buf)];
 
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
     let mut cmsg_buf = RecvAncillaryBuffer::new(&mut space);
 
-    let fd = unsafe { BorrowedFd::borrow_raw(sockfd) };
-    if let Err(e) = retry_on_intr(|| recvmsg(fd, &mut iov, &mut cmsg_buf, RecvFlags::empty())) {
+    if let Err(e) = retry_on_intr(|| recvmsg(sockfd, &mut iov, &mut cmsg_buf, RecvFlags::empty())) {
         set_errno_from(e);
         die_with_error("Can't read pid from socket");
     }

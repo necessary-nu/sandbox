@@ -12,11 +12,10 @@ use utils::{
 
 use std::ffi::{c_char, c_int, c_short, c_void, CStr, CString};
 use std::mem;
-use std::os::fd::{IntoRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use rustix::fd::BorrowedFd;
 use rustix::fs::{mkdir, stat, statat, AtFlags, Mode};
 use rustix::io::Errno;
 use rustix::mount::{
@@ -79,7 +78,10 @@ fn unblock_sigchild() {
     }
 }
 
-// Closes all fd:s except 0,1,2 and the passed in array of extra fds
+// Closes all fd:s except 0,1,2 and the passed in array of extra fds. This is
+// the one place that inherently deals in descriptor *numbers*: it is handed
+// every fd of the process by fdwalk(), most of which nothing here owns, so it
+// stays on `RawFd`.
 /// # Safety
 ///
 /// Closes `fd`, which this process may not own; the caller must guarantee that
@@ -118,8 +120,13 @@ fn propagate_exit_status(status: c_int) -> i32 {
     255
 }
 
+// `fd` is one of the descriptors named on the command line (--info-fd,
+// --json-status-fd), which stay `RawFd`; it is only borrowed for the write.
 fn dump_info(fd: RawFd, output: &CStr, exit_on_error: bool) {
     let bytes = output.to_bytes();
+    // SAFETY: the caller keeps the descriptor open across the call and the
+    // borrow does not escape it.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
     if !write_to_fd(fd, bytes) && exit_on_error {
         die_with_error("Write to info_fd");
     }
@@ -192,8 +199,15 @@ unsafe fn monitor_child(
         j += 1;
     }
     assert!(j < dont_close.len());
+    // The walk closes descriptors *by number*, including ones `State` still
+    // owns here (the /proc handle, any --bind-fd / --file fds). Hand their
+    // numbers over to it first, so that dropping `State` later cannot close
+    // them a second time.
+    let proc_fd = st.release_owned_fds();
     let mut cb = |fd: RawFd| close_extra_fds(&dont_close, fd);
-    utils::fdwalk(st.proc_fd, &mut cb);
+    // SAFETY: `proc_fd` is the number just released; it is still open (this
+    // walk is what closes it) and the borrow does not escape the call.
+    utils::fdwalk(BorrowedFd::borrow_raw(proc_fd), &mut cb);
 
     libc::sigemptyset(&mut mask);
     libc::sigaddset(&mut mask, libc::SIGCHLD);
@@ -202,9 +216,12 @@ unsafe fn monitor_child(
     if signal_fd == -1 {
         die_with_error("Can't create signalfd");
     }
+    // SAFETY: signalfd() just handed us this descriptor, and it is created
+    // after the mass close above, so nothing else can be closing it by number.
+    let signal_fd = OwnedFd::from_raw_fd(signal_fd);
 
     let num_fds = if event_fd != -1 { 2 } else { 1 };
-    fds[0].fd = signal_fd;
+    fds[0].fd = signal_fd.as_raw_fd();
     fds[0].events = libc::POLLIN;
     if event_fd != -1 {
         fds[1].fd = event_fd;
@@ -236,7 +253,7 @@ unsafe fn monitor_child(
         // We need to read the signal_fd, or it will keep polling as read,
         // however we ignore the details as we get them from waitpid below.
         let s = libc::read(
-            signal_fd,
+            signal_fd.as_raw_fd(),
             &mut fdsi as *mut libc::signalfd_siginfo as *mut c_void,
             mem::size_of::<libc::signalfd_siginfo>(),
         );
@@ -281,6 +298,10 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
                 st.lock_files[k].path.display()
             ));
         }
+        // SAFETY: open() just handed us this descriptor, so we own it; the
+        // lock file below keeps it (and therefore the lock) until this
+        // function drops it.
+        let fd = OwnedFd::from_raw_fd(fd);
 
         let l = libc::flock {
             l_type: libc::F_RDLCK as c_short,
@@ -290,7 +311,7 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
             l_pid: 0,
         };
 
-        if tfr_int(|| libc::fcntl(fd, libc::F_SETLK, &l)) < 0 {
+        if tfr_int(|| libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &l)) < 0 {
             die_with_error(&format!(
                 "Unable to lock file {}",
                 st.lock_files[k].path.display()
@@ -298,7 +319,7 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
         }
 
         // Keep fd open to hang on to lock
-        st.lock_files[k].fd = fd;
+        st.lock_files[k].fd = Some(fd);
 
         k += 1;
     }
@@ -332,13 +353,10 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
         }
     }
 
-    // Close FDs.
+    // Close FDs (dropping each descriptor closes it).
     let mut k = 0;
     while k < st.lock_files.len() {
-        if st.lock_files[k].fd >= 0 {
-            libc::close(st.lock_files[k].fd);
-            st.lock_files[k].fd = -1;
-        }
+        st.lock_files[k].fd = None;
         k += 1;
     }
 
@@ -346,7 +364,7 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
 }
 
 fn read_overflowids(st: &mut State) {
-    let uid_data = load_file_at(libc::AT_FDCWD, Path::new("/proc/sys/kernel/overflowuid"));
+    let uid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowuid"));
     let uid_data = match uid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
@@ -359,7 +377,7 @@ fn read_overflowids(st: &mut State) {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
 
-    let gid_data = load_file_at(libc::AT_FDCWD, Path::new("/proc/sys/kernel/overflowgid"));
+    let gid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowgid"));
     let gid_data = match gid_data {
         Some(d) => d,
         None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
@@ -377,11 +395,15 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     // SAFETY: st.proc_fd is the process's own /proc handle and `dir_c` is a
     // NUL-terminated local.
     let dir_c = path_to_cstring(&dir);
-    let ns_fd = tfr_int(|| unsafe { libc::openat(st.proc_fd, dir_c.as_ptr(), libc::O_PATH) });
+    let ns_fd =
+        tfr_int(|| unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) });
 
     if ns_fd < 0 {
         die_with_error(&format!("open /proc/{}/ns failed", dir.display()));
     }
+    // SAFETY: openat() just handed us this descriptor, so we own it; it is
+    // closed by dropping it at the end of this function.
+    let ns_fd = unsafe { OwnedFd::from_raw_fd(ns_fd) };
 
     for idx in 0..st.ns_infos.len() {
         // if we don't unshare this ns, ignore it
@@ -390,12 +412,7 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         }
 
         let name = st.ns_infos[idx].name;
-        // SAFETY: ns_fd was opened above and stays open for the whole loop.
-        let stat_buf = statat(
-            unsafe { BorrowedFd::borrow_raw(ns_fd) },
-            name,
-            AtFlags::empty(),
-        );
+        let stat_buf = statat(ns_fd.as_fd(), name, AtFlags::empty());
 
         // if we can't get the information, ignore it
         let stat_buf = match stat_buf {
@@ -405,9 +422,6 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
 
         st.ns_infos[idx].id = stat_buf.st_ino;
     }
-
-    // SAFETY: ns_fd was opened above and is not used again.
-    unsafe { libc::close(ns_fd) };
 }
 
 fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
@@ -526,7 +540,7 @@ fn probe_unshare_user_try(st: &mut State) {
         // RHEL7 has a kernel module parameter that lets you enable user ns
         if stat(Path::new("/sys/module/user_namespace/parameters/enable")).is_ok() {
             let enable = load_file_at(
-                libc::AT_FDCWD,
+                rustix::fs::CWD,
                 Path::new("/sys/module/user_namespace/parameters/enable"),
             );
             if let Some(enable) = enable {
@@ -539,7 +553,7 @@ fn probe_unshare_user_try(st: &mut State) {
         // Check for max_user_namespaces
         if stat(Path::new("/proc/sys/user/max_user_namespaces")).is_ok() {
             let max_user_ns = load_file_at(
-                libc::AT_FDCWD,
+                rustix::fs::CWD,
                 Path::new("/proc/sys/user/max_user_namespaces"),
             );
             if let Some(max_user_ns) = max_user_ns {
@@ -597,14 +611,24 @@ fn validate_opts_and_defaults(st: &mut State, cmd: &[CString]) {
 fn open_proc_fd(st: &mut State) {
     // Keep an fd to /proc open for the pivot_root dance, etc.
     // SAFETY: the path is a NUL-terminated literal.
-    st.proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
-    if st.proc_fd == -1 {
+    let proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
+    if proc_fd == -1 {
         die_with_error("Can't open /proc");
     }
+    // SAFETY: open() just handed us this descriptor, so `State` owns it from
+    // here on; it is closed before the exec (or handed to the mass close in
+    // the monitor / pid 1 processes, see State::release_owned_fds()).
+    st.proc_fd = Some(unsafe { OwnedFd::from_raw_fd(proc_fd) });
 }
 
 /// The eventfd used to hand the sandbox's exit status back from `do_init`;
 /// -1 when we are not running our own init.
+///
+/// Deliberately a `RawFd`: it is created before the clone and then lives in
+/// both processes at once, where each side names it *by number* in its
+/// close_extra_fds() exemption list, and no side ever closes it (the monitor
+/// exits with it open; in the sandbox it is closed by O_CLOEXEC at the exec).
+/// There is no single owner for a `Drop` to belong to.
 fn create_event_fd(st: &State) -> RawFd {
     let mut event_fd: RawFd = -1;
 
@@ -665,7 +689,7 @@ fn build_clone_flags(st: &mut State) -> c_int {
 /// The eventfd the sandbox child blocks on until the parent has written the
 /// uid/gid maps, plus the pipe that reports whether pre-exec setup finished
 /// (left as `[-1, -1]` without --json-status-fd).
-fn create_sync_fds(st: &State) -> (RawFd, [RawFd; 2]) {
+fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
     let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
 
     // SAFETY: eventfd() takes no pointers.
@@ -673,8 +697,18 @@ fn create_sync_fds(st: &State) -> (RawFd, [RawFd; 2]) {
     if child_wait_fd == -1 {
         die_with_error("eventfd()");
     }
+    // SAFETY: eventfd() just handed us this descriptor. Each side of the clone
+    // below owns its own copy and closes it explicitly once the handshake is
+    // done, so it is safe to own here.
+    let child_wait_fd = unsafe { OwnedFd::from_raw_fd(child_wait_fd) };
 
-    // Track whether pre-exec setup finished if we're reporting process exit
+    // Track whether pre-exec setup finished if we're reporting process exit.
+    //
+    // Both ends stay raw. The write end has to survive all the way into
+    // execvp() (it is what tells the monitor that setup got that far), and the
+    // read end is closed either by report_child_exit_status() -- but only on
+    // the path where it read a byte -- or by the monitor's close-by-number
+    // walk. Neither lifetime is one an `OwnedFd` could express.
     if st.opt_json_status_fd != -1 {
         match rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) {
             Ok((r, w)) => {
@@ -708,18 +742,19 @@ fn join_userns_before_clone(st: &State) {
 
 /// The socketpair used to pass the real pid down through the intermediate pids
 /// created for --pidns; both ends are -1 without --pidns.
-fn prepare_intermediate_pids(st: &State) -> [RawFd; 2] {
-    let mut intermediate_pids_sockets: [RawFd; 2] = [-1, -1];
-
+fn prepare_intermediate_pids(st: &State) -> Option<(OwnedFd, OwnedFd)> {
     // Set up code to pass the real pid down through intermediate pids.
-    if st.opt_pidns_fd != -1 {
-        // Mark us as a subreaper, so we can get exit status from grandchildren.
-        // SAFETY: PR_SET_CHILD_SUBREAPER takes no pointers.
-        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
-        create_pid_socketpair(&mut intermediate_pids_sockets);
+    if st.opt_pidns_fd == -1 {
+        return None;
     }
 
-    intermediate_pids_sockets
+    // Mark us as a subreaper, so we can get exit status from grandchildren.
+    // SAFETY: PR_SET_CHILD_SUBREAPER takes no pointers.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+
+    // Both ends are created before the clone, so each side gets its own copy
+    // and closes it (by dropping it) as soon as the handshake is done.
+    Some(create_pid_socketpair())
 }
 
 /// The clone(2) that creates the sandbox process. Returns in both processes:
@@ -753,21 +788,19 @@ fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
 fn run_monitor_parent(
     st: &mut State,
     pid: libc::pid_t,
-    intermediate_pids_sockets: &[RawFd; 2],
-    child_wait_fd: RawFd,
+    intermediate_pids_sockets: Option<(OwnedFd, OwnedFd)>,
+    child_wait_fd: OwnedFd,
     event_fd: RawFd,
     setup_finished_pipe: &[RawFd; 2],
 ) -> i32 {
     let mut pid = pid;
 
-    if intermediate_pids_sockets[0] != -1 {
-        // SAFETY: this process owns both ends of the socketpair and uses
-        // neither after closing it.
-        unsafe {
-            libc::close(intermediate_pids_sockets[1]);
-            pid = read_pid_from_socket(intermediate_pids_sockets[0]);
-            libc::close(intermediate_pids_sockets[0]);
-        }
+    if let Some((sock0, sock1)) = intermediate_pids_sockets {
+        // This process owns its copy of both ends; dropping one closes it,
+        // in the same order as the C closes.
+        drop(sock1);
+        pid = read_pid_from_socket(sock0.as_fd());
+        drop(sock0);
     }
 
     // Discover namespace ids before we drop privileges
@@ -816,13 +849,18 @@ fn run_monitor_parent(
 
     // Let child run now that the uid maps are set up
     let val: u64 = 1;
-    // SAFETY: the eventfd write reads 8 bytes out of `val`; the fd is ours
-    // and is not used after the close.
+    // SAFETY: the eventfd write reads 8 bytes out of `val`.
     unsafe {
-        let _res =
-            tfr_int(|| libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int);
-        libc::close(child_wait_fd);
+        let _res = tfr_int(|| {
+            libc::write(
+                child_wait_fd.as_raw_fd(),
+                &val as *const u64 as *const c_void,
+                8,
+            ) as c_int
+        });
     }
+    // Closes it, before the mass close in monitor_child() runs.
+    drop(child_wait_fd);
 
     // SAFETY: this is the monitor process; the descriptors handed over are
     // ours and are not touched again (we return its status directly).
@@ -831,7 +869,7 @@ fn run_monitor_parent(
 
 /// --pidns: join the passed-in pid namespace and fork the intermediate children
 /// needed to actually land in it, then message the real pid to the monitor.
-fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: &[RawFd; 2]) {
+fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, OwnedFd)>) {
     if st.opt_pidns_fd != -1 {
         // SAFETY: opt_pidns_fd was handed to us by --pidns and stays open.
         let pidns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_pidns_fd) };
@@ -856,12 +894,13 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: &[RawFd; 2]) {
             fork_intermediate_child();
         }
 
-        // Message the actual pid to the monitor.
-        // SAFETY: both ends are ours and neither is used after its close.
-        unsafe {
-            libc::close(intermediate_pids_sockets[0]);
-            send_pid_on_socket(intermediate_pids_sockets[1]);
-            libc::close(intermediate_pids_sockets[1]);
+        // Message the actual pid to the monitor. This process owns its copy of
+        // both ends; dropping one closes it, in the same order as the C
+        // closes. (The pair exists exactly when --pidns was given.)
+        if let Some((sock0, sock1)) = intermediate_pids_sockets {
+            drop(sock0);
+            send_pid_on_socket(sock1.as_fd());
+            drop(sock1);
         }
     }
 }
@@ -869,7 +908,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: &[RawFd; 2]) {
 /// The sandbox side, straight after the clone: wait for the parent to init the
 /// uid/gid maps and drop caps, then drop to the user uid keeping the permitted
 /// caps, so that the rest of the setup runs as the user (e.g. fuse).
-fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: RawFd) {
+fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: OwnedFd) {
     // SAFETY: the sandbox side owns these copies of the descriptors and does
     // not use them again.
     unsafe {
@@ -884,12 +923,16 @@ fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: RawFd) {
 
     // Wait for the parent to init uid/gid maps and drop caps
     let mut wval: u64 = 0;
-    // SAFETY: the eventfd read lands in the 8 bytes of `wval`; the fd is ours
-    // and is not used after the close.
+    // SAFETY: the eventfd read lands in the 8 bytes of `wval`.
     unsafe {
-        let _res = libc::read(child_wait_fd, &mut wval as *mut u64 as *mut c_void, 8);
-        libc::close(child_wait_fd);
+        let _res = libc::read(
+            child_wait_fd.as_raw_fd(),
+            &mut wval as *mut u64 as *mut c_void,
+            8,
+        );
     }
+    // Closes it, as the C did right after the read.
+    drop(child_wait_fd);
 
     // At this point we can completely drop root uid, but retain the required
     // permitted caps. This allows full setup as the user uid (e.g. fuse).
@@ -1066,6 +1109,9 @@ fn pivot_into_newroot() {
         if oldrootfd < 0 {
             die_with_error("can't open /");
         }
+        // SAFETY: open() just handed us this descriptor, so we own it; it is
+        // closed by dropping it at the end of this block.
+        let oldrootfd = unsafe { OwnedFd::from_raw_fd(oldrootfd) };
         if let Err(e) = rustix::process::chdir(Path::new("/newroot")) {
             set_errno_from(e);
             die_with_error("chdir /newroot");
@@ -1076,8 +1122,7 @@ fn pivot_into_newroot() {
         if unsafe { pivot_root(Path::new("."), Path::new(".")) } != 0 {
             die_with_error("pivot_root(/newroot)");
         }
-        // SAFETY: oldrootfd was opened just above and is still open.
-        if let Err(e) = rustix::process::fchdir(unsafe { BorrowedFd::borrow_raw(oldrootfd) }) {
+        if let Err(e) = rustix::process::fchdir(oldrootfd.as_fd()) {
             set_errno_from(e);
             die_with_error("fchdir to oldroot");
         }
@@ -1089,8 +1134,6 @@ fn pivot_into_newroot() {
             set_errno_from(e);
             die_with_error("chdir /");
         }
-        // SAFETY: oldrootfd is ours and is not used again.
-        unsafe { libc::close(oldrootfd) };
     }
 }
 
@@ -1117,7 +1160,7 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
             // relative path is a NUL-terminated literal.
             let sysctl_fd = tfr_int(|| unsafe {
                 libc::openat(
-                    st.proc_fd,
+                    st.proc_fd().as_raw_fd(),
                     c"sys/user/max_user_namespaces".as_ptr(),
                     libc::O_WRONLY,
                 )
@@ -1126,12 +1169,14 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
             if sysctl_fd < 0 {
                 die_with_error("cannot open /proc/sys/user/max_user_namespaces");
             }
+            // SAFETY: openat() just handed us this descriptor, so we own it;
+            // it is closed by dropping it below.
+            let sysctl_fd = unsafe { OwnedFd::from_raw_fd(sysctl_fd) };
 
-            if !write_to_fd(sysctl_fd, b"1") {
+            if !write_to_fd(sysctl_fd.as_fd(), b"1") {
                 die_with_error("sysctl user.max_user_namespaces = 1");
             }
-            // SAFETY: sysctl_fd is ours and is not used again.
-            unsafe { libc::close(sysctl_fd) };
+            drop(sysctl_fd);
         }
 
         // SAFETY: this is the sandbox process, which does its remaining setup
@@ -1180,12 +1225,14 @@ fn wait_block_fd_and_load_seccomp(st: &mut State) {
 
     if st.opt_seccomp_fd != -1 {
         assert!(st.seccomp_programs.is_empty());
-        // takes ownership of fd
-        let mut fd = st.opt_seccomp_fd;
-        // SAFETY: --seccomp handed us this fd; it is consumed here and the
-        // -1 it leaves behind is stored back, so nothing else uses it.
-        unsafe { seccomp_program_new(st, &mut fd) };
-        st.opt_seccomp_fd = fd;
+        // seccomp_program_new() takes ownership of the fd: it reads it to EOF
+        // and closes it. The -1 goes back into `State` first, so the option
+        // field cannot name a descriptor we no longer have.
+        // SAFETY: --seccomp named this descriptor for us to consume, and
+        // nothing else in this process refers to it afterwards.
+        let fd = unsafe { OwnedFd::from_raw_fd(st.opt_seccomp_fd) };
+        st.opt_seccomp_fd = -1;
+        seccomp_program_new(st, fd);
     }
 }
 
@@ -1271,10 +1318,14 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
                 j += 1;
             }
             dont_close[j] = -1;
+            // As in monitor_child(): the walk closes descriptors by number,
+            // so release the ones `State` still owns before it runs.
+            let proc_fd = st.release_owned_fds();
             // SAFETY: this is the pid-1 process; every descriptor it closes
-            // is a copy it owns and does not use again.
+            // is a copy it owns and does not use again. `proc_fd` is the
+            // number just released, still open until the walk closes it.
             let mut cb = |fd: RawFd| unsafe { close_extra_fds(&dont_close, fd) };
-            utils::fdwalk(st.proc_fd, &mut cb);
+            utils::fdwalk(unsafe { BorrowedFd::borrow_raw(proc_fd) }, &mut cb);
 
             // SAFETY: we are pid 1 of the sandbox's pid namespace here, and
             // event_fd is ours (we return its result directly).
@@ -1287,14 +1338,15 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
 
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
 /// filters, and exec the command. Only returns if execvp() somehow does.
-fn exec_sandbox_command(st: &State, cmd: &[CString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
-    // SAFETY: both descriptors are ours and neither is used again.
-    unsafe {
-        if st.proc_fd != -1 {
-            libc::close(st.proc_fd);
-        }
+fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
+    // Dropping our /proc handle closes it.
+    st.proc_fd = None;
 
-        // If we are using --as-pid-1 leak the sync fd into the sandbox.
+    // If we are using --as-pid-1 leak the sync fd into the sandbox. Otherwise
+    // close it here: --sync-fd is a descriptor the caller passed by number, so
+    // it is not ours to own, only to close at exactly this point.
+    // SAFETY: the descriptor is not used again in this process.
+    unsafe {
         if !st.opt_as_pid_1 && st.opt_sync_fd != -1 {
             libc::close(st.opt_sync_fd);
         }
@@ -1316,7 +1368,10 @@ fn exec_sandbox_command(st: &State, cmd: &[CString], setup_finished_pipe: &[RawF
 
     if setup_finished_pipe[1] != -1 {
         let data: u8 = 0;
-        let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
+        // SAFETY: the write end is open until the exec replaces us; the borrow
+        // does not escape the call.
+        let fd = unsafe { BorrowedFd::borrow_raw(setup_finished_pipe[1]) };
+        let _res = write_to_fd(fd, std::slice::from_ref(&data));
     }
 
     // Hand the command to execve() as a NUL-terminated C argv, the way the C
@@ -1335,7 +1390,9 @@ fn exec_sandbox_command(st: &State, cmd: &[CString], setup_finished_pipe: &[RawF
         if setup_finished_pipe[1] != -1 {
             let saved_errno = errno();
             let data: u8 = 0;
-            let _res = write_to_fd(setup_finished_pipe[1], std::slice::from_ref(&data));
+            // SAFETY: as above; execvp() failed, so the fd is still open.
+            let fd = unsafe { BorrowedFd::borrow_raw(setup_finished_pipe[1]) };
+            let _res = write_to_fd(fd, std::slice::from_ref(&data));
             set_errno(saved_errno);
         }
         die_with_error(&format!("execvp {}", cmd[0].to_string_lossy()));
@@ -1389,7 +1446,7 @@ pub fn run(argv: &[CString]) -> i32 {
 
     join_userns_before_clone(st);
 
-    let intermediate_pids_sockets: [RawFd; 2] = prepare_intermediate_pids(st);
+    let intermediate_pids_sockets = prepare_intermediate_pids(st);
 
     let pid = clone_sandbox_process(st, clone_flags);
 
@@ -1401,14 +1458,14 @@ pub fn run(argv: &[CString]) -> i32 {
         return run_monitor_parent(
             st,
             pid,
-            &intermediate_pids_sockets,
+            intermediate_pids_sockets,
             child_wait_fd,
             event_fd,
             &setup_finished_pipe,
         );
     }
 
-    join_pidns_and_fork(st, &intermediate_pids_sockets);
+    join_pidns_and_fork(st, intermediate_pids_sockets);
 
     // Child, in sandbox, privileged in the parent or in the user namespace.
 

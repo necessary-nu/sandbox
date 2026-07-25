@@ -6,7 +6,7 @@ use crate::utils;
 use utils::{cstr_to_path, die, die_with_error, load_file_data, warn, BWRAP_LEVEL_PREFIX};
 
 use std::ffi::{c_int, c_ulong, CStr, CString};
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process;
@@ -416,6 +416,18 @@ fn parse_fd_arg(c: &CStr) -> RawFd {
     fd
 }
 
+// Take over a descriptor named by number on the command line, so that it is
+// closed when the option that consumes it is done with it (--bind-fd, --file,
+// --bind-data, --ro-bind-data, --add-seccomp-fd). The options whose fds have to
+// outlive us -- the ones the sandboxed process inherits across the exec, such
+// as --sync-fd, --info-fd or --block-fd -- keep their bare `RawFd` instead.
+fn take_fd_arg(fd: RawFd) -> OwnedFd {
+    // SAFETY: the caller passed this descriptor for the option to consume, and
+    // nothing else in this process refers to it afterwards. This mirrors the C
+    // code, which likewise closed it once the option was done with it.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
 // Expansion pre-pass: walk the raw argv left-to-right (arity-aware, mirroring
 // the C recursion) and splice in NUL-separated arguments read from any `--args
 // FD`, producing one flat token stream that is then handed to clap. This is the
@@ -468,8 +480,12 @@ fn expand_args(
                 die(&format!("Invalid fd: {}", argv[i + 1].to_string_lossy()));
             }
 
+            // The fd came from the command line and we take it over, exactly
+            // as the C code did: reading it to EOF and closing it.
+            let the_fd = take_fd_arg(the_fd);
+
             // st.opt_args_data owns the raw stream the arguments are cut from.
-            let data = load_file_data(the_fd);
+            let data = load_file_data(the_fd.as_fd());
             let data = match data {
                 Some(d) => d,
                 None => die_with_error("Can't read --args data"),
@@ -478,9 +494,7 @@ fn expand_args(
             // byte count without it.
             let data_len = data.len() - 1;
             st.opt_args_data = data;
-            // SAFETY: the fd came from the command line and we take it over,
-            // exactly as the C code did.
-            unsafe { libc::close(the_fd) };
+            drop(the_fd);
 
             // Cut the stream into NUL-separated arguments the way the C loop
             // did: a token runs to the next NUL, and a final unterminated
@@ -646,8 +660,11 @@ fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec
             } else {
                 setup_op_new(st, BindMount)
             };
+            // The op's source path names the descriptor by number, so the fd
+            // has to stay open until the bind is done; the op owns it until
+            // then.
             st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
-            st.ops[op].fd = src_fd;
+            st.ops[op].fd = Some(take_fd_arg(src_fd));
             st.ops[op].dest = Some(path(1));
         }
         "overlay-src" => {
@@ -739,7 +756,7 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
         "file" => {
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeFile);
-            st.ops[op].fd = file_fd;
+            st.ops[op].fd = Some(take_fd_arg(file_fd));
             st.ops[op].dest = Some(path(1));
 
             // We historically hard-coded the mode of a --file as 0666.
@@ -748,7 +765,7 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
         "bind-data" => {
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeBindFile);
-            st.ops[op].fd = file_fd;
+            st.ops[op].fd = Some(take_fd_arg(file_fd));
             st.ops[op].dest = Some(path(1));
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
@@ -757,7 +774,7 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
         "ro-bind-data" => {
             let file_fd = parse_fd_arg(&vals[0]);
             let op = setup_op_new(st, MakeRoBindFile);
-            st.ops[op].fd = file_fd;
+            st.ops[op].fd = Some(take_fd_arg(file_fd));
             st.ops[op].dest = Some(path(1));
 
             st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
@@ -868,10 +885,9 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             if st.opt_seccomp_fd != -1 {
                 die("--add-seccomp-fd cannot be combined with --seccomp");
             }
-            let mut the_fd = parse_fd_arg(&vals[0]);
-            // SAFETY: takes ownership of fd, which came from the command line
-            // and is not used here afterwards.
-            unsafe { seccomp_program_new(st, &mut the_fd) };
+            // seccomp_program_new() reads the fd to EOF and closes it.
+            let the_fd = take_fd_arg(parse_fd_arg(&vals[0]));
+            seccomp_program_new(st, the_fd);
         }
         "userns" => {
             if st.opt_userns_fd != -1 {

@@ -8,6 +8,7 @@ use utils::{die, die_with_error, path_to_cstring, write_file_at};
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
 use std::mem;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -283,13 +284,15 @@ pub(super) fn write_uid_gid_map(
         PathBuf::from(format!("{pid}"))
     };
 
-    // SAFETY: st.proc_fd is the process's own /proc handle and `dir_c` is a
-    // NUL-terminated local.
+    // SAFETY: st.proc_fd() is the process's own /proc handle and `dir_c` is a
+    // NUL-terminated local. The returned descriptor is taken over immediately,
+    // so it is closed on every path out of this function.
     let dir_c = path_to_cstring(&dir);
-    let dir_fd = unsafe { libc::openat(st.proc_fd, dir_c.as_ptr(), libc::O_PATH) };
+    let dir_fd = unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) };
     if dir_fd < 0 {
         die_with_error(&format!("open /proc/{} failed", dir.display()));
     }
+    let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
 
     let overflow_uid = st.overflow_uid;
     let overflow_gid = st.overflow_gid;
@@ -312,11 +315,11 @@ pub(super) fn write_uid_gid_map(
         CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
     };
 
-    if !write_file_at(dir_fd, Path::new("uid_map"), Some(&uid_map)) {
+    if !write_file_at(dir_fd.as_fd(), Path::new("uid_map"), Some(&uid_map)) {
         die_with_error("setting up uid map");
     }
 
-    if deny_groups && !write_file_at(dir_fd, Path::new("setgroups"), Some(c"deny\n")) {
+    if deny_groups && !write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(c"deny\n")) {
         // If /proc/[pid]/setgroups does not exist, assume we are running a linux
         // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
         if errno() != libc::ENOENT {
@@ -324,10 +327,7 @@ pub(super) fn write_uid_gid_map(
         }
     }
 
-    if !write_file_at(dir_fd, Path::new("gid_map"), Some(&gid_map)) {
+    if !write_file_at(dir_fd.as_fd(), Path::new("gid_map"), Some(&gid_map)) {
         die_with_error("setting up gid map");
     }
-
-    // SAFETY: dir_fd was opened just above and is not used again.
-    unsafe { libc::close(dir_fd) };
 }

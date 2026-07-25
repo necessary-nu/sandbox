@@ -5,21 +5,18 @@ use crate::utils;
 use utils::{die, die_with_error, load_file_data};
 
 use std::ffi::{c_ulong, c_ushort};
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::ptr;
 
 use super::errno;
 use super::state::{SeccompProgram, State};
 
-/// # Safety
-///
-/// Takes ownership of the raw file descriptor in `*fd`: it is read to EOF and
-/// closed, and `*fd` is set to -1. The caller must pass a descriptor it owns
-/// and must not use it afterwards.
-pub(super) unsafe fn seccomp_program_new(st: &mut State, fd: &mut RawFd) {
+// Takes the descriptor by value: it is read to EOF and then closed by dropping
+// it, so the caller cannot use it afterwards.
+pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
     // load_file_data returns the buffer with an added trailing NUL; the C `len`
     // out-param is the byte count without that terminator.
-    let data = load_file_data(*fd);
+    let data = load_file_data(fd.as_fd());
 
     let data = match data {
         Some(d) => d,
@@ -27,8 +24,7 @@ pub(super) unsafe fn seccomp_program_new(st: &mut State, fd: &mut RawFd) {
     };
     let len = data.len() - 1;
 
-    libc::close(*fd);
-    *fd = -1;
+    drop(fd);
 
     if len % 8 != 0 {
         die("Invalid seccomp data, must be multiple of 8");

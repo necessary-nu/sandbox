@@ -17,10 +17,20 @@
 // the remaining C `char *` values as owned `CString`s (they feed syscalls that
 // need NUL-terminated bytes), `NULL` becoming `None`.
 //
-// File descriptors are `RawFd`, counts and sizes `usize`, flag sets the
-// `bitflags` types, and exit codes `i32`. The `c_*` types survive only where a
-// value really crosses into libc: errno, wait(2) status words, the `#[repr(C)]`
-// capability/seccomp structs, and the `clone`/`prctl` flag words.
+// File descriptors are owned (`OwnedFd`, closed by `Drop`) wherever there is
+// one owner: our /proc handle, the fds a setup op takes over from the command
+// line, pid 1's lock files, and the descriptors opened and closed inside a
+// single function. A helper that only *uses* a descriptor borrows it
+// (`BorrowedFd<'_>`). `RawFd` is kept, deliberately, where a descriptor really
+// is a bare number: the fds named on the command line (they are inherited
+// across the exec, handed to the sandboxed process, or compared against the -1
+// "not given" sentinel), the close-by-number walk in `close_extra_fds` and its
+// exemption lists, and the descriptors that live in both processes after the
+// clone with no single owner (the exit-status eventfd, the setup-finished
+// pipe). Counts and sizes are `usize`, flag sets the `bitflags` types, and exit
+// codes `i32`. The `c_*` types survive only where a value really crosses into
+// libc: errno, wait(2) status words, the `#[repr(C)]` capability/seccomp
+// structs, and the `clone`/`prctl` flag words.
 //
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
 // of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a

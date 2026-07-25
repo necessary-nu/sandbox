@@ -8,17 +8,18 @@
 // into an owned `Vec<MountInfoLine>` (the buffer is allocated once and never
 // resized, so index handles reproduce the C pointer graph faithfully).
 //
-// File descriptors are `RawFd` and line/mount counts are `usize`; `c_int`
-// survives only for errno and `strerror`, and `c_ulong` for the `mount(2)` flag
-// words built from the `libc::MS_*` constants.
+// File descriptors are borrowed (`BorrowedFd<'_>`) where a caller only lends
+// one for the duration of a call and owned (`OwnedFd`) where this module opens
+// one itself; line/mount counts are `usize`, `c_int` survives only for errno
+// and `strerror`, and `c_ulong` for the `mount(2)` flag words built from the
+// `libc::MS_*` constants.
 
 use std::ffi::{c_int, c_ulong, CStr, CString};
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
 
-use rustix::fd::AsRawFd;
 use rustix::fs::{Mode, OFlags};
 use rustix::io::retry_on_intr;
 use rustix::mount::{mount, MountFlags};
@@ -419,7 +420,7 @@ fn extract_path(data: &[u8], start: usize) -> PathBuf {
     path_from_bytes(extract_bytes(data, start)).to_owned()
 }
 
-fn parse_mountinfo(proc_fd: RawFd, root_mount: &Path) -> MountTab {
+fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
     let mut mountinfo = match load_file_at(proc_fd, Path::new("self/mountinfo")) {
         Some(m) => m,
         None => die_with_error("Can't open /proc/self/mountinfo"),
@@ -580,7 +581,7 @@ fn parse_mountinfo(proc_fd: RawFd, root_mount: &Path) -> MountTab {
 }
 
 pub fn bind_mount(
-    proc_fd: RawFd,
+    proc_fd: BorrowedFd<'_>,
     src: Option<&Path>,
     dest: &Path,
     options: BindOptions,
@@ -639,8 +640,9 @@ pub fn bind_mount(
             return ErrorReopenDest;
         }
     };
-    // Keep the raw fd; the owned handle stays alive until the end of the
-    // function so /proc/self/fd/N remains valid for the readlink below.
+    // The descriptor's *number* names the /proc/self/fd/N path read below, so
+    // it is spelled out here; the owning handle stays alive until the end of
+    // the function, which keeps that path valid.
     let dest_fd = dest_fd_owned.as_raw_fd();
 
     // If we are in a case-insensitive filesystem, mountinfo might contain a

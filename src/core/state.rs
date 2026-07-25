@@ -3,7 +3,7 @@
 // setup ops (with their type and flag words), lock files, and seccomp programs.
 
 use std::ffi::{CStr, CString};
-use std::os::fd::RawFd;
+use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
 // ---------------------------------------------------------------------------
@@ -34,7 +34,9 @@ pub(super) struct State {
     pub(super) overflow_gid: libc::gid_t,
     pub(super) argv0: Option<PathBuf>,
     pub(super) host_tty_dev: Option<PathBuf>,
-    pub(super) proc_fd: RawFd,
+    // Our own handle on /proc, opened once before the clone and closed (by
+    // dropping it) right before the exec. `None` until it is opened.
+    pub(super) proc_fd: Option<OwnedFd>,
     pub(super) opt_exec_label: Option<CString>,
     pub(super) opt_file_label: Option<CString>,
     pub(super) opt_as_pid_1: bool,
@@ -56,6 +58,11 @@ pub(super) struct State {
     pub(super) opt_die_with_parent: bool,
     pub(super) opt_sandbox_uid: libc::uid_t,
     pub(super) opt_sandbox_gid: libc::gid_t,
+    // The descriptors named by number on the command line stay `RawFd`: they
+    // are not ours to close on a whim. Some of them have to survive to (and
+    // past) the exec, some are handed to the sandboxed process, all of them are
+    // compared against the -1 "not given" sentinel, and the fd *number* is part
+    // of the interface the caller asked for.
     pub(super) opt_sync_fd: RawFd,
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
@@ -98,7 +105,7 @@ impl State {
             overflow_gid: 0,
             argv0: None,
             host_tty_dev: None,
-            proc_fd: -1,
+            proc_fd: None,
             opt_exec_label: None,
             opt_file_label: None,
             opt_as_pid_1: false,
@@ -174,6 +181,42 @@ impl State {
         }
     }
 
+    // Our /proc handle, which every caller only borrows. It is opened before
+    // any of them runs (open_proc_fd), so a missing one is a bug here, not a
+    // runtime condition.
+    pub(super) fn proc_fd(&self) -> BorrowedFd<'_> {
+        match &self.proc_fd {
+            Some(fd) => fd.as_fd(),
+            None => unreachable!("proc_fd used before open_proc_fd()"),
+        }
+    }
+
+    // Release every descriptor `State` owns *without* closing it, returning the
+    // /proc fd's number.
+    //
+    // This is what a process about to close its descriptors *by number* (see
+    // close_extra_fds) has to do first: that walk closes fds this struct still
+    // owns, so dropping `State` afterwards would close them a second time — by
+    // then possibly hitting an unrelated descriptor that reused the number.
+    // Leaking the numbers here hands them to the walk, which is exactly what
+    // the C code did by only ever having the numbers in the first place.
+    pub(super) fn release_owned_fds(&mut self) -> RawFd {
+        for op in self.ops.iter_mut() {
+            if let Some(fd) = op.fd.take() {
+                let _ = fd.into_raw_fd();
+            }
+        }
+        for lock_file in self.lock_files.iter_mut() {
+            if let Some(fd) = lock_file.fd.take() {
+                let _ = fd.into_raw_fd();
+            }
+        }
+        match self.proc_fd.take() {
+            Some(fd) => fd.into_raw_fd(),
+            None => -1,
+        }
+    }
+
     // Whether the namespace in ns_infos[idx] should be recorded. `None` means
     // "always read it" (the C code left do_unshare NULL for the mnt namespace).
     pub(super) fn ns_do_unshare(&self, idx: usize) -> Option<bool> {
@@ -234,7 +277,10 @@ pub(super) struct SetupOp {
     // the requested hostname.
     pub(super) source: Option<PathBuf>,
     pub(super) dest: Option<PathBuf>,
-    pub(super) fd: RawFd,
+    // The fd given by --bind-fd / --file / --bind-data and friends: taken over
+    // from the command line, owned until the op that consumes it closes it (or
+    // close_ops_fd does, before the exec).
+    pub(super) fd: Option<OwnedFd>,
     pub(super) flags: SetupOpFlags,
     pub(super) perms: u32,
     pub(super) size: usize, // number of bytes, zero means unset/default
@@ -246,7 +292,7 @@ pub(super) fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
         kind,
         source: None,
         dest: None,
-        fd: -1,
+        fd: None,
         flags: SetupOpFlags::empty(),
         perms: 0,
         size: 0,
@@ -260,11 +306,13 @@ pub(super) fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
 // The C linked list becomes `State::lock_files`.
 pub(super) struct LockFile {
     pub(super) path: PathBuf,
-    pub(super) fd: RawFd,
+    // Held open by pid 1 for as long as the lock has to be held; `None` until
+    // do_init() opens it.
+    pub(super) fd: Option<OwnedFd>,
 }
 
 pub(super) fn lock_file_new(st: &mut State, path: PathBuf) {
-    st.lock_files.push(LockFile { path, fd: 0 });
+    st.lock_files.push(LockFile { path, fd: None });
 }
 
 // ---------------------------------------------------------------------------
