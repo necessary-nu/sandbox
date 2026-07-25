@@ -11,6 +11,14 @@ use std::ptr;
 
 use super::state::{SeccompProgram, State};
 
+/// Wire size of one classic-BPF instruction: `struct sock_filter` is
+/// `{ u16 code; u8 jt; u8 jf; u32 k; }`.
+const BPF_INSN_SIZE: usize = 8;
+
+const _: () = {
+    assert!(BPF_INSN_SIZE == std::mem::size_of::<libc::sock_filter>());
+};
+
 // Takes the descriptor by value: it is read to EOF and then closed by dropping
 // it, so the caller cannot use it afterwards.
 pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
@@ -22,20 +30,38 @@ pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
 
     drop(fd);
 
-    if !len.is_multiple_of(8) {
+    if !len.is_multiple_of(BPF_INSN_SIZE) {
         die("Invalid seccomp data, must be multiple of 8");
     }
+
+    // Decode the instructions rather than reinterpreting the byte buffer as
+    // `sock_filter`: `Vec<u8>` guarantees only 1-byte alignment, and
+    // `sock_filter` needs 4, so casting the pointer would rely on the
+    // allocator happening to over-align. Collecting into `Vec<sock_filter>`
+    // gets the alignment by construction, and spelling out the wire layout
+    // documents what the kernel is being handed.
+    let filters: Vec<libc::sock_filter> = data[..len]
+        .chunks_exact(BPF_INSN_SIZE)
+        .map(|insn| libc::sock_filter {
+            code: u16::from_ne_bytes([insn[0], insn[1]]),
+            jt: insn[2],
+            jf: insn[3],
+            k: u32::from_ne_bytes([insn[4], insn[5], insn[6], insn[7]]),
+        })
+        .collect();
 
     st.seccomp_programs.push(SeccompProgram {
         program: libc::sock_fprog {
             len: 0,
             filter: ptr::null_mut(),
         },
-        _data: data,
+        _data: filters,
     });
     let idx = st.seccomp_programs.len() - 1;
-    let filter = st.seccomp_programs[idx]._data.as_ptr() as *mut libc::sock_filter;
-    st.seccomp_programs[idx].program.len = (len / 8) as c_ushort;
+    let count = st.seccomp_programs[idx]._data.len();
+    let filter = st.seccomp_programs[idx]._data.as_mut_ptr();
+    st.seccomp_programs[idx].program.len =
+        c_ushort::try_from(count).unwrap_or_else(|_| die("seccomp program too long"));
     st.seccomp_programs[idx].program.filter = filter;
 }
 
@@ -50,8 +76,8 @@ pub(super) unsafe fn seccomp_programs_apply(st: &State) {
     for program in &st.seccomp_programs {
         if libc::prctl(
             libc::PR_SET_SECCOMP,
-            libc::SECCOMP_MODE_FILTER as c_ulong,
-            &program.program as *const libc::sock_fprog,
+            c_ulong::from(libc::SECCOMP_MODE_FILTER),
+            &raw const program.program,
         ) != 0
         {
             let err = io::Error::last_os_error();

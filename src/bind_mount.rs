@@ -59,7 +59,10 @@ pub enum BindMountResult {
     ErrorRemountSubmount,
 }
 
-use BindMountResult::*;
+use BindMountResult::{
+    ErrorFindDestMount, ErrorMount, ErrorReadlinkDestProcFd, ErrorRealpathDest, ErrorRemountDest,
+    ErrorRemountSubmount, ErrorReopenDest, Success,
+};
 
 /// A failed bind mount: the step that failed, plus the error it reported.
 pub struct BindMountError {
@@ -99,9 +102,9 @@ fn unescape_inline(escaped: &mut [u8], start: usize) -> usize {
         // truncated sequence; a sequence that would not fit is instead copied
         // through literally.
         if escaped[e] == b'\\' && e + 3 < end {
-            escaped[unescaped] = (((escaped[e + 1] as i32 - b'0' as i32) << 6)
-                | ((escaped[e + 2] as i32 - b'0' as i32) << 3)
-                | ((escaped[e + 3] as i32 - b'0' as i32) << 0))
+            escaped[unescaped] = (((i32::from(escaped[e + 1]) - i32::from(b'0')) << 6)
+                | ((i32::from(escaped[e + 2]) - i32::from(b'0')) << 3)
+                | ((i32::from(escaped[e + 3]) - i32::from(b'0')) << 0))
                 as u8;
             unescaped += 1;
             e += 4;
@@ -165,7 +168,7 @@ fn decode_mountoptions(options: &CStr) -> c_ulong {
             end_token += 1;
         }
 
-        for (flag, name) in flags_data.iter() {
+        for (flag, name) in &flags_data {
             if match_token(&options[token..end_token], name) {
                 flags |= *flag;
                 break;
@@ -274,7 +277,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
         let ds = i;
         let mut val: i64 = 0;
         while data[i].is_ascii_digit() {
-            val = val * 10 + (data[i] - b'0') as i64;
+            val = val * 10 + i64::from(data[i] - b'0');
             i += 1;
         }
         if i == ds {
@@ -287,7 +290,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize)
         let ds = i;
         let mut val: u64 = 0;
         while data[i].is_ascii_digit() {
-            val = val * 10 + (data[i] - b'0') as u64;
+            val = val * 10 + u64::from(data[i] - b'0');
             i += 1;
         }
         if i == ds {
@@ -720,8 +723,9 @@ pub fn bind_mount(
 }
 
 /// Return a string describing which step of the bind mount failed.
-/// If want_errno_p is non-None, *want_errno_p is used to indicate whether
+/// If `want_errno_p` is non-None, *`want_errno_p` is used to indicate whether
 /// it would make sense to also print the error that step reported.
+#[must_use]
 pub fn bind_mount_result_to_string(
     res: BindMountResult,
     failing_path: Option<&Path>,
@@ -730,9 +734,7 @@ pub fn bind_mount_result_to_string(
     let mut want_errno = true;
 
     // glibc's printf renders a NULL "%s" argument as "(null)".
-    let fp = failing_path
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(null)".to_string());
+    let fp = failing_path.map_or_else(|| "(null)".to_string(), |p| p.display().to_string());
 
     let string: CString = match res {
         ErrorMount => xstrdup(c"Unable to mount source on destination"),
@@ -964,11 +966,12 @@ mod tests {
 
         // want_errno_p is set true for variants whose errno is meaningful...
         let mut want = false;
-        bind_mount_result_to_string(ErrorMount, None, Some(&mut want));
+        // Called for the out-param; the rendered string is checked above.
+        let _ = bind_mount_result_to_string(ErrorMount, None, Some(&mut want));
         assert!(want);
         // ...and false for FIND_DEST_MOUNT, which sets EINVAL itself.
         let mut want = true;
-        bind_mount_result_to_string(ErrorFindDestMount, Some(&fp), Some(&mut want));
+        let _ = bind_mount_result_to_string(ErrorFindDestMount, Some(&fp), Some(&mut want));
         assert!(!want);
     }
 }

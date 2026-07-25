@@ -45,6 +45,7 @@ use rustix::net::{
 /// with none of the ` (os error N)` suffix that `io::Error`'s `Display` appends.
 /// This tool's diagnostics (which the test suite matches on) must read exactly
 /// "Invalid argument", not "Invalid argument (os error 22)".
+#[must_use]
 pub fn error_message(err: &io::Error) -> String {
     let text = err.to_string();
     // Only an OS error carries the suffix, and it is always the tail of the
@@ -108,7 +109,7 @@ pub fn die(message: &str) -> ! {
 }
 
 /// Reject a label the kernel would not accept, and reject any label at all on
-/// a system without SELinux — silently ignoring one would leave the caller
+/// a system without `SELinux` — silently ignoring one would leave the caller
 /// believing the sandbox was labelled when it was not.
 pub fn die_unless_label_valid(label: &CStr) {
     if !crate::selinux::is_enabled() {
@@ -140,6 +141,7 @@ pub fn fork_intermediate_child() {
     }
 }
 
+#[must_use]
 pub fn xstrdup(str: &CStr) -> CString {
     CString::from(str)
 }
@@ -152,6 +154,7 @@ pub fn xstrdup(str: &CStr) -> CString {
 // Going via `str`/`String` (or `to_string_lossy`) would corrupt a path that is
 // not valid UTF-8, so it is never done.
 
+#[must_use]
 pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
     str.to_bytes().starts_with(prefix.to_bytes())
 }
@@ -203,6 +206,7 @@ pub fn xunsetenv(name: &CStr) {
     env::remove_var(OsStr::from_bytes(name.to_bytes()));
 }
 
+#[must_use]
 pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
     if let Some(s1) = s1 {
@@ -214,6 +218,7 @@ pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
     CString::new(res).unwrap()
 }
 
+#[must_use]
 pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CString {
     let mut res: Vec<u8> = Vec::new();
     if let Some(s1) = s1 {
@@ -230,6 +235,7 @@ pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CS
 
 // C's varargs xasprintf: callers pre-format and pass the result; die_oom on an
 // embedded NUL (the C path can't produce one).
+#[must_use]
 pub fn xasprintf(formatted: &str) -> CString {
     match CString::new(formatted) {
         Ok(s) => s,
@@ -282,7 +288,7 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
 
             let fd = l as RawFd;
 
-            if fd as i64 != l {
+            if i64::from(fd) != l {
                 continue;
             }
 
@@ -528,13 +534,12 @@ pub fn mkdir_with_parents(
         let elem = path_from_bytes(&fn_[..p]);
         ensure_dir(elem, mode)?;
 
-        if !at_end {
-            p += 1;
-            while p < fn_.len() && fn_[p] == b'/' {
-                p += 1;
-            }
-        } else {
+        if at_end {
             break;
+        }
+        p += 1;
+        while p < fn_.len() && fn_[p] == b'/' {
+            p += 1;
         }
     }
 
@@ -561,6 +566,7 @@ pub fn send_pid_on_socket(sockfd: BorrowedFd<'_>) {
 }
 
 // Both ends are returned owned: the caller closes each by dropping it.
+#[must_use]
 pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
     let (sock0, sock1) = socketpair(
         AddressFamily::UNIX,
@@ -576,6 +582,7 @@ pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
     (sock0, sock1)
 }
 
+#[must_use]
 pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     let mut recv_buf = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut recv_buf)];
@@ -655,6 +662,7 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> libc:
 /// be prepared for all absolute paths to change meaning on return.
 ///
 /// Returns the raw syscall status: 0 on success, -1 with errno set on failure.
+#[must_use]
 pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
     // The raw syscall needs NUL-terminated bytes; both locals outlive the call.
     let new_root = path_to_cstring(new_root);
@@ -663,12 +671,13 @@ pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
 }
 
 /// Mount options with the file label applied, if one was requested.
+#[must_use]
 pub fn label_mount(opt: Option<&CStr>, mount_label: Option<&CStr>) -> Option<CString> {
     crate::selinux::mount_options_with_label(opt, mount_label)
 }
 
 /// Label files this process creates from here on. A no-op when no label was
-/// requested or SELinux is not enabled.
+/// requested or `SELinux` is not enabled.
 pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
     match file_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_fscreate_context(label),
@@ -677,7 +686,7 @@ pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
 }
 
 /// Set the context the sandboxed command will transition to on exec. A no-op
-/// when no label was requested or SELinux is not enabled.
+/// when no label was requested or `SELinux` is not enabled.
 pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
     match exec_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_exec_context(label),
@@ -686,6 +695,7 @@ pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
 }
 
 // Like error_message(), but specialized for a failed mount(2) call.
+#[must_use]
 pub fn mount_error_message(err: &io::Error) -> String {
     if err.raw_os_error() == Some(libc::ENOSPC) {
         // "No space left on device" misleads users into thinking there is

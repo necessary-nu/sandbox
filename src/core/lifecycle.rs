@@ -57,10 +57,10 @@ fn block_sigchild() {
     unsafe {
         let mut mask: libc::sigset_t = mem::zeroed();
 
-        libc::sigemptyset(&mut mask);
-        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigemptyset(&raw mut mask);
+        libc::sigaddset(&raw mut mask, libc::SIGCHLD);
 
-        if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
+        if libc::sigprocmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut()) == -1 {
             die_with_error("sigprocmask", io::Error::last_os_error());
         }
     }
@@ -76,10 +76,10 @@ fn unblock_sigchild() {
     unsafe {
         let mut mask: libc::sigset_t = mem::zeroed();
 
-        libc::sigemptyset(&mut mask);
-        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigemptyset(&raw mut mask);
+        libc::sigaddset(&raw mut mask, libc::SIGCHLD);
 
-        if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut()) == -1 {
+        if libc::sigprocmask(libc::SIG_UNBLOCK, &raw const mask, ptr::null_mut()) == -1 {
             die_with_error("sigprocmask", io::Error::last_os_error());
         }
     }
@@ -180,7 +180,7 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
 ///
 /// Must run in the monitor process, after the sandbox has been cloned off: it
 /// closes every descriptor that is not `event_fd`, `setup_finished_fd` or
-/// `st.opt_json_status_fd` (see close_extra_fds), then takes ownership of those
+/// `st.opt_json_status_fd` (see `close_extra_fds`), then takes ownership of those
 /// three. The caller must not use any of its descriptors afterwards.
 unsafe fn monitor_child(
     st: &mut State,
@@ -218,10 +218,10 @@ unsafe fn monitor_child(
     // walk is what closes it) and the borrow does not escape the call.
     utils::fdwalk(BorrowedFd::borrow_raw(proc_fd), &mut cb);
 
-    libc::sigemptyset(&mut mask);
-    libc::sigaddset(&mut mask, libc::SIGCHLD);
+    libc::sigemptyset(&raw mut mask);
+    libc::sigaddset(&raw mut mask, libc::SIGCHLD);
 
-    let signal_fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+    let signal_fd = libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
     if signal_fd == -1 {
         die_with_error("Can't create signalfd", io::Error::last_os_error());
     }
@@ -233,10 +233,10 @@ unsafe fn monitor_child(
     // here the descriptors are the elements of the slice that is polled. The
     // -1 "no eventfd" sentinel becomes `None`, as it is not a descriptor a
     // `BorrowedFd` may hold.
-    let event_fd_borrowed = if event_fd != -1 {
-        Some(BorrowedFd::borrow_raw(event_fd))
-    } else {
+    let event_fd_borrowed = if event_fd == -1 {
         None
+    } else {
+        Some(BorrowedFd::borrow_raw(event_fd))
     };
     let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(2);
     fds.push(PollFd::from_borrowed_fd(signal_fd.as_fd(), PollFlags::IN));
@@ -270,7 +270,7 @@ unsafe fn monitor_child(
                     return exitc;
                 }
                 Ok(_) => {}
-                Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+                Err(Errno::INTR | Errno::AGAIN) => {}
                 Err(e) => die_with_error("read eventfd", e),
             }
         }
@@ -282,7 +282,7 @@ unsafe fn monitor_child(
         let mut fdsi = [0u8; mem::size_of::<libc::signalfd_siginfo>()];
         match rustix::io::read(signal_fd.as_fd(), &mut fdsi) {
             Ok(_) => {}
-            Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+            Err(Errno::INTR | Errno::AGAIN) => {}
             Err(e) => die_with_error("read signalfd", e),
         }
 
@@ -441,7 +441,7 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
 }
 
 fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
-    for info in st.ns_infos.iter() {
+    for info in &st.ns_infos {
         let nsid = info.id;
 
         // if we don't have the information, we don't write it
@@ -462,8 +462,8 @@ fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
 }
 
 /// The first things `run` does, before anything can have observed us: answer
-/// `--version`, and reset SIGCHLD to SIG_DFL so that signalfd works in the
-/// monitor even if our parent had set SIGCHLD to SIG_IGN.
+/// `--version`, and reset SIGCHLD to `SIG_DFL` so that signalfd works in the
+/// monitor even if our parent had set SIGCHLD to `SIG_IGN`.
 fn early_init(argv: &[CString]) {
     // Handle --version early, before touching privileges.
     if argv.len() == 2 && argv[1].as_c_str() == c"--version" {
@@ -476,13 +476,13 @@ fn early_init(argv: &[CString]) {
     // call and the kernel does not retain it.
     unsafe {
         let mut sa: libc::sigaction = mem::zeroed();
-        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigemptyset(&raw mut sa.sa_mask);
         sa.sa_sigaction = libc::SIG_DFL;
-        libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
+        libc::sigaction(libc::SIGCHLD, &raw const sa, ptr::null_mut());
     }
 }
 
-/// Take the (optional) privileges we need, pin PR_SET_NO_NEW_PRIVS, and record
+/// Take the (optional) privileges we need, pin `PR_SET_NO_NEW_PRIVS`, and record
 /// who we are: real uid/gid, the overflow ids, argv[0], and the host tty.
 fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
     st.real_uid = rustix::process::getuid().as_raw();
@@ -643,8 +643,8 @@ fn open_proc_fd(st: &mut State) {
 ///
 /// Deliberately a `RawFd`: it is created before the clone and then lives in
 /// both processes at once, where each side names it *by number* in its
-/// close_extra_fds() exemption list, and no side ever closes it (the monitor
-/// exits with it open; in the sandbox it is closed by O_CLOEXEC at the exec).
+/// `close_extra_fds()` exemption list, and no side ever closes it (the monitor
+/// exits with it open; in the sandbox it is closed by `O_CLOEXEC` at the exec).
 /// There is no single owner for a `Drop` to belong to.
 fn create_event_fd(st: &State) -> RawFd {
     let mut event_fd: RawFd = -1;
@@ -963,7 +963,7 @@ fn write_child_uid_gid_map(st: &State) -> (libc::uid_t, libc::gid_t) {
 }
 
 /// Everything from taking the sandbox uid up to and including the first
-/// pivot_root: the tmpfs that becomes the new /, its newroot and oldroot
+/// `pivot_root`: the tmpfs that becomes the new /, its newroot and oldroot
 /// directories, and the --tmp-overlay upper/work dirs. Returns the umask we
 /// replaced and the cwd we inherited from the host.
 fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (Mode, Option<PathBuf>) {
@@ -1061,7 +1061,7 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (Mode, Option<PathBuf>)
     (old_umask, old_cwd)
 }
 
-/// The second pivot_root: detach the old root and make /newroot the real root.
+/// The second `pivot_root`: detach the old root and make /newroot the real root.
 fn pivot_into_newroot() {
     // The old root better be rprivate or we send unmount events to the parent.
     // This is a propagation change (MS_PRIVATE), for which the kernel ignores
@@ -1246,7 +1246,7 @@ fn restore_umask_and_enter_cwd(
 }
 
 /// Fork off the process that stays behind as pid 1 of the sandbox, to reap
-/// zombies and to own sync_fd / lock_files. Returns the sandbox's exit status
+/// zombies and to own `sync_fd` / `lock_files`. Returns the sandbox's exit status
 /// in that process, and `None` in the one that goes on to exec the command.
 fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
     if !st.opt_as_pid_1 && (st.opt_unshare_pid || !st.lock_files.is_empty() || st.opt_sync_fd != -1)
@@ -1295,7 +1295,7 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
 }
 
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
-/// filters, and exec the command. Only returns if execvp() somehow does.
+/// filters, and exec the command. Only returns if `execvp()` somehow does.
 fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
     // Dropping our /proc handle closes it.
     st.proc_fd = None;
@@ -1361,6 +1361,7 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
 
 /// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
 /// included, as a C `main()` would have received it.
+#[must_use]
 pub fn run(argv: &[CString]) -> i32 {
     let mut state = State::new();
     let st = &mut state;

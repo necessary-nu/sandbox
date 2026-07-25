@@ -68,7 +68,7 @@ fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
 ///
 /// Layout (for N blocked syscalls):
 ///   [0]         load arch
-///   [1]         if arch != x86_64 -> ALLOW
+///   [1]         if arch != `x86_64` -> ALLOW
 ///   [2]         load nr
 ///   [3..3+N]    for each blocked nr: if nr == X -> ERRNO
 ///   [3+N]       ALLOW

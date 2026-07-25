@@ -14,7 +14,11 @@ use std::sync::atomic::Ordering;
 
 use super::caps::{cap_from_name, cap_name_is_all, cap_to_mask_0, cap_to_mask_1};
 use super::seccomp::seccomp_program_new;
-use super::state::SetupOpType::*;
+use super::state::SetupOpType::{
+    BindMount, Chmod, DevBindMount, MakeBindFile, MakeDir, MakeFile, MakeRoBindFile, MakeSymlink,
+    MountDev, MountMqueue, MountProc, MountTmpfs, OverlayMount, OverlaySrc, RemountRoNoRecursive,
+    RoBindMount, RoOverlayMount, SetHostname, TmpOverlayMount,
+};
 use super::state::{lock_file_new, setup_op_new, SetupOpFlags, State};
 use super::{EXIT_SUCCESS, MAX_TMPFS_BYTES, PACKAGE_STRING};
 
@@ -254,7 +258,7 @@ pub(super) fn c_strtoul(bytes: &[u8], base: u32) -> (u64, usize, bool) {
 /// The C assigned strtol's `long` straight into an `int` and then tested the
 /// result for negativity, so a value at or above 2^32 wrapped past the test:
 /// `--uid 4294967296` became uid 0 rather than being rejected. Range-checking
-/// before the cast keeps the accepted set the same (0..=i32::MAX) while
+/// before the cast keeps the accepted set the same (`0..=i32::MAX`) while
 /// refusing what used to wrap.
 fn narrow_to_i32(v: i64) -> Option<i32> {
     if (0..=i64::from(i32::MAX)).contains(&v) {
@@ -1062,7 +1066,7 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
             }
             let idxs: Vec<usize> = m
                 .indices_of(o.name)
-                .map(|i| i.collect())
+                .map(std::iter::Iterator::collect)
                 .unwrap_or_default();
             for &ix in &idxs {
                 events.push(OptEvent {
@@ -1080,7 +1084,7 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
                 .collect();
             let idxs: Vec<usize> = m
                 .indices_of(o.name)
-                .map(|i| i.collect())
+                .map(std::iter::Iterator::collect)
                 .unwrap_or_default();
             let a = o.arity as usize;
             for (k, chunk) in vals.chunks(a).enumerate() {

@@ -148,7 +148,7 @@ pub(super) fn drop_all_caps(st: &State, keep_requested_caps: bool) {
 
     // SAFETY: capset() only reads the header and the two-element data array,
     // both of which are locals of the layout the kernel expects (version 3).
-    if unsafe { capset(&hdr, data.as_ptr()) } < 0 {
+    if unsafe { capset(&raw const hdr, data.as_ptr()) } < 0 {
         let err = io::Error::last_os_error();
         // We still try to drop privileges for the init process unconditionally.
         // Since due to the systemd seccomp filter that will fail, ignore it.
@@ -168,7 +168,7 @@ fn has_caps() -> bool {
 
     // SAFETY: capget() fills in the two-element data array we pass, which has
     // exactly the layout version 3 of the interface expects.
-    if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
+    if unsafe { capget(&raw mut hdr, data.as_mut_ptr()) } < 0 {
         die_with_error("capget failed", io::Error::last_os_error());
     }
 
@@ -204,7 +204,7 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
             };
             if res == -1 {
                 let err = io::Error::last_os_error();
-                if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
                     die_with_error(&format!("Adding ambient capability {cap}"), err);
                 }
             }
@@ -215,7 +215,7 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
             let res = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
             if res == -1 {
                 let err = io::Error::last_os_error();
-                if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EPERM)) {
                     die_with_error(&format!("Dropping capability {cap} from bounds"), err);
                 }
             }
@@ -226,11 +226,11 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
 }
 
 pub(super) fn drop_cap_bounding_set(st: &State, drop_all: bool) {
-    if !drop_all {
-        prctl_caps(&st.requested_caps, true, false);
-    } else {
+    if drop_all {
         let no_caps: [u32; 2] = [0, 0];
         prctl_caps(&no_caps, true, false);
+    } else {
+        prctl_caps(&st.requested_caps, true, false);
     }
 }
 
@@ -259,7 +259,7 @@ pub(super) fn acquire_privs(st: &mut State) {
         let mut data: [CapUserData; 2] = [CapUserData::default(); 2];
 
         // SAFETY: as in has_caps().
-        if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
+        if unsafe { capget(&raw mut hdr, data.as_mut_ptr()) } < 0 {
             die_with_error("capget (for uid == 0) failed", io::Error::last_os_error());
         }
 
@@ -423,7 +423,7 @@ mod tests {
         assert!(!cap_name_is_all(&cs("cap_chown")));
     }
 
-    /// Bit 21 (cap_sys_admin) belongs in word 0; bit 39 (cap_bpf) in word 1.
+    /// Bit 21 (`cap_sys_admin`) belongs in word 0; bit 39 (`cap_bpf`) in word 1.
     #[test]
     fn cap_masks_pick_the_right_word() {
         assert_eq!(cap_to_mask_0(21), 1 << 21);

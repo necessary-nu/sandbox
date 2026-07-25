@@ -201,12 +201,12 @@ impl State {
     // Leaking the numbers here hands them to the walk, which is exactly what
     // the C code did by only ever having the numbers in the first place.
     pub(super) fn release_owned_fds(&mut self) -> RawFd {
-        for op in self.ops.iter_mut() {
+        for op in &mut self.ops {
             if let Some(fd) = op.fd.take() {
                 let _ = fd.into_raw_fd();
             }
         }
-        for lock_file in self.lock_files.iter_mut() {
+        for lock_file in &mut self.lock_files {
             if let Some(fd) = lock_file.fd.take() {
                 let _ = fd.into_raw_fd();
             }
@@ -322,8 +322,9 @@ pub(super) fn lock_file_new(st: &mut State, path: PathBuf) {
 #[repr(C)]
 pub(super) struct SeccompProgram {
     pub(super) program: libc::sock_fprog,
-    // Owns the BPF buffer that program.filter points into (C leaks it via
-    // steal_pointer; here it lives as long as the node). The buffer's heap
-    // allocation is stable even when the outer Vec reallocates.
-    pub(super) _data: Vec<u8>,
+    // Owns the instructions that program.filter points into; the heap
+    // allocation is stable even when the outer Vec reallocates. Held as
+    // `sock_filter` rather than bytes so the pointer handed to the kernel is
+    // correctly aligned without a cast.
+    pub(super) _data: Vec<libc::sock_filter>,
 }

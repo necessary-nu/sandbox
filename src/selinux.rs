@@ -20,11 +20,12 @@ use std::path::Path;
 /// `/sys/fs` and every current distribution uses it.
 const SELINUX_FS: &str = "/sys/fs/selinux";
 
-/// Whether SELinux is enabled, i.e. whether selinuxfs is mounted.
+/// Whether `SELinux` is enabled, i.e. whether selinuxfs is mounted.
 ///
 /// `enforce` is present whenever the filesystem is mounted, in permissive as
-/// well as enforcing mode — this reports that SELinux is *present*, not that it
+/// well as enforcing mode — this reports that `SELinux` is *present*, not that it
 /// is enforcing.
+#[must_use]
 pub fn is_enabled() -> bool {
     enabled_under(Path::new(SELINUX_FS))
 }
@@ -33,7 +34,7 @@ fn enabled_under(fs: &Path) -> bool {
     fs.join("enforce").exists()
 }
 
-/// Whether `context` is a valid SELinux context, per the kernel.
+/// Whether `context` is a valid `SELinux` context, per the kernel.
 ///
 /// Writing to `/sys/fs/selinux/context` is the kernel's context-validation
 /// entry point: it accepts the write only for a well-formed context that the
@@ -72,7 +73,8 @@ fn write_attr(path: &Path, context: &CStr) -> io::Result<()> {
 /// Add `context="LABEL"` to a mount option string.
 ///
 /// This one never needed libselinux — it is only string assembly, and the
-/// kernel parses the result — so it works whether or not SELinux is enabled.
+/// kernel parses the result — so it works whether or not `SELinux` is enabled.
+#[must_use]
 pub fn mount_options_with_label(
     opt: Option<&CStr>,
     mount_label: Option<&CStr>,
@@ -106,7 +108,7 @@ mod tests {
     }
 
     /// The mount-option assembly is pure string work and is the same on every
-    /// system, so it is checked directly rather than only where SELinux runs.
+    /// system, so it is checked directly rather than only where `SELinux` runs.
     #[test]
     fn mount_options_label_assembly() {
         let label = cs("system_u:object_r:container_file_t:s0");
@@ -130,7 +132,7 @@ mod tests {
         assert!(mount_options_with_label(None, None).is_none());
     }
 
-    /// `is_enabled` must not panic or block on a system without SELinux; it
+    /// `is_enabled` must not panic or block on a system without `SELinux`; it
     /// simply reports false when selinuxfs is not mounted.
     #[test]
     fn is_enabled_is_a_pure_probe() {
@@ -138,7 +140,7 @@ mod tests {
         assert_eq!(enabled, Path::new(SELINUX_FS).join("enforce").exists());
     }
 
-    /// Setting a context on a system without SELinux fails with an error rather
+    /// Setting a context on a system without `SELinux` fails with an error rather
     /// than succeeding silently — the attribute files do not exist.
     #[test]
     fn setting_a_context_without_selinux_errors() {
@@ -151,7 +153,7 @@ mod tests {
     }
 
     /// The enabled-probe keys off `enforce`, which selinuxfs always exposes.
-    /// Checked against a directory we control, since this host has no SELinux.
+    /// Checked against a directory we control, since this host has no `SELinux`.
     #[test]
     fn enabled_probe_keys_off_enforce() {
         let dir = std::env::temp_dir().join(format!("sb-selinux-probe-{}", std::process::id()));

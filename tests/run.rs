@@ -147,12 +147,11 @@ fn scratch_dir(tag: &str) -> PathBuf {
 /// would not be bound into the sandbox at all.
 fn tool(name: &str) -> String {
     let found = std::env::var_os("PATH")
-        .map(|paths| {
+        .and_then(|paths| {
             std::env::split_paths(&paths)
                 .map(|d| d.join(name))
                 .find(|c| c.is_file())
         })
-        .unwrap_or(None)
         .unwrap_or_else(|| panic!("required test tool {name:?} not found on PATH"));
     let resolved = std::fs::canonicalize(&found)
         .unwrap_or_else(|e| panic!("canonicalize {}: {e}", found.display()));

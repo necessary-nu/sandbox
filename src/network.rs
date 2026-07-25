@@ -396,7 +396,9 @@ mod tests {
     static SEQ_LOCK: Mutex<()> = Mutex::new(());
 
     fn lock_seq() -> std::sync::MutexGuard<'static, ()> {
-        SEQ_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        SEQ_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[test]

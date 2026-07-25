@@ -172,7 +172,7 @@ fn read_child_pid(info_r: OwnedFd) -> String {
             let digits: String = rest
                 .chars()
                 .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
+                .take_while(char::is_ascii_digit)
                 .collect();
             assert!(!digits.is_empty(), "no digits after child-pid in {line:?}");
             return digits;

@@ -20,7 +20,11 @@ use rustix::fs::{
 };
 use rustix::mount::{mount, MountFlags};
 
-use super::state::SetupOpType::*;
+use super::state::SetupOpType::{
+    BindMount, Chmod, DevBindMount, MakeBindFile, MakeDir, MakeFile, MakeRoBindFile, MakeSymlink,
+    MountDev, MountMqueue, MountProc, MountTmpfs, OverlayMount, OverlaySrc, RemountRoNoRecursive,
+    RoBindMount, RoOverlayMount, SetHostname, TmpOverlayMount,
+};
 use super::state::{SetupOpFlags, SetupOpType, State};
 use super::MAX_TMPFS_BYTES;
 
@@ -194,8 +198,7 @@ fn setup_op_overlay(
         sb_append(
             &mut sb,
             format!(
-                "upperdir=/tmp-overlay-upper-{0},workdir=/tmp-overlay-work-{0},",
-                tmp_overlay_idx
+                "upperdir=/tmp-overlay-upper-{tmp_overlay_idx},workdir=/tmp-overlay-work-{tmp_overlay_idx},"
             )
             .as_bytes(),
         );
@@ -483,7 +486,7 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
 
     // SAFETY: mkstemp() rewrites the trailing XXXXXX of the local
     // NUL-terminated template in place.
-    let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char) };
+    let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr().cast::<c_char>()) };
     if dest_fd == -1 {
         die_with_error(
             &format!("Can't create tmpfile for {}", op_dest.display()),
@@ -722,7 +725,7 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
             ),
 
             MakeFile => {
-                setup_op_make_file(st, i, op_dest.as_deref().unwrap(), dest.as_deref().unwrap())
+                setup_op_make_file(st, i, op_dest.as_deref().unwrap(), dest.as_deref().unwrap());
             }
 
             MakeBindFile | MakeRoBindFile => setup_op_make_bind_file(

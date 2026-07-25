@@ -8,21 +8,25 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// Interpret raw bytes as a path.
+#[must_use]
 pub fn path_from_bytes(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
 
 /// Take ownership of raw bytes as a path.
+#[must_use]
 pub fn path_from_vec(bytes: Vec<u8>) -> PathBuf {
     PathBuf::from(OsString::from_vec(bytes))
 }
 
 /// The raw bytes of a path.
+#[must_use]
 pub fn path_bytes(path: &Path) -> &[u8] {
     path.as_os_str().as_bytes()
 }
 
 /// Interpret a C string as a path.
+#[must_use]
 pub fn cstr_to_path(str: &CStr) -> &Path {
     path_from_bytes(str.to_bytes())
 }
@@ -31,6 +35,7 @@ pub fn cstr_to_path(str: &CStr) -> &Path {
 /// `*const c_char`. Paths reach us from argv, from `CStr`s and from readlink,
 /// none of which can carry an interior NUL, so this reproduces the
 /// `CString::new (…).unwrap ()` such a value used to be built with.
+#[must_use]
 pub fn path_to_cstring(path: &Path) -> CString {
     CString::new(path_bytes(path)).expect("path contains an interior NUL")
 }
@@ -39,6 +44,7 @@ pub fn path_to_cstring(path: &Path) -> CString {
 /// `strconcat()`, and the exact byte string it produced (doubled separators
 /// included) reaches both the kernel and the diagnostics, so it is reproduced
 /// verbatim rather than through `Path::join()`.
+#[must_use]
 pub fn path_append(base: &Path, suffix: &[u8]) -> PathBuf {
     let mut bytes = path_bytes(base).to_vec();
     bytes.extend_from_slice(suffix);
@@ -46,6 +52,7 @@ pub fn path_append(base: &Path, suffix: &[u8]) -> PathBuf {
 }
 
 /// `base` + "/" + `name`, i.e. C's `strconcat3 (base, "/", name)`.
+#[must_use]
 pub fn path_child(base: &Path, name: &[u8]) -> PathBuf {
     let mut bytes = path_bytes(base).to_vec();
     bytes.push(b'/');
@@ -58,6 +65,7 @@ pub fn path_child(base: &Path, name: &[u8]) -> PathBuf {
 // the path elements, and secondly, if a prefix is matched that has to be an
 // entire path element. For instance /a/prefix matches /a/prefix/foo/bar, but
 // not /a/prefixfoo/bar.
+#[must_use]
 pub fn has_path_prefix(str: &Path, prefix: &Path) -> bool {
     let str = path_bytes(str);
     let prefix = path_bytes(prefix);
@@ -107,6 +115,7 @@ pub fn has_path_prefix(str: &Path, prefix: &Path) -> bool {
     }
 }
 
+#[must_use]
 pub fn path_equal(path1: &Path, path2: &Path) -> bool {
     let path1 = path_bytes(path1);
     let path2 = path_bytes(path2);
@@ -169,10 +178,12 @@ fn get_rooted_path(prefix: &[u8], path: &Path) -> PathBuf {
     path_from_vec(res)
 }
 
+#[must_use]
 pub fn get_oldroot_path(path: &Path) -> PathBuf {
     get_rooted_path(b"/oldroot/", path)
 }
 
+#[must_use]
 pub fn get_newroot_path(path: &Path) -> PathBuf {
     get_rooted_path(b"/newroot/", path)
 }
