@@ -65,11 +65,12 @@ pub fn path_child(base: &Path, name: &[u8]) -> PathBuf {
     path_from_vec(bytes)
 }
 
-// Compares if str has a specific path prefix. This differs from a regular
-// prefix in two ways. First of all there may be multiple slashes separating
-// the path elements, and secondly, if a prefix is matched that has to be an
-// entire path element. For instance /a/prefix matches /a/prefix/foo/bar, but
-// not /a/prefixfoo/bar.
+/// Whether `str` lies under `prefix`, comparing path elements rather than
+/// bytes.
+///
+/// This differs from a plain byte prefix in two ways: runs of slashes between
+/// elements are equivalent, and a match has to cover whole elements. So
+/// `/a/prefix` matches `/a/prefix/foo/bar` but not `/a/prefixfoo/bar`.
 #[must_use]
 pub fn has_path_prefix(str: &Path, prefix: &Path) -> bool {
     let str = path_bytes(str);
@@ -120,6 +121,11 @@ pub fn has_path_prefix(str: &Path, prefix: &Path) -> bool {
     }
 }
 
+/// Whether two paths name the same location, treating runs of slashes and a
+/// trailing slash as insignificant.
+///
+/// Purely lexical: neither path is resolved, so symlinks and `..` are not
+/// followed.
 #[must_use]
 pub fn path_equal(path1: &Path, path2: &Path) -> bool {
     let path1 = path_bytes(path1);
@@ -183,11 +189,18 @@ fn get_rooted_path(prefix: &[u8], path: &Path) -> PathBuf {
     path_from_vec(res)
 }
 
+/// Rewrite an absolute path to name the same file under `/oldroot`.
+///
+/// Between the two `pivot_root(2)` dances the host's filesystem is reachable
+/// there, which is how setup steps reach a source path once the new root is in
+/// place.
 #[must_use]
 pub fn get_oldroot_path(path: &Path) -> PathBuf {
     get_rooted_path(b"/oldroot/", path)
 }
 
+/// Rewrite an absolute path to name the same file under `/newroot`, i.e. the
+/// path as it will look to the sandboxed process once setup finishes.
 #[must_use]
 pub fn get_newroot_path(path: &Path) -> PathBuf {
     get_rooted_path(b"/newroot/", path)

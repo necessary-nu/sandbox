@@ -1,21 +1,20 @@
-// Integration tests for seccomp support, ported from
-// tests/test-seccomp.py.
-//
-// The Python original uses the `seccomp` (libseccomp) Python bindings to build
-// BPF programs, exports them to a temporary file, and passes the file
-// descriptor to `sandbox` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
-// runs the `try-syscall` helper inside the sandbox and asserts that each
-// syscall is either blocked (fails with a specific errno) or allowed (runs and
-// fails with its "natural" errno such as EFAULT/EBADF).
-//
-// We have no libseccomp dependency here, so instead we assemble the classic
-// BPF (`sock_filter`) programs by hand. This matches exactly what sandbox
-// consumes: sandbox reads the raw `struct sock_filter[]` bytes from the fd and
-// hands them to `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` verbatim
-// (see `seccomp_program_new` / `seccomp_programs_apply` in src/main.rs).
-//
-// These tests are only meaningful on x86_64 (the syscall numbers and audit
-// arch are hard-coded); on other architectures they are skipped.
+//! Integration tests for seccomp support, ported from `tests/test-seccomp.py`.
+//!
+//! The Python original uses the `seccomp` (libseccomp) Python bindings to build
+//! BPF programs, exports them to a temporary file, and passes the file
+//! descriptor to `sandbox` via `--seccomp FD` / `--add-seccomp-fd FD`. It then
+//! runs the `try_syscall` helper inside the sandbox and asserts that each
+//! syscall is either blocked (fails with a specific errno) or allowed (runs and
+//! fails with its "natural" errno such as `EFAULT`/`EBADF`).
+//!
+//! There is no libseccomp dependency here, so the classic BPF (`sock_filter`)
+//! programs are assembled by hand instead. That is exactly what sandbox
+//! consumes: it reads the raw `struct sock_filter[]` from the fd and hands it
+//! to `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` verbatim -- see
+//! `seccomp_program_new` / `seccomp_programs_apply` in `src/core/seccomp.rs`.
+//!
+//! These tests are only meaningful on `x86_64` (the syscall numbers and audit
+//! arch are hard-coded); on other architectures they are skipped.
 
 #![cfg(target_arch = "x86_64")]
 

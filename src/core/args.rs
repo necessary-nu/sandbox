@@ -3,7 +3,7 @@
 // pre-pass and the in-order replay of matched options into `State`.
 
 use crate::utils;
-use utils::{cstr_to_path, die, die_with_error, load_file_data, warn, BWRAP_LEVEL_PREFIX};
+use utils::{cstr_to_path, die, die_with_error, load_file_data, warn, LOG_LEVEL_PREFIX};
 
 use std::ffi::{c_ulong, CStr, CString};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
@@ -115,13 +115,6 @@ pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
 pub(super) fn print_version_and_exit() -> ! {
     println!("{PACKAGE_STRING}");
     process::exit(0);
-}
-
-// Kept as a faithful port of the C helper; the clap front end applies the same
-// test by option name (see apply_matches), so nothing calls this.
-#[allow(dead_code)]
-fn is_modifier_option(option: &CStr) -> bool {
-    option == c"--perms" || option == c"--size"
 }
 
 fn warn_only_last_option(name: &str) {
@@ -602,7 +595,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
 fn try_flag_opt(st: &mut State, name: &str) -> bool {
     match name {
         "level-prefix" => {
-            BWRAP_LEVEL_PREFIX.store(true, Ordering::Relaxed);
+            LOG_LEVEL_PREFIX.store(true, Ordering::Relaxed);
         }
         "unshare-all" => {
             // Keep in order with the older (legacy) --unshare arguments; use the

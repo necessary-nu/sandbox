@@ -1,8 +1,10 @@
-// Try one or more system calls that might have been blocked by a seccomp
-// filter, and report the last value of errno seen. In general we pass a bad fd
-// or pointer to each syscall that will accept one, so that it will fail with
-// EBADF or EFAULT without side-effects. This helper is used for regression
-// tests; it is a literal, bug-for-bug port of tests/try-syscall.c.
+//! Try one or more system calls that might have been blocked by a seccomp
+//! filter, and report the last value of errno seen.
+//!
+//! Each syscall that will take one is passed a bad fd or pointer, so it fails
+//! with `EBADF` or `EFAULT` without side effects -- what the test wants to know
+//! is whether the filter rejected the call before it got that far. Used only by
+//! the seccomp regression tests.
 
 use std::ffi::{c_char, c_int, CStr};
 use std::process;
@@ -31,7 +33,7 @@ fn strerror(errsv: c_int) -> String {
     }
 }
 
-/// Mirror C's perror(3): print "<s>: <strerror(errno)>" to stderr.
+/// Mirror C's `perror(3)`: print `` <s>: <strerror(errno)> `` to stderr.
 fn perror(s: &str) {
     eprintln!("{}: {}", s, strerror(errno()));
 }

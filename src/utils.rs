@@ -65,11 +65,16 @@ pub use crate::path::{
     path_child, path_equal, path_from_bytes, path_from_vec, path_to_cstring,
 };
 
-pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
+/// Whether diagnostics carry a syslog level prefix, e.g. `<3>` for an error.
+///
+/// Set once by `--level-prefix`, before anything is logged, and read by every
+/// fatal path in the crate; the journal and other log readers use the prefix to
+/// classify a line's severity.
+pub static LOG_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 
 fn log_message(severity: i32, message: &str, detail: Option<&str>) {
     let mut line = String::new();
-    if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
+    if LOG_LEVEL_PREFIX.load(Ordering::Relaxed) {
         line.push('<');
         line.push_str(&severity.to_string());
         line.push('>');
@@ -84,28 +89,40 @@ fn log_message(severity: i32, message: &str, detail: Option<&str>) {
     eprint!("{line}");
 }
 
+/// Write a diagnostic to stderr at the given syslog severity.
 pub fn log(severity: i32, message: &str) {
     log_message(severity, message, None);
 }
 
+/// Write a warning to stderr and carry on.
 pub fn warn(message: &str) {
     log(libc::LOG_WARNING, message);
 }
 
-// The error to report is passed in rather than read out of a global; `Into` so
-// that a caller can hand over either an `io::Error` or a `rustix::io::Errno`.
+/// Report `message` along with the error that caused it, and exit 1.
+///
+/// The error is passed in rather than read out of a global, and is taken by
+/// `Into` so a caller can hand over either an `io::Error` or a
+/// `rustix::io::Errno`.
 pub fn die_with_error(message: &str, err: impl Into<io::Error>) -> ! {
     let err = err.into();
     log_message(libc::LOG_ERR, message, Some(&error_message(&err)));
     process::exit(1);
 }
 
+/// Like [`die_with_error`], but phrases the errno the way a failed `mount(2)`
+/// means it -- notably `ENOSPC`, which there means "limit exceeded" rather than
+/// "no space left on device".
 pub fn die_with_mount_error(message: &str, err: impl Into<io::Error>) -> ! {
     let err = err.into();
     log_message(libc::LOG_ERR, message, Some(&mount_error_message(&err)));
     process::exit(1);
 }
 
+/// Report `message` and exit 1.
+///
+/// Used for a setup step that must not be allowed to half-succeed: there is no
+/// error to report, the condition itself is fatal.
 pub fn die(message: &str) -> ! {
     log_message(libc::LOG_ERR, message, None);
     process::exit(1);
@@ -123,12 +140,16 @@ pub fn die_unless_label_valid(label: &CStr) {
     }
 }
 
+/// Report an allocation failure and exit 1.
 pub fn die_oom() -> ! {
     eprintln!("Out of memory");
     process::exit(1);
 }
 
-// Fork, return in child, exiting the previous parent.
+/// Fork, returning only in the child; the parent exits.
+///
+/// Used to reparent the sandbox so that the process that eventually calls
+/// `unshare(CLONE_NEWPID)` is not the one holding the caller's process group.
 pub fn fork_intermediate_child() {
     // SAFETY: `fork` has no safe wrapper in std. It is unsafe in general
     // because the child may only run async-signal-safe code, which holds here:
@@ -144,6 +165,7 @@ pub fn fork_intermediate_child() {
     }
 }
 
+/// Copy a borrowed C string into an owned one.
 #[must_use]
 pub fn xstrdup(str: &CStr) -> CString {
     CString::from(str)
@@ -157,11 +179,16 @@ pub fn xstrdup(str: &CStr) -> CString {
 // Going via `str`/`String` (or `to_string_lossy`) would corrupt a path that is
 // not valid UTF-8, so it is never done.
 
+/// Whether `str` begins with `prefix`, compared as bytes.
+///
+/// This is a plain byte prefix; for a path, where a prefix must line up with a
+/// whole path element, use [`has_path_prefix`] instead.
 #[must_use]
 pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
     str.to_bytes().starts_with(prefix.to_bytes())
 }
 
+/// Empty the environment, exiting on failure.
 pub fn xclearenv() {
     // SAFETY: `clearenv` has no std equivalent (iterating `env::vars` and
     // removing each is a different operation, and would not report failure),
@@ -185,6 +212,10 @@ fn env_name_is_valid(name: &CStr) -> bool {
     !bytes.is_empty() && !bytes.contains(&b'=')
 }
 
+/// Set an environment variable, exiting on failure.
+///
+/// With `overwrite` false an existing value is left alone, as `setenv(3)` does.
+/// An empty name, or one containing `=`, is the `EINVAL` case and is fatal.
 pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
     if !env_name_is_valid(name) {
         die("setenv failed");
@@ -201,6 +232,9 @@ pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
     env::set_var(name, OsStr::from_bytes(value.to_bytes()));
 }
 
+/// Remove an environment variable, exiting on failure.
+///
+/// An empty name, or one containing `=`, is the `EINVAL` case and is fatal.
 pub fn xunsetenv(name: &CStr) {
     if !env_name_is_valid(name) {
         die("unsetenv failed");
@@ -244,8 +278,11 @@ pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CS
     CString::new(res).unwrap()
 }
 
-// C's varargs xasprintf: callers pre-format and pass the result; die_oom on an
-// embedded NUL (the C path can't produce one).
+/// Turn an already-formatted string into a `CString`, exiting if it cannot be.
+///
+/// C's varargs `xasprintf`, with the formatting done by the caller. An interior
+/// NUL is reported as an allocation failure, as the C path could not produce
+/// one at all.
 #[must_use]
 pub fn xasprintf(formatted: &str) -> CString {
     match CString::new(formatted) {
@@ -254,9 +291,11 @@ pub fn xasprintf(formatted: &str) -> CString {
     }
 }
 
-// Invoke `cb` for every open descriptor of the process. The C helper let the
-// callback abort the walk by returning non-zero and propagated that value out;
-// no caller ever did, so the callback simply returns nothing.
+/// Invoke `cb` once for every open descriptor of this process.
+///
+/// The C helper let the callback abort the walk by returning non-zero and
+/// propagated that value out; no caller ever did, so the callback returns
+/// nothing here.
 pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     let Ok(dfd) = retry_on_intr(|| {
         rustix::fs::openat(
@@ -622,8 +661,12 @@ pub fn mkdir_with_parents(
     Ok(())
 }
 
-// Send a ucred with current pid/uid/gid over a socket, read back with
-// read_pid_from_socket(); the kernel translates it between namespaces.
+/// Send this process's pid over a socket, to be read with
+/// [`read_pid_from_socket`].
+///
+/// The pid travels as an `SCM_CREDENTIALS` ancillary message, so the kernel
+/// translates it into the receiver's pid namespace -- which is the whole point:
+/// it is how a process outside the new pid namespace learns the pid inside it.
 pub fn send_pid_on_socket(sockfd: BorrowedFd<'_>) {
     let buf = [0u8; 1];
     let iov = [IoSlice::new(&buf)];
@@ -641,7 +684,10 @@ pub fn send_pid_on_socket(sockfd: BorrowedFd<'_>) {
         .unwrap_or_else(|e| die_with_error("Can't send pid", e));
 }
 
-// Both ends are returned owned: the caller closes each by dropping it.
+/// Create the socket pair used to pass a pid across a namespace boundary.
+///
+/// `SO_PASSCRED` is set on the receiving end so the credentials arrive. Both
+/// ends are returned owned: the caller closes each by dropping it.
 #[must_use]
 pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
     let (sock0, sock1) = socketpair(
@@ -658,6 +704,8 @@ pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
     (sock0, sock1)
 }
 
+/// Read a pid sent by [`send_pid_on_socket`], as translated into this
+/// process's pid namespace.
 #[must_use]
 pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     let mut recv_buf = [0u8; 1];
@@ -791,7 +839,11 @@ pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
     }
 }
 
-// Like error_message(), but specialized for a failed mount(2) call.
+/// Describe an error from `mount(2)`, which overloads some errno values.
+///
+/// Like `error_message`, except that `ENOSPC` is spelled out as a limit having
+/// been exceeded rather than as "no space left on device", which sends people
+/// looking for a full disk that is not the problem.
 #[must_use]
 pub fn mount_error_message(err: &io::Error) -> String {
     if err.raw_os_error() == Some(libc::ENOSPC) {

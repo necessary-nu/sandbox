@@ -31,7 +31,7 @@ use rustix::mount::{mount, MountFlags};
 use crate::utils::{
     die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
     mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf,
-    xstrdup, BWRAP_LEVEL_PREFIX,
+    xstrdup, LOG_LEVEL_PREFIX,
 };
 
 bitflags::bitflags! {
@@ -39,23 +39,40 @@ bitflags::bitflags! {
     /// tests individual bits.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     pub struct BindOptions: u32 {
+        /// Mount read-only (`MS_RDONLY`).
         const READONLY = 1 << 0;
+        /// Allow device nodes to be opened (omit `MS_NODEV`).
         const DEVICES = 1 << 2;
+        /// Bind the whole subtree, not just the top mount (`MS_REC`).
         const RECURSIVE = 1 << 3;
+        /// Report a failure to open the destination instead of exiting.
         const FAIL_OPEN = 1 << 4;
     }
 }
 
+/// Which step of a bind mount failed.
+///
+/// A bind mount is several syscalls, and the one that failed determines what
+/// the errno means -- so it is reported alongside the errno rather than folded
+/// into it. [`die_with_bind_result`] turns the pair into a message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub enum BindMountResult {
+    /// The mount was set up as asked.
     Success = 0,
+    /// The initial `mount(2)` failed.
     ErrorMount,
+    /// The destination could not be resolved to a real path.
     ErrorRealpathDest,
+    /// The destination could not be reopened after being resolved.
     ErrorReopenDest,
+    /// `/proc/self/fd/N` for the destination could not be read back.
     ErrorReadlinkDestProcFd,
+    /// The destination was not found in `/proc/self/mountinfo`.
     ErrorFindDestMount,
+    /// Applying the requested flags to the destination failed.
     ErrorRemountDest,
+    /// Applying the requested flags to a submount of the destination failed.
     ErrorRemountSubmount,
 }
 
@@ -66,7 +83,9 @@ use BindMountResult::{
 
 /// A failed bind mount: the step that failed, plus the error it reported.
 pub struct BindMountError {
+    /// The step that failed.
     pub res: BindMountResult,
+    /// The errno that step failed with.
     pub err: io::Error,
 }
 
@@ -848,13 +867,17 @@ pub fn bind_mount_result_to_string(
     string
 }
 
-// C's varargs prefix (`format`/`...`) is pre-formatted by the caller and passed
-// as `message`, matching the `die`-family house style.
+/// Report a failed bind mount and exit 1.
+///
+/// The message names the step that failed and, where the errno is informative,
+/// what it means for that particular step. `failing_path` is the path the step
+/// was working on, when one is known. C's varargs prefix is pre-formatted by
+/// the caller and passed as `message`, matching the `die`-family house style.
 pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, message: &str) -> ! {
     let res = e.res;
     let mut out = String::new();
 
-    if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
+    if LOG_LEVEL_PREFIX.load(Ordering::Relaxed) {
         out.push('<');
         out.push_str(&libc::LOG_ERR.to_string());
         out.push('>');

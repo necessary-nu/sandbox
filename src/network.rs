@@ -17,7 +17,6 @@ use crate::utils;
 use std::ffi::c_int;
 use std::io;
 use std::mem::{offset_of, size_of};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::io::retry_on_intr;
@@ -309,12 +308,28 @@ fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> io::Result<()> {
     rtnl_read_reply(rtnl_fd, read_u32(buffer, NLMSGHDR_SEQ_OFF))
 }
 
+// The sequence-number space of one netlink socket.
 //
+// A sequence number identifies a request within a single socket's conversation
+// with the kernel -- `rtnl_read_reply` accepts a reply only if it carries the
+// number its own request was sent with -- so the counter belongs to the socket
+// rather than to the process. The C used a file-scope `static uint32_t`, which
+// worked only because there is never more than one socket open at a time.
+#[derive(Default)]
+struct RtnlSeq(u32);
+
+impl RtnlSeq {
+    // The number to stamp on the next request. Wraps, as the C `counter++` did.
+    fn next(&mut self) -> u32 {
+        let seq = self.0;
+        self.0 = self.0.wrapping_add(1);
+        seq
+    }
+}
+
 // Zeroes and initialises a netlink header at the start of `buffer`; the
 // payload begins at NLMSG_DATA_OFF.
-fn rtnl_setup_request(buffer: &mut [u8], type_: u16, flags: u16, size: usize) {
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
+fn rtnl_setup_request(buffer: &mut [u8], type_: u16, flags: u16, size: usize, seq: &mut RtnlSeq) {
     let len = nlmsg_length(size);
 
     buffer[..len].fill(0);
@@ -322,12 +337,7 @@ fn rtnl_setup_request(buffer: &mut [u8], type_: u16, flags: u16, size: usize) {
     set_nlmsg_len(buffer, len);
     write_u16(buffer, NLMSGHDR_TYPE_OFF, type_);
     write_u16(buffer, NLMSGHDR_FLAGS_OFF, flags | NLM_F_REQUEST);
-    // static uint32_t counter = 0; header->nlmsg_seq = counter++;
-    write_u32(
-        buffer,
-        NLMSGHDR_SEQ_OFF,
-        COUNTER.fetch_add(1, Ordering::Relaxed),
-    );
+    write_u32(buffer, NLMSGHDR_SEQ_OFF, seq.next());
     write_u32(buffer, NLMSGHDR_PID_OFF, getpid());
 }
 
@@ -339,6 +349,8 @@ fn rtnl_setup_request(buffer: &mut [u8], type_: u16, flags: u16, size: usize) {
 /// requests are fixed-size and a few dozen bytes long, so this cannot happen.
 pub fn loopback_setup() {
     let mut buffer = [0u8; 1024];
+    // The sequence space of the socket opened below.
+    let mut seq = RtnlSeq::default();
     // struct sockaddr_nl src_addr = { AF_NETLINK, 0 }; src_addr.nl_pid = getpid ();
     let src_addr = SocketAddrNetlink::new(getpid(), 0);
 
@@ -376,6 +388,7 @@ pub fn loopback_setup() {
         libc::RTM_NEWADDR,
         NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
         IFADDRMSG_SIZE,
+        &mut seq,
     );
 
     // addmsg = NLMSG_DATA (header)
@@ -399,7 +412,13 @@ pub fn loopback_setup() {
     rtnl_do_request(rtnl_fd.as_fd(), &buffer)
         .unwrap_or_else(|e| utils::die_with_error("loopback: Failed RTM_NEWADDR", e));
 
-    rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, NLM_F_ACK, IFINFOMSG_SIZE);
+    rtnl_setup_request(
+        &mut buffer,
+        libc::RTM_NEWLINK,
+        NLM_F_ACK,
+        IFINFOMSG_SIZE,
+        &mut seq,
+    );
 
     // infomsg = NLMSG_DATA (header)
     let infomsg = NLMSG_DATA_OFF;
@@ -421,17 +440,6 @@ pub fn loopback_setup() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // `rtnl_setup_request` bumps a process-wide sequence counter, so the tests
-    // that observe it must not interleave.
-    static SEQ_LOCK: Mutex<()> = Mutex::new(());
-
-    fn lock_seq() -> std::sync::MutexGuard<'static, ()> {
-        SEQ_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
 
     #[test]
     fn test_add_rta() {
@@ -480,17 +488,21 @@ mod tests {
     // field values is caught here.
     #[test]
     fn test_rtm_newaddr_wire_image() {
-        let _seq_guard = lock_seq();
         let mut buffer = [0u8; 1024];
         let if_loopback: u32 = 1;
 
+        // A fresh sequence space per test: the number is now deterministic
+        // rather than whatever a shared counter happened to be sitting at.
+        let mut seq_space = RtnlSeq::default();
         rtnl_setup_request(
             &mut buffer,
             libc::RTM_NEWADDR,
             NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK,
             IFADDRMSG_SIZE,
+            &mut seq_space,
         );
         let seq = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
+        assert_eq!(seq, 0, "the first request on a socket is sequence 0");
 
         let addmsg = NLMSG_DATA_OFF;
         buffer[addmsg + IFADDRMSG_FAMILY_OFF] = AF_INET;
@@ -541,12 +553,19 @@ mod tests {
     // Likewise for RTM_NEWLINK (IFF_UP on the loopback interface).
     #[test]
     fn test_rtm_newlink_wire_image() {
-        let _seq_guard = lock_seq();
         let mut buffer = [0u8; 1024];
         let if_loopback: u32 = 1;
 
-        rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, NLM_F_ACK, IFINFOMSG_SIZE);
+        let mut seq_space = RtnlSeq::default();
+        rtnl_setup_request(
+            &mut buffer,
+            libc::RTM_NEWLINK,
+            NLM_F_ACK,
+            IFINFOMSG_SIZE,
+            &mut seq_space,
+        );
         let seq = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
+        assert_eq!(seq, 0, "the first request on a socket is sequence 0");
 
         let infomsg = NLMSG_DATA_OFF;
         buffer[infomsg + IFINFOMSG_FAMILY_OFF] = AF_UNSPEC;
@@ -579,18 +598,49 @@ mod tests {
         assert_eq!(&buffer[..32], &expected[..]);
     }
 
-    // The sequence counter is a plain incrementing u32 shared by every
-    // request, matching the C `static uint32_t counter = 0; counter++`.
+    // Each socket's sequence space starts at 0 and advances by one for every
+    // request, and two spaces are independent of one another -- which is what
+    // makes a reply matchable to the request that asked for it.
     #[test]
     fn test_seq_counter_increments() {
-        let _seq_guard = lock_seq();
         let mut buffer = [0u8; 1024];
+        let mut seq_space = RtnlSeq::default();
 
-        rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, 0, IFINFOMSG_SIZE);
-        let first = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
-        rtnl_setup_request(&mut buffer, libc::RTM_NEWLINK, 0, IFINFOMSG_SIZE);
-        let second = read_u32(&buffer, NLMSGHDR_SEQ_OFF);
+        rtnl_setup_request(
+            &mut buffer,
+            libc::RTM_NEWLINK,
+            0,
+            IFINFOMSG_SIZE,
+            &mut seq_space,
+        );
+        assert_eq!(read_u32(&buffer, NLMSGHDR_SEQ_OFF), 0);
+        rtnl_setup_request(
+            &mut buffer,
+            libc::RTM_NEWLINK,
+            0,
+            IFINFOMSG_SIZE,
+            &mut seq_space,
+        );
+        assert_eq!(read_u32(&buffer, NLMSGHDR_SEQ_OFF), 1);
 
-        assert_eq!(second, first.wrapping_add(1));
+        // A second socket numbers its own requests from scratch.
+        let mut other = RtnlSeq::default();
+        rtnl_setup_request(
+            &mut buffer,
+            libc::RTM_NEWLINK,
+            0,
+            IFINFOMSG_SIZE,
+            &mut other,
+        );
+        assert_eq!(read_u32(&buffer, NLMSGHDR_SEQ_OFF), 0);
+    }
+
+    // The counter wraps rather than panicking on overflow, as the C `counter++`
+    // on a `uint32_t` did.
+    #[test]
+    fn test_seq_counter_wraps() {
+        let mut seq_space = RtnlSeq(u32::MAX);
+        assert_eq!(seq_space.next(), u32::MAX);
+        assert_eq!(seq_space.next(), 0);
     }
 }
