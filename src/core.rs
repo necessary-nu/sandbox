@@ -39,7 +39,7 @@ use utils::{
     copy_file_data, create_file, create_pid_socketpair, cstr_to_path, die, die_with_error,
     die_with_mount_error, ensure_dir, ensure_file, fork_intermediate_child, get_file_mode,
     get_newroot_path, get_oldroot_path, load_file_at, load_file_data, mkdir_with_parents,
-    path_append, path_bytes, path_child, path_from_vec, path_to_cstring, pivot_root, raw_clone,
+    path_append, path_bytes, path_child, path_to_cstring, pivot_root, raw_clone,
     read_pid_from_socket, readlink_malloc, send_pid_on_socket, warn, write_file_at, write_to_fd,
     xasprintf, BWRAP_LEVEL_PREFIX,
 };
@@ -1869,22 +1869,23 @@ fn resolve_symlinks_in_ops(st: &mut State) {
         match st.ops[i].kind {
             RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
                 let old_source = st.ops[i].source.clone().unwrap();
-                let old_source_c = path_to_cstring(&old_source);
-                // SAFETY: realpath() reads the NUL-terminated path we own and
-                // returns either NULL or a malloc'd string we copy and free.
-                let resolved = unsafe { libc::realpath(old_source_c.as_ptr(), ptr::null_mut()) };
-                if resolved.is_null() {
-                    // On failure C left op->source as it was.
-                    if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
-                        && errno() == libc::ENOENT)
-                    {
-                        die_with_error(&format!("Can't find source path {}", old_source.display()));
+                // canonicalize() is realpath(path, NULL) underneath, so the
+                // resolution and the errno it leaves behind are the same; it
+                // just owns the buffer instead of handing us one to free.
+                match std::fs::canonicalize(&old_source) {
+                    Err(e) => {
+                        set_errno(e.raw_os_error().unwrap_or(0));
+                        // On failure the source is left as it was.
+                        if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
+                            && errno() == libc::ENOENT)
+                        {
+                            die_with_error(&format!(
+                                "Can't find source path {}",
+                                old_source.display()
+                            ));
+                        }
                     }
-                } else {
-                    let source =
-                        path_from_vec(unsafe { CStr::from_ptr(resolved) }.to_bytes().to_vec());
-                    unsafe { libc::free(resolved as *mut c_void) };
-                    st.ops[i].source = Some(source);
+                    Ok(resolved) => st.ops[i].source = Some(resolved),
                 }
             }
             _ => {}
