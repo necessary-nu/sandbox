@@ -10,11 +10,15 @@
 //
 // File descriptors are borrowed (`BorrowedFd<'_>`) where a caller only lends
 // one for the duration of a call and owned (`OwnedFd`) where this module opens
-// one itself; line/mount counts are `usize`, `c_int` survives only for errno
-// and `strerror`, and `c_ulong` for the `mount(2)` flag words built from the
-// `libc::MS_*` constants.
+// one itself; line/mount counts are `usize`, and `c_ulong` carries the
+// `mount(2)` flag words built from the `libc::MS_*` constants.
+//
+// A failed bind reports both *which* step failed (`BindMountResult`) and the
+// error that step returned, together as a `BindMountError`; nothing is left
+// behind in a global for the caller to pick up.
 
-use std::ffi::{c_int, c_ulong, CStr, CString};
+use std::ffi::{c_ulong, CStr, CString};
+use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -25,45 +29,10 @@ use rustix::io::retry_on_intr;
 use rustix::mount::{mount, MountFlags};
 
 use crate::utils::{
-    die, die_with_error, get_oldroot_path, has_path_prefix, load_file_at, mount_strerror,
-    path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf, xstrdup,
-    BWRAP_LEVEL_PREFIX,
+    die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
+    mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf,
+    xstrdup, BWRAP_LEVEL_PREFIX,
 };
-
-fn errno() -> c_int {
-    // Reading errno needs no `unsafe`: `last_os_error` is exactly
-    // `*__errno_location()` behind a safe wrapper, and is infallibly built from
-    // the raw value so `raw_os_error` is always `Some`.
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-fn set_errno(e: c_int) {
-    // SAFETY: there is no safe way to *write* errno (`io::Error` only reads
-    // it). The pointer returned by `__errno_location` is always valid for the
-    // calling thread and the write is to a plain `int`.
-    unsafe { *libc::__errno_location() = e }
-}
-
-fn strerror(errsv: c_int) -> String {
-    // SAFETY: `strerror` returns a pointer to a valid, NUL-terminated string
-    // for any int argument; it is copied out immediately.
-    //
-    // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
-    // renders as "Invalid argument (os error 22)", whereas this tool's diagnostics
-    // must read exactly "Invalid argument".
-    unsafe {
-        CStr::from_ptr(libc::strerror(errsv))
-            .to_string_lossy()
-            .into_owned()
-    }
-}
-
-// Bridge a rustix error back into the C-style errno that the surrounding code
-// (and the caller's die_with_bind_result) reads. The linux_raw backend does
-// not touch the libc errno, so we set it explicitly.
-fn set_errno_from(e: rustix::io::Errno) {
-    set_errno(e.raw_os_error());
-}
 
 bitflags::bitflags! {
     /// Options controlling a bind mount. Callers combine flags; `bind_mount`
@@ -91,6 +60,12 @@ pub enum BindMountResult {
 }
 
 use BindMountResult::*;
+
+/// A failed bind mount: the step that failed, plus the error it reported.
+pub struct BindMountError {
+    pub res: BindMountResult,
+    pub err: io::Error,
+}
 
 fn skip_token(line: &[u8], mut i: usize, eat_whitespace: bool) -> usize {
     // The C relied on every field being terminated by a space or newline. A
@@ -421,10 +396,8 @@ fn extract_path(data: &[u8], start: usize) -> PathBuf {
 }
 
 fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
-    let mut mountinfo = match load_file_at(proc_fd, Path::new("self/mountinfo")) {
-        Some(m) => m,
-        None => die_with_error("Can't open /proc/self/mountinfo"),
-    };
+    let mut mountinfo = load_file_at(proc_fd, Path::new("self/mountinfo"))
+        .unwrap_or_else(|e| die_with_error("Can't open /proc/self/mountinfo", e));
 
     let n_lines = count_lines(&mountinfo);
     let mut lines: Vec<MountInfoLine> = Vec::with_capacity(n_lines);
@@ -586,7 +559,7 @@ pub fn bind_mount(
     dest: &Path,
     options: BindOptions,
     mut failing_path: Option<&mut Option<PathBuf>>,
-) -> BindMountResult {
+) -> Result<(), BindMountError> {
     let readonly = options.contains(BindOptions::READONLY);
     let devices = options.contains(BindOptions::DEVICES);
     let recursive = options.contains(BindOptions::RECURSIVE);
@@ -601,8 +574,10 @@ pub fn bind_mount(
             };
         // The filesystem type is ignored by the kernel for bind mounts.
         if let Err(e) = mount(src, dest, c"", flags, None) {
-            set_errno_from(e);
-            return ErrorMount;
+            return Err(BindMountError {
+                res: ErrorMount,
+                err: e.into(),
+            });
         }
     }
 
@@ -614,13 +589,11 @@ pub fn bind_mount(
     // the error cases are identical, and the malloc'd buffer is owned for us.
     let resolved_dest = match std::fs::canonicalize(dest) {
         Ok(p) => p,
-        Err(e) => {
-            // The caller reports realpath()'s errno; re-assert it here rather
-            // than relying on it surviving unobserved inside std.
-            if let Some(raw) = e.raw_os_error() {
-                set_errno(raw);
-            }
-            return ErrorRealpathDest;
+        Err(err) => {
+            return Err(BindMountError {
+                res: ErrorRealpathDest,
+                err,
+            })
         }
     };
 
@@ -633,11 +606,13 @@ pub fn bind_mount(
     }) {
         Ok(fd) => fd,
         Err(e) => {
-            set_errno_from(e);
             if let Some(fp) = failing_path.as_deref_mut() {
                 *fp = Some(resolved_dest);
             }
-            return ErrorReopenDest;
+            return Err(BindMountError {
+                res: ErrorReopenDest,
+                err: e.into(),
+            });
         }
     };
     // The descriptor's *number* names the /proc/self/fd/N path read below, so
@@ -658,12 +633,15 @@ pub fn bind_mount(
     let dest_proc = PathBuf::from(format!("/proc/self/fd/{dest_fd}"));
     let oldroot_dest_proc = get_oldroot_path(&dest_proc);
     let kernel_case_combination = match readlink_malloc(&oldroot_dest_proc) {
-        Some(k) => k,
-        None => {
+        Ok(k) => k,
+        Err(err) => {
             if let Some(fp) = failing_path.as_deref_mut() {
                 *fp = Some(resolved_dest);
             }
-            return ErrorReadlinkDestProcFd;
+            return Err(BindMountError {
+                res: ErrorReadlinkDestProcFd,
+                err,
+            });
         }
     };
 
@@ -673,8 +651,10 @@ pub fn bind_mount(
             *fp = Some(kernel_case_combination);
         }
 
-        set_errno(libc::EINVAL);
-        return ErrorFindDestMount;
+        return Err(BindMountError {
+            res: ErrorFindDestMount,
+            err: io::Error::from_raw_os_error(libc::EINVAL),
+        });
     }
 
     assert!(path_equal(
@@ -691,12 +671,14 @@ pub fn bind_mount(
             (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
         );
         if let Err(e) = mount(c"none", &resolved_dest, c"", flags, None) {
-            set_errno_from(e);
             if let Some(fp) = failing_path.as_deref_mut() {
                 *fp = Some(resolved_dest);
             }
 
-            return ErrorRemountDest;
+            return Err(BindMountError {
+                res: ErrorRemountDest,
+                err: e.into(),
+            });
         }
     }
 
@@ -717,18 +699,17 @@ pub fn bind_mount(
                     (libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags) as u32,
                 );
                 if let Err(e) = mount(c"none", mp, c"", flags, None) {
-                    let saved = e.raw_os_error();
-                    set_errno(saved);
+                    let err = io::Error::from(e);
                     // If we can't read the mountpoint we can't remount it, but that should
                     // be safe to ignore because its not something the user can access.
-                    if saved != libc::EACCES {
+                    if err.raw_os_error() != Some(libc::EACCES) {
                         // And if we don't need a security boundary, we can also
                         // ignore other remount errors for submounts.
                         if options.contains(BindOptions::FAIL_OPEN) {
                             warn(&format!(
                                 "Can't remount {} submount ({}), ignoring error",
                                 mp.display(),
-                                strerror(saved)
+                                error_message(&err)
                             ));
                             i += 1;
                             continue;
@@ -738,7 +719,10 @@ pub fn bind_mount(
                             *fp = Some(mp.to_owned());
                         }
 
-                        return ErrorRemountSubmount;
+                        return Err(BindMountError {
+                            res: ErrorRemountSubmount,
+                            err,
+                        });
                     }
                 }
             }
@@ -746,12 +730,12 @@ pub fn bind_mount(
         }
     }
 
-    Success
+    Ok(())
 }
 
-/// Return a string representing BindMountResult, like strerror().
+/// Return a string describing which step of the bind mount failed.
 /// If want_errno_p is non-None, *want_errno_p is used to indicate whether
-/// it would make sense to print strerror(saved_errno).
+/// it would make sense to also print the error that step reported.
 pub fn bind_mount_result_to_string(
     res: BindMountResult,
     failing_path: Option<&Path>,
@@ -802,12 +786,8 @@ pub fn bind_mount_result_to_string(
 
 // C's varargs prefix (`format`/`...`) is pre-formatted by the caller and passed
 // as `message`, matching the `die`-family house style.
-pub fn die_with_bind_result(
-    res: BindMountResult,
-    saved_errno: c_int,
-    failing_path: Option<&Path>,
-    message: &str,
-) -> ! {
+pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, message: &str) -> ! {
+    let res = e.res;
     let mut out = String::new();
 
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
@@ -826,7 +806,7 @@ pub fn die_with_bind_result(
     if want_errno {
         match res {
             ErrorMount | ErrorRemountDest | ErrorRemountSubmount => {
-                out.push_str(&format!(": {}", mount_strerror(saved_errno)));
+                out.push_str(&format!(": {}", mount_error_message(&e.err)));
             }
 
             ErrorRealpathDest
@@ -834,7 +814,7 @@ pub fn die_with_bind_result(
             | ErrorReadlinkDestProcFd
             | ErrorFindDestMount
             | Success => {
-                out.push_str(&format!(": {}", strerror(saved_errno)));
+                out.push_str(&format!(": {}", error_message(&e.err)));
             }
         }
     }

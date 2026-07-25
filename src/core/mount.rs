@@ -3,7 +3,6 @@
 // builds the sandbox filesystem.
 
 use crate::{bind_mount, utils};
-use bind_mount::BindMountResult::Success;
 use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
 use utils::{
     copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
@@ -12,6 +11,7 @@ use utils::{
 };
 
 use std::ffi::{c_char, CStr, CString};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -20,7 +20,7 @@ use rustix::mount::{mount, MountFlags};
 
 use super::state::SetupOpType::*;
 use super::state::{SetupOpFlags, SetupOpType, State};
-use super::{errno, set_errno, set_errno_from, MAX_TMPFS_BYTES};
+use super::MAX_TMPFS_BYTES;
 
 fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path) {
     let mut failing_path: Option<PathBuf> = None;
@@ -35,10 +35,9 @@ fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path
         Some(&mut failing_path),
     );
 
-    if bind_result != Success {
+    if let Err(e) = bind_result {
         die_with_bind_result(
-            bind_result,
-            errno(),
+            &e,
             failing_path.as_deref(),
             &format!("Can't bind mount {} on {}", src.display(), dest.display()),
         );
@@ -61,7 +60,7 @@ fn octal_hash(v: u32) -> String {
 fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
-        die_with_error(&format!(
+        die(&format!(
             "Specified tmpfs size too large ({size} > {MAX_TMPFS_BYTES})"
         ));
     }
@@ -80,8 +79,7 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
         MountFlags::NOSUID | MountFlags::NODEV,
         opt_label.as_deref(),
     ) {
-        set_errno_from(e);
-        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.display()));
+        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.display()), e);
     }
 }
 
@@ -126,11 +124,12 @@ fn setup_op_bind(
     dest: &Path,
 ) {
     if source_mode == libc::S_IFDIR {
-        if !ensure_dir(dest, 0o755) {
-            die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-        }
-    } else if !ensure_file(dest, 0o444) {
-        die_with_error(&format!("Can't create file at {}", op_dest.display()));
+        ensure_dir(dest, 0o755)
+            .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
+    } else {
+        ensure_file(dest, 0o444).unwrap_or_else(|e| {
+            die_with_error(&format!("Can't create file at {}", op_dest.display()), e)
+        });
     }
 
     let mut bind_flags = BindOptions::empty();
@@ -153,23 +152,14 @@ fn setup_op_bind(
     // of this block -- where the C code closed it -- and cleared either way.
     if let Some(op_fd) = st.ops[i].fd.take() {
         // Detect a TOCTOU race for --bind-fd via fstat/lstat compare.
-        let fd_st = match fstat(op_fd.as_fd()) {
-            Ok(s) => s,
-            Err(e) => {
-                set_errno_from(e);
-                die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()));
-            }
-        };
-        let mount_st = match lstat(dest) {
-            Ok(s) => s,
-            Err(e) => {
-                set_errno_from(e);
-                die_with_error(&format!("Can't stat mount at {}", dest.display()));
-            }
-        };
+        let fd_st = fstat(op_fd.as_fd())
+            .unwrap_or_else(|e| die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()), e));
+        let mount_st = lstat(dest).unwrap_or_else(|e| {
+            die_with_error(&format!("Can't stat mount at {}", dest.display()), e)
+        });
 
         if fd_st.st_ino != mount_st.st_ino || fd_st.st_dev != mount_st.st_dev {
-            die_with_error("Race condition binding dirfd");
+            die("Race condition binding dirfd");
         }
     }
 }
@@ -186,9 +176,8 @@ fn setup_op_overlay(
     let mut sb: Vec<u8> = Vec::new();
     let mut multi_src = false;
 
-    if !ensure_dir(dest, 0o755) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, 0o755)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     if let Some(op_source) = op_source {
         sb_append(&mut sb, b"upperdir=/oldroot");
@@ -234,10 +223,9 @@ fn setup_op_overlay(
             | MountFlags::NODEV,
         Some(data.as_c_str()),
     ) {
-        set_errno_from(e);
         // The standard ELOOP message is not helpful here.
         let opts = String::from_utf8_lossy(&sb);
-        if errno() == libc::ELOOP {
+        if e == rustix::io::Errno::LOOP {
             die(&format!(
                 "Can't make overlay mount on {} with options {}: \
                  Overlay directories may not overlap",
@@ -245,11 +233,14 @@ fn setup_op_overlay(
                 opts
             ));
         }
-        die_with_mount_error(&format!(
-            "Can't make overlay mount on {} with options {}",
-            dest.display(),
-            opts
-        ));
+        die_with_mount_error(
+            &format!(
+                "Can't make overlay mount on {} with options {}",
+                dest.display(),
+                opts
+            ),
+            e,
+        );
     }
 }
 
@@ -264,10 +255,9 @@ fn setup_op_remount_ro(st: &State, dest: &Path) {
         Some(&mut failing_path),
     );
 
-    if bind_result != Success {
+    if let Err(e) = bind_result {
         die_with_bind_result(
-            bind_result,
-            errno(),
+            &e,
             failing_path.as_deref(),
             &format!("Can't remount readonly on {}", dest.display()),
         );
@@ -277,9 +267,8 @@ fn setup_op_remount_ro(st: &State, dest: &Path) {
 }
 
 fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
-    if !ensure_dir(dest, 0o755) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, 0o755)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     if unshare_pid || st.opt_pidns_fd != -1 {
         // Our own procfs
@@ -290,8 +279,7 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
             MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
             None::<&CStr>,
         ) {
-            set_errno_from(e);
-            die_with_mount_error(&format!("Can't mount proc on {}", dest.display()));
+            die_with_mount_error(&format!("Can't mount proc on {}", dest.display()), e);
         }
     } else {
         // Use system procfs, as we share pid namespace anyway
@@ -303,13 +291,15 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
     for name in cover_proc_dirs {
         let subdir = path_child(dest, name);
         if let Err(e) = access(&subdir, Access::WRITE_OK) {
-            set_errno_from(e);
             // The file is already read-only or doesn't exist.
-            if errno() == libc::EACCES || errno() == libc::ENOENT || errno() == libc::EROFS {
+            if matches!(
+                e,
+                rustix::io::Errno::ACCESS | rustix::io::Errno::NOENT | rustix::io::Errno::ROFS
+            ) {
                 continue;
             }
 
-            die_with_error(&format!("Can't access {}", subdir.display()));
+            die_with_error(&format!("Can't access {}", subdir.display()), e);
         }
 
         setup_op_bind_mount(st, BindOptions::READONLY, &subdir, &subdir);
@@ -317,9 +307,8 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
 }
 
 fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
-    if !ensure_dir(dest, 0o755) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, 0o755)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     setup_op_tmpfs_mount(st, 0o755, 0, dest);
 
@@ -327,13 +316,16 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
     for node in devnodes {
         let node_dest = path_child(dest, node);
         let node_src = path_child(Path::new("/oldroot/dev"), node);
-        if !create_file(&node_dest, 0o444, None) {
-            die_with_error(&format!(
-                "Can't create file {}/{}",
-                op_dest.display(),
-                String::from_utf8_lossy(node)
-            ));
-        }
+        create_file(&node_dest, 0o444, None).unwrap_or_else(|e| {
+            die_with_error(
+                &format!(
+                    "Can't create file {}/{}",
+                    op_dest.display(),
+                    String::from_utf8_lossy(node)
+                ),
+                e,
+            )
+        });
         setup_op_bind_mount(st, BindOptions::DEVICES, &node_src, &node_dest);
     }
 
@@ -342,12 +334,14 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
         let target = PathBuf::from(format!("/proc/self/fd/{fd_num}"));
         let node_dest = path_child(dest, node);
         if let Err(e) = symlink(&target, &node_dest) {
-            set_errno_from(e);
-            die_with_error(&format!(
-                "Can't create symlink {}/{}",
-                op_dest.display(),
-                String::from_utf8_lossy(node)
-            ));
+            die_with_error(
+                &format!(
+                    "Can't create symlink {}/{}",
+                    op_dest.display(),
+                    String::from_utf8_lossy(node)
+                ),
+                e,
+            );
         }
     }
 
@@ -355,15 +349,13 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
     {
         let dev_fd = path_append(dest, b"/fd");
         if let Err(e) = symlink(Path::new("/proc/self/fd"), &dev_fd) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't create symlink {}", dev_fd.display()));
+            die_with_error(&format!("Can't create symlink {}", dev_fd.display()), e);
         }
     }
     {
         let dev_core = path_append(dest, b"/core");
         if let Err(e) = symlink(Path::new("/proc/kcore"), &dev_core) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't create symlink {}", dev_core.display()));
+            die_with_error(&format!("Can't create symlink {}", dev_core.display()), e);
         }
     }
 
@@ -373,13 +365,11 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
         let shm = path_append(dest, b"/shm");
 
         if let Err(e) = mkdir(&shm, Mode::from_bits_retain(0o755)) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't create {}/shm", op_dest.display()));
+            die_with_error(&format!("Can't create {}/shm", op_dest.display()), e);
         }
 
         if let Err(e) = mkdir(&pts, Mode::from_bits_retain(0o755)) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't create {}/devpts", op_dest.display()));
+            die_with_error(&format!("Can't create {}/devpts", op_dest.display()), e);
         }
 
         if let Err(e) = mount(
@@ -389,13 +379,14 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
             MountFlags::NOSUID | MountFlags::NOEXEC,
             Some(c"newinstance,ptmxmode=0666,mode=620"),
         ) {
-            set_errno_from(e);
-            die_with_mount_error(&format!("Can't mount devpts on {}", pts.display()));
+            die_with_mount_error(&format!("Can't mount devpts on {}", pts.display()), e);
         }
 
         if let Err(e) = symlink(Path::new("pts/ptmx"), &ptmx) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't make symlink at {}/ptmx", op_dest.display()));
+            die_with_error(
+                &format!("Can't make symlink at {}/ptmx", op_dest.display()),
+                e,
+            );
         }
     }
 
@@ -408,9 +399,9 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
         let src_tty_dev = path_append(Path::new("/oldroot"), path_bytes(host_tty_dev));
         let dest_console = path_append(dest, b"/console");
 
-        if !create_file(&dest_console, 0o444, None) {
-            die_with_error(&format!("creating {}/console", op_dest.display()));
-        }
+        create_file(&dest_console, 0o444, None).unwrap_or_else(|e| {
+            die_with_error(&format!("creating {}/console", op_dest.display()), e)
+        });
 
         setup_op_bind_mount(st, BindOptions::DEVICES, &src_tty_dev, &dest_console);
     }
@@ -419,17 +410,15 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
 fn setup_op_tmpfs(st: &State, perms: u32, size: usize, op_dest: &Path, dest: &Path) {
     assert!(perms <= 0o7777);
 
-    if !ensure_dir(dest, 0o755) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, 0o755)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     setup_op_tmpfs_mount(st, perms, size, dest);
 }
 
 fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
-    if !ensure_dir(dest, 0o755) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, 0o755)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     if let Err(e) = mount(
         c"mqueue",
@@ -438,17 +427,15 @@ fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
         MountFlags::empty(),
         None::<&CStr>,
     ) {
-        set_errno_from(e);
-        die_with_mount_error(&format!("Can't mount mqueue on {}", dest.display()));
+        die_with_mount_error(&format!("Can't mount mqueue on {}", dest.display()), e);
     }
 }
 
 fn setup_op_make_dir(perms: u32, op_dest: &Path, dest: &Path) {
     assert!(perms <= 0o7777);
 
-    if !ensure_dir(dest, perms as libc::mode_t) {
-        die_with_error(&format!("Can't mkdir {}", op_dest.display()));
-    }
+    ensure_dir(dest, perms as libc::mode_t)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 }
 
 fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
@@ -458,12 +445,10 @@ fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
     assert!(perms <= 0o7777);
 
     if let Err(e) = chmod(&d, Mode::from_bits_retain(perms)) {
-        set_errno_from(e);
-        die_with_error(&format!(
-            "Can't chmod {} {}",
-            octal_hash(perms),
-            op_dest.display()
-        ));
+        die_with_error(
+            &format!("Can't chmod {} {}", octal_hash(perms), op_dest.display()),
+            e,
+        );
     }
 }
 
@@ -474,16 +459,22 @@ fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
     let dest_c = path_to_cstring(dest);
     let dest_fd = unsafe { libc::creat(dest_c.as_ptr(), st.ops[i].perms as libc::mode_t) };
     if dest_fd == -1 {
-        die_with_error(&format!("Can't create file {}", op_dest.display()));
+        die_with_error(
+            &format!("Can't create file {}", op_dest.display()),
+            io::Error::last_os_error(),
+        );
     }
     // SAFETY: creat() just handed us this descriptor, so we own it; it is
     // closed by dropping it at the end of this function.
     let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
 
     let src_fd = st.ops[i].fd.take().expect("--file op without an fd");
-    if !copy_file_data(src_fd.as_fd(), dest_fd.as_fd()) {
-        die_with_error(&format!("Can't write data to file {}", op_dest.display()));
-    }
+    copy_file_data(src_fd.as_fd(), dest_fd.as_fd()).unwrap_or_else(|e| {
+        die_with_error(
+            &format!("Can't write data to file {}", op_dest.display()),
+            e,
+        )
+    });
 }
 
 fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
@@ -495,7 +486,10 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
     // NUL-terminated template in place.
     let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr() as *mut c_char) };
     if dest_fd == -1 {
-        die_with_error(&format!("Can't create tmpfile for {}", op_dest.display()));
+        die_with_error(
+            &format!("Can't create tmpfile for {}", op_dest.display()),
+            io::Error::last_os_error(),
+        );
     }
     // SAFETY: mkstemp() just handed us this descriptor, so we own it; it is
     // closed by dropping it below.
@@ -503,26 +497,32 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
 
     // SAFETY: dest_fd was just opened by mkstemp().
     if unsafe { libc::fchmod(dest_fd.as_raw_fd(), st.ops[i].perms as libc::mode_t) } != 0 {
-        die_with_error(&format!(
-            "Can't set mode {} on file to be used for {}",
-            octal_hash(st.ops[i].perms),
-            op_dest.display()
-        ));
+        die_with_error(
+            &format!(
+                "Can't set mode {} on file to be used for {}",
+                octal_hash(st.ops[i].perms),
+                op_dest.display()
+            ),
+            io::Error::last_os_error(),
+        );
     }
 
     let src_fd = st.ops[i].fd.take().expect("--bind-data op without an fd");
-    if !copy_file_data(src_fd.as_fd(), dest_fd.as_fd()) {
-        die_with_error(&format!("Can't write data to file {}", op_dest.display()));
-    }
+    copy_file_data(src_fd.as_fd(), dest_fd.as_fd()).unwrap_or_else(|e| {
+        die_with_error(
+            &format!("Can't write data to file {}", op_dest.display()),
+            e,
+        )
+    });
 
     // Both descriptors have served their purpose; close them before the bind,
     // as the C code did.
     drop(src_fd);
     drop(dest_fd);
 
-    if !ensure_file(dest, 0o444) {
-        die_with_error(&format!("Can't create file at {}", op_dest.display()));
-    }
+    ensure_file(dest, 0o444).unwrap_or_else(|e| {
+        die_with_error(&format!("Can't create file at {}", op_dest.display()), e)
+    });
 
     // mkstemp() left the generated name in the template buffer.
     let tempfile = cstr_to_path(CStr::from_bytes_until_nul(&tempfile).unwrap());
@@ -543,12 +543,10 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
 
 fn setup_op_make_symlink(op_source: &Path, op_dest: &Path, dest: &Path) {
     if let Err(e) = symlink(op_source, dest) {
-        set_errno_from(e);
-        if errno() == libc::EEXIST {
-            let existing = readlink_malloc(dest);
-            let existing = match existing {
-                None => {
-                    if errno() == libc::EINVAL {
+        if e == rustix::io::Errno::EXIST {
+            let existing = match readlink_malloc(dest) {
+                Err(e) => {
+                    if e.raw_os_error() == Some(libc::EINVAL) {
                         die(&format!(
                             "Can't make symlink at {}: destination exists and is not a symlink",
                             op_dest.display()
@@ -557,10 +555,10 @@ fn setup_op_make_symlink(op_source: &Path, op_dest: &Path, dest: &Path) {
                         die_with_error(&format!(
                             "Can't make symlink at {}: destination exists, and cannot read symlink target",
                             op_dest.display()
-                        ));
+                        ), e);
                     }
                 }
-                Some(e) => e,
+                Ok(existing) => existing,
             };
 
             // A byte comparison: Path's own PartialEq compares
@@ -577,7 +575,7 @@ fn setup_op_make_symlink(op_source: &Path, op_dest: &Path, dest: &Path) {
                 existing.display()
             ));
         }
-        die_with_error(&format!("Can't make symlink at {}", op_dest.display()));
+        die_with_error(&format!("Can't make symlink at {}", op_dest.display()), e);
     }
 }
 
@@ -587,8 +585,7 @@ fn setup_op_set_hostname(op_dest: Option<&Path>) {
         die("Hostname argument is NULL");
     };
     if let Err(e) = rustix::system::sethostname(path_bytes(op_dest)) {
-        set_errno_from(e);
-        die_with_error(&format!("Can't set hostname to {}", op_dest.display()));
+        die_with_error(&format!("Can't set hostname to {}", op_dest.display()), e);
     }
 }
 
@@ -600,11 +597,19 @@ fn setup_op_overlay_src(kind: SetupOpType) -> ! {
 // The source under /oldroot has to exist unless the op tolerates its absence;
 // `None` means "skip this op".
 fn resolve_op_source_mode(st: &State, i: usize, source: &Path, op_source: &Path) -> Option<u32> {
-    let Some(mode) = get_file_mode(source) else {
-        if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST) && errno() == libc::ENOENT {
-            return None; // Ignore and move on
+    let mode = match get_file_mode(source) {
+        Ok(mode) => mode,
+        Err(e) => {
+            if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
+                && e.raw_os_error() == Some(libc::ENOENT)
+            {
+                return None; // Ignore and move on
+            }
+            die_with_error(
+                &format!("Can't get type of source {}", op_source.display()),
+                e,
+            );
         }
-        die_with_error(&format!("Can't get type of source {}", op_source.display()));
     };
     Some(mode)
 }
@@ -628,9 +633,9 @@ fn create_dest_parents(st: &State, i: usize, op_dest: &Path) -> PathBuf {
     }
 
     let d = get_newroot_path(op_dest);
-    if !mkdir_with_parents(&d, parent_mode, false) {
-        die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()));
-    }
+    mkdir_with_parents(&d, parent_mode, false).unwrap_or_else(|e| {
+        die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()), e)
+    });
     d
 }
 
@@ -763,19 +768,18 @@ pub(super) fn resolve_symlinks_in_ops(st: &mut State) {
             RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
                 let old_source = st.ops[i].source.clone().unwrap();
                 // canonicalize() is realpath(path, NULL) underneath, so the
-                // resolution and the errno it leaves behind are the same; it
-                // just owns the buffer instead of handing us one to free.
+                // resolution and the error it reports are the same; it just
+                // owns the buffer instead of handing us one to free.
                 match std::fs::canonicalize(&old_source) {
                     Err(e) => {
-                        set_errno(e.raw_os_error().unwrap_or(0));
                         // On failure the source is left as it was.
                         if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
-                            && errno() == libc::ENOENT)
+                            && e.raw_os_error() == Some(libc::ENOENT))
                         {
-                            die_with_error(&format!(
-                                "Can't find source path {}",
-                                old_source.display()
-                            ));
+                            die_with_error(
+                                &format!("Can't find source path {}", old_source.display()),
+                                e,
+                            );
                         }
                     }
                     Ok(resolved) => st.ops[i].source = Some(resolved),

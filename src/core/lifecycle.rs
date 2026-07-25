@@ -11,6 +11,7 @@ use utils::{
 };
 
 use std::ffi::{c_char, c_int, c_short, c_void, CStr, CString};
+use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ use super::caps::{
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
 use super::seccomp::{seccomp_program_new, seccomp_programs_apply};
 use super::state::State;
-use super::{errno, set_errno, set_errno_from, tfr_int, tfr_ssize, EXIT_FAILURE};
+use super::{tfr_int, tfr_ssize, EXIT_FAILURE};
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
 // to the current process when our parent dies.
@@ -41,7 +42,7 @@ fn handle_die_with_parent(st: &State) {
     if st.opt_die_with_parent
         && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
     {
-        die_with_error("prctl");
+        die_with_error("prctl", io::Error::last_os_error());
     }
 }
 
@@ -56,7 +57,7 @@ fn block_sigchild() {
         libc::sigaddset(&mut mask, libc::SIGCHLD);
 
         if libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut()) == -1 {
-            die_with_error("sigprocmask");
+            die_with_error("sigprocmask", io::Error::last_os_error());
         }
 
         // Reap any outstanding zombies that we may have inherited
@@ -73,7 +74,7 @@ fn unblock_sigchild() {
         libc::sigaddset(&mut mask, libc::SIGCHLD);
 
         if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, ptr::null_mut()) == -1 {
-            die_with_error("sigprocmask");
+            die_with_error("sigprocmask", io::Error::last_os_error());
         }
     }
 }
@@ -127,8 +128,10 @@ fn dump_info(fd: RawFd, output: &CStr, exit_on_error: bool) {
     // SAFETY: the caller keeps the descriptor open across the call and the
     // borrow does not escape it.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    if !write_to_fd(fd, bytes) && exit_on_error {
-        die_with_error("Write to info_fd");
+    if let Err(e) = write_to_fd(fd, bytes) {
+        if exit_on_error {
+            die_with_error("Write to info_fd", e);
+        }
     }
 }
 
@@ -144,8 +147,11 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
     }
 
     let s = tfr_ssize(|| libc::read(setup_finished_fd, data.as_mut_ptr() as *mut c_void, 2));
-    if s == -1 && errno() != libc::EAGAIN {
-        die_with_error("read eventfd");
+    if s == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EAGAIN) {
+            die_with_error("read eventfd", err);
+        }
     }
     if s != 1 {
         // Is 0 if pipe closed before exec, is 2 if closed after exec.
@@ -214,7 +220,7 @@ unsafe fn monitor_child(
 
     let signal_fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
     if signal_fd == -1 {
-        die_with_error("Can't create signalfd");
+        die_with_error("Can't create signalfd", io::Error::last_os_error());
     }
     // SAFETY: signalfd() just handed us this descriptor, and it is created
     // after the mass close above, so nothing else can be closing it by number.
@@ -232,8 +238,11 @@ unsafe fn monitor_child(
         fds[0].revents = 0;
         fds[1].revents = 0;
         let res = libc::poll(fds.as_mut_ptr(), num_fds as libc::nfds_t, -1);
-        if res == -1 && errno() != libc::EINTR {
-            die_with_error("poll");
+        if res == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                die_with_error("poll", err);
+            }
         }
 
         // Always read from the eventfd first, if pid 2 died then pid 1 often
@@ -241,8 +250,11 @@ unsafe fn monitor_child(
         // real exit status.
         if event_fd != -1 {
             let s = libc::read(event_fd, &mut val as *mut u64 as *mut c_void, 8);
-            if s == -1 && errno() != libc::EINTR && errno() != libc::EAGAIN {
-                die_with_error("read eventfd");
+            if s == -1 {
+                let err = io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                    die_with_error("read eventfd", err);
+                }
             } else if s == 8 {
                 exitc = val as i32 - 1;
                 report_child_exit_status(st, exitc, setup_finished_fd);
@@ -257,8 +269,11 @@ unsafe fn monitor_child(
             &mut fdsi as *mut libc::signalfd_siginfo as *mut c_void,
             mem::size_of::<libc::signalfd_siginfo>(),
         );
-        if s == -1 && errno() != libc::EINTR && errno() != libc::EAGAIN {
-            die_with_error("read signalfd");
+        if s == -1 {
+            let err = io::Error::last_os_error();
+            if !matches!(err.raw_os_error(), Some(libc::EINTR) | Some(libc::EAGAIN)) {
+                die_with_error("read signalfd", err);
+            }
         }
 
         // We may actually get several sigchld compressed into one SIGCHLD, so
@@ -293,10 +308,13 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
         let path = path_to_cstring(&st.lock_files[k].path);
         let fd = tfr_int(|| libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC));
         if fd == -1 {
-            die_with_error(&format!(
-                "Unable to open lock file {}",
-                st.lock_files[k].path.display()
-            ));
+            die_with_error(
+                &format!(
+                    "Unable to open lock file {}",
+                    st.lock_files[k].path.display()
+                ),
+                io::Error::last_os_error(),
+            );
         }
         // SAFETY: open() just handed us this descriptor, so we own it; the
         // lock file below keeps it (and therefore the lock) until this
@@ -312,10 +330,10 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
         };
 
         if tfr_int(|| libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &l)) < 0 {
-            die_with_error(&format!(
-                "Unable to lock file {}",
-                st.lock_files[k].path.display()
-            ));
+            die_with_error(
+                &format!("Unable to lock file {}", st.lock_files[k].path.display()),
+                io::Error::last_os_error(),
+            );
         }
 
         // Keep fd open to hang on to lock
@@ -345,11 +363,14 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
             }
         }
 
-        if child == -1 && errno() != libc::EINTR {
-            if errno() != libc::ECHILD {
-                die_with_error("init wait()");
+        if child == -1 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR) {
+                if err.raw_os_error() != Some(libc::ECHILD) {
+                    die_with_error("init wait()", err);
+                }
+                break;
             }
-            break;
         }
     }
 
@@ -364,11 +385,8 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
 }
 
 fn read_overflowids(st: &mut State) {
-    let uid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowuid"));
-    let uid_data = match uid_data {
-        Some(d) => d,
-        None => die_with_error("Can't read /proc/sys/kernel/overflowuid"),
-    };
+    let uid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowuid"))
+        .unwrap_or_else(|e| die_with_error("Can't read /proc/sys/kernel/overflowuid", e));
 
     // As C's strtol(): the numeric prefix, ignoring the trailing newline, and 0
     // for anything unparseable (which the check below rejects).
@@ -377,11 +395,8 @@ fn read_overflowids(st: &mut State) {
         die("Can't parse /proc/sys/kernel/overflowuid");
     }
 
-    let gid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowgid"));
-    let gid_data = match gid_data {
-        Some(d) => d,
-        None => die_with_error("Can't read /proc/sys/kernel/overflowgid"),
-    };
+    let gid_data = load_file_at(rustix::fs::CWD, Path::new("/proc/sys/kernel/overflowgid"))
+        .unwrap_or_else(|e| die_with_error("Can't read /proc/sys/kernel/overflowgid", e));
 
     // As above.
     st.overflow_gid = c_strtol(&gid_data, 10).0 as libc::gid_t;
@@ -399,7 +414,10 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
         tfr_int(|| unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) });
 
     if ns_fd < 0 {
-        die_with_error(&format!("open /proc/{}/ns failed", dir.display()));
+        die_with_error(
+            &format!("open /proc/{}/ns failed", dir.display()),
+            io::Error::last_os_error(),
+        );
     }
     // SAFETY: openat() just handed us this descriptor, so we own it; it is
     // closed by dropping it at the end of this function.
@@ -478,7 +496,10 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
     // Never gain any more privs during exec
     // SAFETY: PR_SET_NO_NEW_PRIVS takes no pointers.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
-        die_with_error("prctl(PR_SET_NO_NEW_PRIVS) failed");
+        die_with_error(
+            "prctl(PR_SET_NO_NEW_PRIVS) failed",
+            io::Error::last_os_error(),
+        );
     }
 
     // The initial code runs with high permissions, so take lots of care.
@@ -543,7 +564,7 @@ fn probe_unshare_user_try(st: &mut State) {
                 rustix::fs::CWD,
                 Path::new("/sys/module/user_namespace/parameters/enable"),
             );
-            if let Some(enable) = enable {
+            if let Ok(enable) = enable {
                 if enable.first() == Some(&b'N') {
                     disabled = true;
                 }
@@ -556,7 +577,7 @@ fn probe_unshare_user_try(st: &mut State) {
                 rustix::fs::CWD,
                 Path::new("/proc/sys/user/max_user_namespaces"),
             );
-            if let Some(max_user_ns) = max_user_ns {
+            if let Ok(max_user_ns) = max_user_ns {
                 // C compares the NUL-terminated string to "0\n".
                 if CStr::from_bytes_until_nul(&max_user_ns)
                     .map(|c| c == c"0\n")
@@ -613,7 +634,7 @@ fn open_proc_fd(st: &mut State) {
     // SAFETY: the path is a NUL-terminated literal.
     let proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
     if proc_fd == -1 {
-        die_with_error("Can't open /proc");
+        die_with_error("Can't open /proc", io::Error::last_os_error());
     }
     // SAFETY: open() just handed us this descriptor, so `State` owns it from
     // here on; it is closed before the exec (or handed to the mass close in
@@ -636,7 +657,7 @@ fn create_event_fd(st: &State) -> RawFd {
         // SAFETY: eventfd() takes no pointers.
         event_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
         if event_fd == -1 {
-            die_with_error("eventfd()");
+            die_with_error("eventfd()", io::Error::last_os_error());
         }
     }
 
@@ -670,8 +691,7 @@ fn build_clone_flags(st: &mut State) -> c_int {
             if e == Errno::NOENT {
                 die("Cannot create new cgroup namespace because the kernel does not support it");
             } else {
-                set_errno_from(e);
-                die_with_error("stat on /proc/self/ns/cgroup failed");
+                die_with_error("stat on /proc/self/ns/cgroup failed", e);
             }
         }
         clone_flags |= libc::CLONE_NEWCGROUP;
@@ -695,7 +715,7 @@ fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
     // SAFETY: eventfd() takes no pointers.
     let child_wait_fd: RawFd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if child_wait_fd == -1 {
-        die_with_error("eventfd()");
+        die_with_error("eventfd()", io::Error::last_os_error());
     }
     // SAFETY: eventfd() just handed us this descriptor. Each side of the clone
     // below owns its own copy and closes it explicitly once the handshake is
@@ -715,10 +735,7 @@ fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
                 setup_finished_pipe[0] = r.into_raw_fd();
                 setup_finished_pipe[1] = w.into_raw_fd();
             }
-            Err(e) => {
-                set_errno_from(e);
-                die_with_error("pipe2()");
-            }
+            Err(e) => die_with_error("pipe2()", e),
         }
     }
 
@@ -734,8 +751,7 @@ fn join_userns_before_clone(st: &State) {
             if e == Errno::INVAL {
                 die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
             }
-            set_errno_from(e);
-            die_with_error("Joining specified user namespace failed");
+            die_with_error("Joining specified user namespace failed", e);
         }
     }
 }
@@ -764,19 +780,20 @@ fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
     // returns from it on its own stack. Both branches are handled below.
     let pid_raw = unsafe { raw_clone(clone_flags as libc::c_ulong, ptr::null_mut()) };
     if pid_raw == -1 {
+        let err = io::Error::last_os_error();
         if st.opt_unshare_user {
-            if errno() == libc::EINVAL {
+            if err.raw_os_error() == Some(libc::EINVAL) {
                 die("Creating new namespace failed, likely because the kernel does not support user namespaces.");
-            } else if errno() == libc::EPERM {
+            } else if err.raw_os_error() == Some(libc::EPERM) {
                 die("No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'.");
             }
         }
 
-        if errno() == libc::ENOSPC {
+        if err.raw_os_error() == Some(libc::ENOSPC) {
             die("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)");
         }
 
-        die_with_error("Creating new namespace failed");
+        die_with_error("Creating new namespace failed", err);
     }
 
     pid_raw
@@ -810,8 +827,7 @@ fn run_monitor_parent(
         // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
         let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
         if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
-            set_errno_from(e);
-            die_with_error("Setting userns2 failed");
+            die_with_error("Setting userns2 failed", e);
         }
     }
 
@@ -874,8 +890,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, O
         // SAFETY: opt_pidns_fd was handed to us by --pidns and stays open.
         let pidns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_pidns_fd) };
         if let Err(e) = move_into_link_name_space(pidns_fd, Some(LinkNameSpaceType::ProcessID)) {
-            set_errno_from(e);
-            die_with_error("Setting pidns failed");
+            die_with_error("Setting pidns failed", e);
         }
 
         // fork to get the passed in pid ns
@@ -886,8 +901,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, O
             // SAFETY: unsharing the pid ns only affects children forked after
             // this point, and one is forked right below.
             if let Err(e) = unsafe { unshare_unsafe(UnshareFlags::NEWPID) } {
-                set_errno_from(e);
-                die_with_error("unshare pid ns");
+                die_with_error("unshare pid ns", e);
             }
 
             // fork to get the new pid ns
@@ -993,8 +1007,7 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<P
             | MountPropagationFlags::DOWNSTREAM
             | MountPropagationFlags::REC,
     ) {
-        set_errno_from(e);
-        die_with_mount_error("Failed to make / slave");
+        die_with_mount_error("Failed to make / slave", e);
     }
 
     // Create a tmpfs which we will use as / in the namespace
@@ -1005,8 +1018,7 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<P
         MountFlags::NODEV | MountFlags::NOSUID,
         None::<&CStr>,
     ) {
-        set_errno_from(e);
-        die_with_mount_error("Failed to mount tmpfs");
+        die_with_mount_error("Failed to mount tmpfs", e);
     }
 
     // The C used get_current_dir_name(); a failure there yielded NULL, which is
@@ -1019,14 +1031,12 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<P
 
     // Chdir to the new root tmpfs mount.
     if let Err(e) = rustix::process::chdir(base_path) {
-        set_errno_from(e);
-        die_with_error("chdir base_path");
+        die_with_error("chdir base_path", e);
     }
 
     // Create $base_path/newroot and $base_path/oldroot.
     if let Err(e) = mkdir(Path::new("newroot"), Mode::from_bits_retain(0o755)) {
-        set_errno_from(e);
-        die_with_error("Creating newroot failed");
+        die_with_error("Creating newroot failed", e);
     }
 
     // Left on libc: this bind carries MS_SILENT | MS_MGC_VAL alongside
@@ -1046,37 +1056,33 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<P
         )
     } < 0
     {
-        die_with_mount_error("setting up newroot bind");
+        die_with_mount_error("setting up newroot bind", io::Error::last_os_error());
     }
 
     if let Err(e) = mkdir(Path::new("oldroot"), Mode::from_bits_retain(0o755)) {
-        set_errno_from(e);
-        die_with_error("Creating oldroot failed");
+        die_with_error("Creating oldroot failed", e);
     }
 
     let mut i: usize = 0;
     while i < st.opt_tmp_overlay_count {
         let dirname = PathBuf::from(format!("tmp-overlay-upper-{i}"));
         if let Err(e) = mkdir(&dirname, Mode::from_bits_retain(0o755)) {
-            set_errno_from(e);
-            die_with_error("Creating --tmp-overlay upperdir failed");
+            die_with_error("Creating --tmp-overlay upperdir failed", e);
         }
         let dirname = PathBuf::from(format!("tmp-overlay-work-{i}"));
         if let Err(e) = mkdir(&dirname, Mode::from_bits_retain(0o755)) {
-            set_errno_from(e);
-            die_with_error("Creating --tmp-overlay workdir failed");
+            die_with_error("Creating --tmp-overlay workdir failed", e);
         }
         i += 1;
     }
 
     // SAFETY: both paths are NUL-terminated and name directories that exist.
     if unsafe { pivot_root(base_path, Path::new("oldroot")) } != 0 {
-        die_with_error("pivot_root");
+        die_with_error("pivot_root", io::Error::last_os_error());
     }
 
     if let Err(e) = rustix::process::chdir(Path::new("/")) {
-        set_errno_from(e);
-        die_with_error("chdir / (base path)");
+        die_with_error("chdir / (base path)", e);
     }
 
     (old_umask, old_cwd)
@@ -1092,13 +1098,11 @@ fn pivot_into_newroot() {
         Path::new("oldroot"),
         MountPropagationFlags::SILENT | MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
     ) {
-        set_errno_from(e);
-        die_with_mount_error("Failed to make old root rprivate");
+        die_with_mount_error("Failed to make old root rprivate", e);
     }
 
     if let Err(e) = unmount(Path::new("oldroot"), UnmountFlags::DETACH) {
-        set_errno_from(e);
-        die_with_error("unmount old root");
+        die_with_error("unmount old root", e);
     }
 
     // Second pivot: make /newroot the real root and get rid of /oldroot.
@@ -1107,32 +1111,28 @@ fn pivot_into_newroot() {
         let oldrootfd =
             tfr_int(|| unsafe { libc::open(c"/".as_ptr(), libc::O_DIRECTORY | libc::O_RDONLY) });
         if oldrootfd < 0 {
-            die_with_error("can't open /");
+            die_with_error("can't open /", io::Error::last_os_error());
         }
         // SAFETY: open() just handed us this descriptor, so we own it; it is
         // closed by dropping it at the end of this block.
         let oldrootfd = unsafe { OwnedFd::from_raw_fd(oldrootfd) };
         if let Err(e) = rustix::process::chdir(Path::new("/newroot")) {
-            set_errno_from(e);
-            die_with_error("chdir /newroot");
+            die_with_error("chdir /newroot", e);
         }
         // put_old may be the same directory as new_root; the kernel only checks
         // that old_root is accessible from new_root.
         // SAFETY: both paths are NUL-terminated literals.
         if unsafe { pivot_root(Path::new("."), Path::new(".")) } != 0 {
-            die_with_error("pivot_root(/newroot)");
+            die_with_error("pivot_root(/newroot)", io::Error::last_os_error());
         }
         if let Err(e) = rustix::process::fchdir(oldrootfd.as_fd()) {
-            set_errno_from(e);
-            die_with_error("fchdir to oldroot");
+            die_with_error("fchdir to oldroot", e);
         }
         if let Err(e) = unmount(Path::new("."), UnmountFlags::DETACH) {
-            set_errno_from(e);
-            die_with_error("umount old root");
+            die_with_error("umount old root", e);
         }
         if let Err(e) = rustix::process::chdir(Path::new("/")) {
-            set_errno_from(e);
-            die_with_error("chdir /");
+            die_with_error("chdir /", e);
         }
     }
 }
@@ -1145,8 +1145,7 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
         // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
         let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
         if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
-            set_errno_from(e);
-            die_with_error("Setting userns2 failed");
+            die_with_error("Setting userns2 failed", e);
         }
     }
 
@@ -1167,23 +1166,24 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
             });
 
             if sysctl_fd < 0 {
-                die_with_error("cannot open /proc/sys/user/max_user_namespaces");
+                die_with_error(
+                    "cannot open /proc/sys/user/max_user_namespaces",
+                    io::Error::last_os_error(),
+                );
             }
             // SAFETY: openat() just handed us this descriptor, so we own it;
             // it is closed by dropping it below.
             let sysctl_fd = unsafe { OwnedFd::from_raw_fd(sysctl_fd) };
 
-            if !write_to_fd(sysctl_fd.as_fd(), b"1") {
-                die_with_error("sysctl user.max_user_namespaces = 1");
-            }
+            write_to_fd(sysctl_fd.as_fd(), b"1")
+                .unwrap_or_else(|e| die_with_error("sysctl user.max_user_namespaces = 1", e));
             drop(sysctl_fd);
         }
 
         // SAFETY: this is the sandbox process, which does its remaining setup
         // inside the new user namespace by design.
         if let Err(e) = unsafe { unshare_unsafe(UnshareFlags::NEWUSER) } {
-            set_errno_from(e);
-            die_with_error("unshare user ns");
+            die_with_error("unshare user ns", e);
         }
 
         // We're in a new user namespace, we got back the bounding set, clear it.
@@ -1250,8 +1250,7 @@ fn restore_umask_and_enter_cwd(
     let mut new_cwd: PathBuf = PathBuf::from("/");
     if let Some(chdir_path) = &st.opt_chdir_path {
         if let Err(e) = rustix::process::chdir(chdir_path) {
-            set_errno_from(e);
-            die_with_error(&format!("Can't chdir to {}", chdir_path.display()));
+            die_with_error(&format!("Can't chdir to {}", chdir_path.display()), e);
         }
         new_cwd = chdir_path.clone();
     } else if old_cwd
@@ -1279,11 +1278,14 @@ fn restore_umask_and_enter_cwd(
 
     // SAFETY: setsid() takes no pointers.
     if st.opt_new_session && unsafe { libc::setsid() } == -1 {
-        die_with_error("setsid");
+        die_with_error("setsid", io::Error::last_os_error());
     }
 
     if !utils::label_exec(opt_exec_label_opt(st)) {
-        die_with_error(&format!("label_exec {}", cmd[0].to_string_lossy()));
+        die_with_error(
+            &format!("label_exec {}", cmd[0].to_string_lossy()),
+            io::Error::last_os_error(),
+        );
     }
 }
 
@@ -1299,7 +1301,7 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
         // child only runs async-signal-safe work before its own exec/exit.
         let pid1 = unsafe { libc::fork() };
         if pid1 == -1 {
-            die_with_error("Can't fork for pid 1");
+            die_with_error("Can't fork for pid 1", io::Error::last_os_error());
         }
 
         if pid1 != 0 {
@@ -1387,15 +1389,15 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
     // SAFETY: `cmd_argv` is NULL-terminated and every pointer in it (plus
     // `exec_path`) borrows a live CString in `cmd`/`st.opt_argv0`.
     if unsafe { libc::execvp(exec_path, cmd_argv.as_ptr()) } == -1 {
+        // Captured before the write below, which would clobber errno.
+        let err = io::Error::last_os_error();
         if setup_finished_pipe[1] != -1 {
-            let saved_errno = errno();
             let data: u8 = 0;
             // SAFETY: as above; execvp() failed, so the fd is still open.
             let fd = unsafe { BorrowedFd::borrow_raw(setup_finished_pipe[1]) };
             let _res = write_to_fd(fd, std::slice::from_ref(&data));
-            set_errno(saved_errno);
         }
-        die_with_error(&format!("execvp {}", cmd[0].to_string_lossy()));
+        die_with_error(&format!("execvp {}", cmd[0].to_string_lossy()), err);
     }
 
     0

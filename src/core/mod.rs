@@ -40,8 +40,12 @@
 // come off the command line through the `c_strtol`/`c_strtoul` helpers, which
 // reproduce what C's `strtol`/`strtoul` would have accepted.
 //
-// This module itself holds only the pieces every submodule shares: the errno
-// bridge, the EINTR retry helpers, and the handful of C constants.
+// Failures are carried as `io::Result` / `io::Error` and handed to the
+// `die_with_*` family explicitly; the only errno left is what a raw libc call
+// sets, read back through `io::Error::last_os_error()` at the call itself.
+//
+// This module itself holds only the pieces every submodule shares: the EINTR
+// retry helpers and the handful of C constants.
 
 mod args;
 mod caps;
@@ -53,32 +57,15 @@ mod state;
 pub use lifecycle::run;
 
 use std::ffi::c_int;
-
-use rustix::io::Errno;
-
-// ---------------------------------------------------------------------------
-// errno helpers (utils keeps its own private ones)
-// ---------------------------------------------------------------------------
-fn errno() -> c_int {
-    unsafe { *libc::__errno_location() }
-}
-
-fn set_errno(e: c_int) {
-    unsafe { *libc::__errno_location() = e }
-}
-
-// Bridge a rustix error back into the C-style errno that the surrounding code
-// (and errno()/die_with_error()/die_with_mount_error()) reads. This keeps the
-// error contract identical when a syscall goes through rustix instead of libc.
-fn set_errno_from(e: Errno) {
-    set_errno(e.raw_os_error());
-}
+use std::io;
 
 // Retry a syscall returning an int on EINTR (mirrors TEMP_FAILURE_RETRY).
+// `last_os_error()` is read only right after the call reported its failure
+// sentinel, which is the one point at which errno is meaningful.
 fn tfr_int(mut f: impl FnMut() -> c_int) -> c_int {
     loop {
         let r = f();
-        if r == -1 && errno() == libc::EINTR {
+        if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
         return r;
@@ -88,7 +75,7 @@ fn tfr_int(mut f: impl FnMut() -> c_int) -> c_int {
 fn tfr_ssize(mut f: impl FnMut() -> libc::ssize_t) -> libc::ssize_t {
     loop {
         let r = f();
-        if r == -1 && errno() == libc::EINTR {
+        if r == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
         return r;

@@ -485,11 +485,8 @@ fn expand_args(
             let the_fd = take_fd_arg(the_fd);
 
             // st.opt_args_data owns the raw stream the arguments are cut from.
-            let data = load_file_data(the_fd.as_fd());
-            let data = match data {
-                Some(d) => d,
-                None => die_with_error("Can't read --args data"),
-            };
+            let data = load_file_data(the_fd.as_fd())
+                .unwrap_or_else(|e| die_with_error("Can't read --args data", e));
             // load_file_data always adds a nul terminator; `data_len` is the
             // byte count without it.
             let data_len = data.len() - 1;
@@ -944,7 +941,7 @@ fn try_id_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             st.opt_file_label = Some(vals[0].clone());
             utils::die_unless_label_valid(&vals[0]);
             if !utils::label_create_file(Some(&vals[0])) {
-                die_with_error("--file-label setup failed");
+                die_with_error("--file-label setup failed", std::io::Error::last_os_error());
             }
         }
         "uid" => set_sandbox_uid(st, &vals[0]),

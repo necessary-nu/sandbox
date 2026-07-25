@@ -5,10 +5,10 @@ use crate::utils;
 use utils::{die, die_with_error, load_file_data};
 
 use std::ffi::{c_ulong, c_ushort};
+use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::ptr;
 
-use super::errno;
 use super::state::{SeccompProgram, State};
 
 // Takes the descriptor by value: it is read to EOF and then closed by dropping
@@ -16,17 +16,13 @@ use super::state::{SeccompProgram, State};
 pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
     // load_file_data returns the buffer with an added trailing NUL; the C `len`
     // out-param is the byte count without that terminator.
-    let data = load_file_data(fd.as_fd());
-
-    let data = match data {
-        Some(d) => d,
-        None => die_with_error("Can't read seccomp data"),
-    };
+    let data =
+        load_file_data(fd.as_fd()).unwrap_or_else(|e| die_with_error("Can't read seccomp data", e));
     let len = data.len() - 1;
 
     drop(fd);
 
-    if len % 8 != 0 {
+    if !len.is_multiple_of(8) {
         die("Invalid seccomp data, must be multiple of 8");
     }
 
@@ -58,14 +54,15 @@ pub(super) unsafe fn seccomp_programs_apply(st: &State) {
             &program.program as *const libc::sock_fprog,
         ) != 0
         {
-            if errno() == libc::EINVAL {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINVAL) {
                 die("Unable to set up system call filtering as requested: \
                      prctl(PR_SET_SECCOMP) reported EINVAL. \
                      (Hint: this requires a kernel configured with \
                      CONFIG_SECCOMP and CONFIG_SECCOMP_FILTER.)");
             }
 
-            die_with_error("prctl(PR_SET_SECCOMP)");
+            die_with_error("prctl(PR_SET_SECCOMP)", err);
         }
     }
 }

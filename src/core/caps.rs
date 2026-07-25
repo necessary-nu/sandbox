@@ -7,12 +7,12 @@ use crate::utils;
 use utils::{die, die_with_error, path_to_cstring, write_file_at};
 
 use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
+use std::io;
 use std::mem;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use super::errno;
 use super::state::State;
 
 // _LINUX_CAPABILITY_VERSION_3 from <linux/capability.h>.
@@ -118,11 +118,12 @@ pub(super) fn drop_all_caps(st: &State, keep_requested_caps: bool) {
     // SAFETY: capset() only reads the header and the two-element data array,
     // both of which are locals of the layout the kernel expects (version 3).
     if unsafe { capset(&hdr, data.as_ptr()) } < 0 {
+        let err = io::Error::last_os_error();
         // We still try to drop privileges for the init process unconditionally.
         // Since due to the systemd seccomp filter that will fail, ignore it.
-        if errno() == libc::EPERM && st.real_uid == 0 {
+        if err.raw_os_error() == Some(libc::EPERM) && st.real_uid == 0 {
         } else {
-            die_with_error("capset failed");
+            die_with_error("capset failed", err);
         }
     }
 }
@@ -137,7 +138,7 @@ fn has_caps() -> bool {
     // SAFETY: capget() fills in the two-element data array we pass, which has
     // exactly the layout version 3 of the interface expects.
     if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
-        die_with_error("capget failed");
+        die_with_error("capget failed", io::Error::last_os_error());
     }
 
     data[0].permitted != 0 || data[1].permitted != 0
@@ -170,16 +171,22 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
                     0,
                 )
             };
-            if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
-                die_with_error(&format!("Adding ambient capability {cap}"));
+            if res == -1 {
+                let err = io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                    die_with_error(&format!("Adding ambient capability {cap}"), err);
+                }
             }
         }
 
         if !keep && do_cap_bounding {
             // SAFETY: this prctl() form takes only integer arguments.
             let res = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
-            if res == -1 && !(errno() == libc::EINVAL || errno() == libc::EPERM) {
-                die_with_error(&format!("Dropping capability {cap} from bounds"));
+            if res == -1 {
+                let err = io::Error::last_os_error();
+                if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::EPERM)) {
+                    die_with_error(&format!("Dropping capability {cap} from bounds"), err);
+                }
             }
         }
 
@@ -222,7 +229,7 @@ pub(super) fn acquire_privs(st: &mut State) {
 
         // SAFETY: as in has_caps().
         if unsafe { capget(&mut hdr, data.as_mut_ptr()) } < 0 {
-            die_with_error("capget (for uid == 0) failed");
+            die_with_error("capget (for uid == 0) failed", io::Error::last_os_error());
         }
 
         st.requested_caps[0] = data[0].effective;
@@ -244,11 +251,17 @@ pub(super) fn switch_to_user_with_privs(st: &State) {
         // SAFETY: setuid()/setgid() take an id by value and change only this
         // (single-threaded) process's credentials.
         if st.opt_sandbox_uid != st.real_uid && unsafe { libc::setuid(st.opt_sandbox_uid) } < 0 {
-            die_with_error(&format!("unable to switch to uid {}", st.opt_sandbox_uid));
+            die_with_error(
+                &format!("unable to switch to uid {}", st.opt_sandbox_uid),
+                io::Error::last_os_error(),
+            );
         }
 
         if st.opt_sandbox_gid != st.real_gid && unsafe { libc::setgid(st.opt_sandbox_gid) } < 0 {
-            die_with_error(&format!("unable to switch to gid {}", st.opt_sandbox_gid));
+            die_with_error(
+                &format!("unable to switch to gid {}", st.opt_sandbox_gid),
+                io::Error::last_os_error(),
+            );
         }
     }
 }
@@ -261,7 +274,7 @@ pub(super) fn drop_privs(st: &State, keep_requested_caps: bool) {
     // owned by the user instead of root.
     // SAFETY: this prctl() form takes only integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) } != 0 {
-        die_with_error("can't set dumpable");
+        die_with_error("can't set dumpable", io::Error::last_os_error());
     }
 }
 
@@ -290,7 +303,10 @@ pub(super) fn write_uid_gid_map(
     let dir_c = path_to_cstring(&dir);
     let dir_fd = unsafe { libc::openat(st.proc_fd().as_raw_fd(), dir_c.as_ptr(), libc::O_PATH) };
     if dir_fd < 0 {
-        die_with_error(&format!("open /proc/{} failed", dir.display()));
+        die_with_error(
+            &format!("open /proc/{} failed", dir.display()),
+            io::Error::last_os_error(),
+        );
     }
     let dir_fd = unsafe { OwnedFd::from_raw_fd(dir_fd) };
 
@@ -315,19 +331,19 @@ pub(super) fn write_uid_gid_map(
         CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
     };
 
-    if !write_file_at(dir_fd.as_fd(), Path::new("uid_map"), Some(&uid_map)) {
-        die_with_error("setting up uid map");
-    }
+    write_file_at(dir_fd.as_fd(), Path::new("uid_map"), Some(&uid_map))
+        .unwrap_or_else(|e| die_with_error("setting up uid map", e));
 
-    if deny_groups && !write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(c"deny\n")) {
-        // If /proc/[pid]/setgroups does not exist, assume we are running a linux
-        // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
-        if errno() != libc::ENOENT {
-            die_with_error("error writing to setgroups");
+    if deny_groups {
+        if let Err(e) = write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(c"deny\n")) {
+            // If /proc/[pid]/setgroups does not exist, assume we are running a linux
+            // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
+            if e.raw_os_error() != Some(libc::ENOENT) {
+                die_with_error("error writing to setgroups", e);
+            }
         }
     }
 
-    if !write_file_at(dir_fd.as_fd(), Path::new("gid_map"), Some(&gid_map)) {
-        die_with_error("setting up gid map");
-    }
+    write_file_at(dir_fd.as_fd(), Path::new("gid_map"), Some(&gid_map))
+        .unwrap_or_else(|e| die_with_error("setting up gid map", e));
 }

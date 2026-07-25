@@ -12,11 +12,16 @@
 // the `fdwalk` callback, which is handed every open descriptor of the process
 // by number so that the caller can close ones it does not own.
 //
+// Fallible helpers return `io::Result`: a failing syscall hands its
+// `rustix::io::Errno` straight back to the caller (as an `io::Error`) instead
+// of leaving it in the C global, and the `die_with_*` family takes the error it
+// is to report as an argument.
+//
 // `c_int` survives only where a value really is handed to (or comes back from)
-// libc: errno itself, `strerror`, and the `setenv` overwrite flag.
+// libc: the `setenv` overwrite flag and the raw `pivot_root` status.
 
 use std::ffi::{c_int, c_void, CStr, CString};
-use std::io::{IoSlice, IoSliceMut};
+use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -31,41 +36,20 @@ use rustix::net::{
     UCred,
 };
 
-fn errno() -> c_int {
-    // Reading errno needs no `unsafe`: `last_os_error` is exactly
-    // `*__errno_location()` behind a safe wrapper. It is infallibly built from
-    // the raw value, so `raw_os_error` is always `Some`.
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-}
-
-fn set_errno(e: c_int) {
-    // SAFETY: there is no safe way to *write* errno (`io::Error` only reads
-    // it), so the thread-local slot is assigned through libc. The pointer
-    // returned by `__errno_location` is always valid for the calling thread
-    // and the write is to a plain `int`.
-    unsafe { *libc::__errno_location() = e }
-}
-
-fn strerror(errsv: c_int) -> String {
-    // SAFETY: `strerror` returns a pointer to a valid, NUL-terminated,
-    // statically-lived (or thread-local) string for any int argument; it is
-    // copied out immediately.
-    //
-    // `io::Error::from_raw_os_error(e).to_string()` is *not* a substitute: it
-    // renders as "Invalid argument (os error 22)", whereas this tool's diagnostics
-    // (which the test suite matches on) must read exactly "Invalid argument".
-    unsafe {
-        CStr::from_ptr(libc::strerror(errsv))
-            .to_string_lossy()
-            .into_owned()
+/// An OS error rendered the way C's `strerror` rendered it: the bare message,
+/// with none of the ` (os error N)` suffix that `io::Error`'s `Display` appends.
+/// This tool's diagnostics (which the test suite matches on) must read exactly
+/// "Invalid argument", not "Invalid argument (os error 22)".
+pub fn error_message(err: &io::Error) -> String {
+    let text = err.to_string();
+    // Only an OS error carries the suffix, and it is always the tail of the
+    // rendering; anything else (an `ErrorKind`-only error) is left alone.
+    if err.raw_os_error().is_some() && text.ends_with(')') {
+        if let Some(cut) = text.rfind(" (os error ") {
+            return text[..cut].to_owned();
+        }
     }
-}
-
-// Bridge a rustix error back into the C-style errno that the surrounding code
-// (and errno()/die_with_error()) reads. The linux_raw backend does not touch
-// the libc errno, so we set it explicitly to preserve the -1/errno contract.
-fn set_errno_from(e: rustix::io::Errno) {
-    set_errno(e.raw_os_error());
+    text
 }
 
 // Path helpers live in `crate::path`; re-exported so callers can keep
@@ -99,15 +83,17 @@ pub fn warn(message: &str) {
     log(libc::LOG_WARNING, message);
 }
 
-pub fn die_with_error(message: &str) -> ! {
-    let errsv = errno();
-    log_message(libc::LOG_ERR, message, Some(&strerror(errsv)));
+// The error to report is passed in rather than read out of a global; `Into` so
+// that a caller can hand over either an `io::Error` or a `rustix::io::Errno`.
+pub fn die_with_error(message: &str, err: impl Into<io::Error>) -> ! {
+    let err = err.into();
+    log_message(libc::LOG_ERR, message, Some(&error_message(&err)));
     process::exit(1);
 }
 
-pub fn die_with_mount_error(message: &str) -> ! {
-    let errsv = errno();
-    log_message(libc::LOG_ERR, message, Some(&mount_strerror(errsv)));
+pub fn die_with_mount_error(message: &str, err: impl Into<io::Error>) -> ! {
+    let err = err.into();
+    log_message(libc::LOG_ERR, message, Some(&mount_error_message(&err)));
     process::exit(1);
 }
 
@@ -133,7 +119,7 @@ pub fn fork_intermediate_child() {
     // the child returns immediately and the parent only calls `exit`.
     let pid = unsafe { libc::fork() };
     if pid == -1 {
-        die_with_error("Can't fork for --pidns");
+        die_with_error("Can't fork for --pidns", io::Error::last_os_error());
     }
 
     // The parent process is not needed.
@@ -166,7 +152,7 @@ pub fn xclearenv() {
     // is why std's own `set_var`/`remove_var` are being made `unsafe` too;
     // The sandbox is single-threaded at these call sites.
     if unsafe { libc::clearenv() } != 0 {
-        die_with_error("clearenv failed");
+        die_with_error("clearenv failed", io::Error::last_os_error());
     }
 }
 
@@ -294,8 +280,8 @@ pub fn fdwalk(proc_fd: BorrowedFd<'_>, cb: &mut dyn FnMut(RawFd)) {
     }
 }
 
-// Returns false and sets errno on error, ENOSPC on short write.
-pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> bool {
+// Fails with ENOSPC on a short write.
+pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> io::Result<()> {
     let mut off = 0usize;
     let mut len = content.len();
 
@@ -303,80 +289,51 @@ pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> bool {
         match rustix::io::write(fd, &content[off..]) {
             Ok(0) => {
                 // Unexpected short write, should not happen when writing to a file.
-                set_errno(libc::ENOSPC);
-                return false;
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
             }
             Ok(n) => {
                 len -= n;
                 off += n;
             }
             Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => {
-                set_errno_from(e);
-                return false;
-            }
+            Err(e) => return Err(e.into()),
         }
     }
 
-    true
+    Ok(())
 }
 
-// Returns false and sets errno on error, ENOSPC on short write.
-pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -> bool {
-    let fd = match retry_on_intr(|| {
+// Fails with ENOSPC on a short write.
+pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -> io::Result<()> {
+    let fd = retry_on_intr(|| {
         rustix::fs::openat(dfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            return false;
-        }
-    };
+    })?;
 
-    let mut res = true;
-    if let Some(content) = content {
-        res = write_to_fd(fd.as_fd(), content.to_bytes());
+    // The descriptor is closed by dropping it on the way out, on both paths.
+    match content {
+        Some(content) => write_to_fd(fd.as_fd(), content.to_bytes()),
+        None => Ok(()),
     }
-
-    // Preserve the errno from the write across the (rustix) close on drop.
-    let errsv = errno();
-    drop(fd);
-    set_errno(errsv);
-
-    res
 }
 
-// Returns false and sets errno on error, ENOSPC on short write.
-pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> bool {
+// Fails with ENOSPC on a short write.
+pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> io::Result<()> {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
-    let fd = match retry_on_intr(|| {
+    let fd = retry_on_intr(|| {
         rustix::fs::open(
             path,
             OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
             Mode::from_bits_retain(mode as _),
         )
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            return false;
-        }
-    };
+    })?;
 
-    let mut res = true;
-    if let Some(content) = content {
-        res = write_to_fd(fd.as_fd(), content.to_bytes());
+    match content {
+        Some(content) => write_to_fd(fd.as_fd(), content.to_bytes()),
+        None => Ok(()),
     }
-
-    let errsv = errno();
-    drop(fd);
-    set_errno(errsv);
-
-    res
 }
 
-// Returns false and sets errno on error.
-pub fn ensure_file(path: &Path, mode: libc::mode_t) -> bool {
+pub fn ensure_file(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
     // acceptable mount point; a dangling symlink shows up as S_ISLNK.
@@ -384,85 +341,60 @@ pub fn ensure_file(path: &Path, mode: libc::mode_t) -> bool {
         if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
             && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
         {
-            return true;
+            return Ok(());
         }
     }
 
-    if !create_file(path, mode, None) && errno() != libc::EEXIST {
-        return false;
+    match create_file(path, mode, None) {
+        // Someone else won the race; the file we wanted is there either way.
+        Err(e) if e.raw_os_error() != Some(libc::EEXIST) => Err(e),
+        _ => Ok(()),
     }
-
-    true
 }
 
 const BUFSIZE: usize = 8192;
 
-// Returns false and sets errno on error, ENOSPC on short write.
-pub fn copy_file_data(sfd: BorrowedFd<'_>, dfd: BorrowedFd<'_>) -> bool {
+// Fails with ENOSPC on a short write.
+pub fn copy_file_data(sfd: BorrowedFd<'_>, dfd: BorrowedFd<'_>) -> io::Result<()> {
     let mut buffer = [0u8; BUFSIZE];
 
     loop {
         let bytes_read = match rustix::io::read(sfd, &mut buffer) {
             Ok(n) => n,
             Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => {
-                set_errno_from(e);
-                return false;
-            }
+            Err(e) => return Err(e.into()),
         };
 
         if bytes_read == 0 {
             break;
         }
 
-        if !write_to_fd(dfd, &buffer[..bytes_read]) {
-            return false;
-        }
+        write_to_fd(dfd, &buffer[..bytes_read])?;
     }
 
-    true
+    Ok(())
 }
 
-// Returns false and sets errno on error, ENOSPC on short write.
-pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> bool {
-    let sfd = match retry_on_intr(|| {
+// Fails with ENOSPC on a short write.
+pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> io::Result<()> {
+    let sfd = retry_on_intr(|| {
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            return false;
-        }
-    };
+    })?;
 
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
-    let dfd = match retry_on_intr(|| {
+    let dfd = retry_on_intr(|| {
         rustix::fs::open(
             dst_path,
             OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
             Mode::from_bits_retain(mode as _),
         )
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            drop(sfd);
-            return false;
-        }
-    };
+    })?;
 
-    let res = copy_file_data(sfd.as_fd(), dfd.as_fd());
-
-    let errsv = errno();
-    drop(sfd);
-    drop(dfd);
-    set_errno(errsv);
-
-    res
+    copy_file_data(sfd.as_fd(), dfd.as_fd())
 }
 
-// Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_data(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
+// Always ensures a terminating zero.
+pub fn load_file_data(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     let mut data: Vec<u8> = Vec::new();
     let mut data_read: libc::ssize_t = 0;
     let mut data_len: libc::ssize_t = 4080;
@@ -471,8 +403,7 @@ pub fn load_file_data(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     loop {
         if data_len == data_read + 1 {
             if data_len > libc::ssize_t::MAX / 2 {
-                set_errno(libc::EFBIG);
-                return None;
+                return Err(io::Error::from_raw_os_error(libc::EFBIG));
             }
 
             data_len *= 2;
@@ -481,13 +412,8 @@ pub fn load_file_data(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
 
         let start = data_read as usize;
         let count = (data_len - data_read - 1) as usize;
-        let res = match retry_on_intr(|| rustix::io::read(fd, &mut data[start..start + count])) {
-            Ok(n) => n as libc::ssize_t,
-            Err(e) => {
-                set_errno_from(e);
-                return None;
-            }
-        };
+        let res = retry_on_intr(|| rustix::io::read(fd, &mut data[start..start + count]))?
+            as libc::ssize_t;
 
         data_read += res;
 
@@ -499,76 +425,55 @@ pub fn load_file_data(fd: BorrowedFd<'_>) -> Option<Vec<u8>> {
     data[data_read as usize] = 0;
     data.truncate(data_read as usize + 1);
 
-    Some(data)
+    Ok(data)
 }
 
-// Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_at(dfd: BorrowedFd<'_>, path: &Path) -> Option<Vec<u8>> {
-    let fd = match retry_on_intr(|| {
+// Always ensures a terminating zero.
+pub fn load_file_at(dfd: BorrowedFd<'_>, path: &Path) -> io::Result<Vec<u8>> {
+    let fd = retry_on_intr(|| {
         rustix::fs::openat(dfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            return None;
-        }
-    };
+    })?;
 
-    let data = load_file_data(fd.as_fd());
-
-    let errsv = errno();
-    drop(fd);
-    set_errno(errsv);
-
-    data
+    load_file_data(fd.as_fd())
 }
 
-// The file-type bits (S_IFMT) of `pathname`, or None with errno set on error.
-pub fn get_file_mode(pathname: &Path) -> Option<u32> {
-    let buf = match rustix::fs::stat(pathname) {
-        Ok(buf) => buf,
-        Err(e) => {
-            set_errno_from(e);
-            return None;
-        }
-    };
+// The file-type bits (S_IFMT) of `pathname`.
+pub fn get_file_mode(pathname: &Path) -> io::Result<u32> {
+    let buf = rustix::fs::stat(pathname)?;
 
-    Some((buf.st_mode & libc::S_IFMT) as u32)
+    Ok((buf.st_mode & libc::S_IFMT) as u32)
 }
 
-// Returns false and sets errno on error.
-pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> bool {
+pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
     // NFS). We follow symlinks: it's OK if path is a symlink to a directory.
     if let Ok(buf) = rustix::fs::stat(path) {
         if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-            set_errno(libc::ENOTDIR);
-            return false;
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
 
-        return true;
+        return Ok(());
     }
 
-    if let Err(e) = rustix::fs::mkdir(path, Mode::from_bits_retain(mode as _)) {
-        set_errno_from(e);
-        if e != rustix::io::Errno::EXIST {
-            return false;
-        }
+    match rustix::fs::mkdir(path, Mode::from_bits_retain(mode as _)) {
+        // Someone else won the race; the directory we wanted is there either way.
+        Err(e) if e != rustix::io::Errno::EXIST => Err(e.into()),
+        _ => Ok(()),
     }
-
-    true
 }
 
-// Returns false and sets errno on error.
-pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool) -> bool {
+pub fn mkdir_with_parents(
+    pathname: &Path,
+    mode: libc::mode_t,
+    create_last: bool,
+) -> io::Result<()> {
     // The C code worked on a mutable copy of the path, NUL-terminating it at
     // the separator it had reached and handing that prefix to ensure_dir();
     // here the prefix is simply a subslice of the path's bytes.
     let fn_ = path_bytes(pathname);
     if fn_.is_empty() {
-        set_errno(libc::EINVAL);
-        return false;
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
     }
 
     let mut p = 0usize;
@@ -588,9 +493,7 @@ pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool
         }
 
         let elem = path_from_bytes(&fn_[..p]);
-        if !ensure_dir(elem, mode) {
-            return false;
-        }
+        ensure_dir(elem, mode)?;
 
         if !at_end {
             p += 1;
@@ -602,7 +505,7 @@ pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool
         }
     }
 
-    true
+    Ok(())
 }
 
 // Send a ucred with current pid/uid/gid over a socket, read back with
@@ -620,31 +523,22 @@ pub fn send_pid_on_socket(sockfd: BorrowedFd<'_>) {
     };
     cmsg_buf.push(SendAncillaryMessage::ScmCredentials(cred));
 
-    if let Err(e) = retry_on_intr(|| sendmsg(sockfd, &iov, &mut cmsg_buf, SendFlags::empty())) {
-        set_errno_from(e);
-        die_with_error("Can't send pid");
-    }
+    retry_on_intr(|| sendmsg(sockfd, &iov, &mut cmsg_buf, SendFlags::empty()))
+        .unwrap_or_else(|e| die_with_error("Can't send pid", e));
 }
 
 // Both ends are returned owned: the caller closes each by dropping it.
 pub fn create_pid_socketpair() -> (OwnedFd, OwnedFd) {
-    let (sock0, sock1) = match socketpair(
+    let (sock0, sock1) = socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
         SocketFlags::CLOEXEC,
         None,
-    ) {
-        Ok(pair) => pair,
-        Err(e) => {
-            set_errno_from(e);
-            die_with_error("Can't create intermediate pids socket");
-        }
-    };
+    )
+    .unwrap_or_else(|e| die_with_error("Can't create intermediate pids socket", e));
 
-    if let Err(e) = rustix::net::sockopt::set_socket_passcred(sock0.as_fd(), true) {
-        set_errno_from(e);
-        die_with_error("Can't set SO_PASSCRED");
-    }
+    rustix::net::sockopt::set_socket_passcred(sock0.as_fd(), true)
+        .unwrap_or_else(|e| die_with_error("Can't set SO_PASSCRED", e));
 
     (sock0, sock1)
 }
@@ -656,10 +550,8 @@ pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmCredentials(1))];
     let mut cmsg_buf = RecvAncillaryBuffer::new(&mut space);
 
-    if let Err(e) = retry_on_intr(|| recvmsg(sockfd, &mut iov, &mut cmsg_buf, RecvFlags::empty())) {
-        set_errno_from(e);
-        die_with_error("Can't read pid from socket");
-    }
+    retry_on_intr(|| recvmsg(sockfd, &mut iov, &mut cmsg_buf, RecvFlags::empty()))
+        .unwrap_or_else(|e| die_with_error("Can't read pid from socket", e));
 
     // No ancillary data at all corresponds to the C `msg_controllen == 0` case.
     let mut saw_any = false;
@@ -677,17 +569,11 @@ pub fn read_pid_from_socket(sockfd: BorrowedFd<'_>) -> libc::pid_t {
     die("No pid returned on socket");
 }
 
-// Sets errno on error (== None), always ensures terminating zero.
-pub fn readlink_malloc(pathname: &Path) -> Option<PathBuf> {
+pub fn readlink_malloc(pathname: &Path) -> io::Result<PathBuf> {
     // rustix::fs::readlink grows its buffer internally and returns a NUL-
     // terminated CString of the link target (never containing an interior NUL).
-    match rustix::fs::readlink(pathname, Vec::new()) {
-        Ok(target) => Some(path_from_vec(target.into_bytes())),
-        Err(e) => {
-            set_errno_from(e);
-            None
-        }
-    }
+    let target = rustix::fs::readlink(pathname, Vec::new())?;
+    Ok(path_from_vec(target.into_bytes()))
 }
 
 /// Invoke `clone(2)` directly, bypassing glibc's wrapper (and therefore its
@@ -758,19 +644,18 @@ pub fn label_exec(_exec_label: Option<&CStr>) -> bool {
     true
 }
 
-// Like strerror(), but specialized for a failed mount(2) call.
-pub fn mount_strerror(errsv: c_int) -> String {
-    match errsv {
-        libc::ENOSPC => {
-            // "No space left on device" misleads users into thinking there is
-            // some sort of disk-space problem, but mount(2) uses that errno
-            // value to mean something more like "limit exceeded".
-            "Limit exceeded (ENOSPC). (Hint: Check that /proc/sys/fs/mount-max \
-             is sufficient, typically 100000)"
-                .to_string()
-        }
-        _ => strerror(errsv),
+// Like error_message(), but specialized for a failed mount(2) call.
+pub fn mount_error_message(err: &io::Error) -> String {
+    if err.raw_os_error() == Some(libc::ENOSPC) {
+        // "No space left on device" misleads users into thinking there is
+        // some sort of disk-space problem, but mount(2) uses that errno
+        // value to mean something more like "limit exceeded".
+        return "Limit exceeded (ENOSPC). (Hint: Check that /proc/sys/fs/mount-max \
+                is sufficient, typically 100000)"
+            .to_string();
     }
+
+    error_message(err)
 }
 
 // The C struct carries an explicit `size` (capacity) alongside `str` and
@@ -804,7 +689,7 @@ pub fn strappend(dest: &mut StringBuilder, src: &CStr) {
 
 // C's varargs strappendf: callers pre-format and pass the result.
 pub fn strappendf(dest: &mut StringBuilder, formatted: &str) {
-    let src = CString::new(formatted).unwrap_or_else(|_| die_with_error("vsnprintf"));
+    let src = CString::new(formatted).unwrap_or_else(|e| die_with_error("vsnprintf", e));
     strappend(dest, &src);
 }
 
@@ -915,13 +800,24 @@ mod tests {
     }
 
     #[test]
-    fn test_mount_strerror() {
+    fn test_mount_error_message() {
         // ENOSPC gets the special "limit exceeded" wording.
-        let enospc = mount_strerror(libc::ENOSPC);
+        let enospc = mount_error_message(&io::Error::from_raw_os_error(libc::ENOSPC));
         assert!(enospc.contains("Limit exceeded (ENOSPC)"));
         assert!(enospc.contains("mount-max"));
-        // Any other errno falls through to strerror.
-        assert_eq!(mount_strerror(libc::EINVAL), strerror(libc::EINVAL));
+
+        // Any other errno falls through to the plain rendering.
+        let einval = io::Error::from_raw_os_error(libc::EINVAL);
+        assert_eq!(mount_error_message(&einval), error_message(&einval));
+
+        // Which is the bare strerror() text: no " (os error N)" suffix, which
+        // is what `io::Error`'s own Display would have appended.
+        assert_eq!(error_message(&einval), "Invalid argument");
+        assert!(einval.to_string().contains("(os error 22)"));
+        assert_eq!(
+            error_message(&io::Error::from_raw_os_error(libc::ENOENT)),
+            "No such file or directory"
+        );
     }
 
     #[test]

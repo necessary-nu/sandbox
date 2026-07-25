@@ -7,12 +7,15 @@
 // equivalent.
 //
 // Netlink header and attribute fields are typed as the widths they occupy on
-// the wire (`u16` / `u32`); `c_int` survives only for errno and for the
-// `if_nametoindex` return value, which is range-checked exactly as C did.
+// the wire (`u16` / `u32`); `c_int` survives only for the `if_nametoindex`
+// return value, which is range-checked exactly as C did. The request helpers
+// return `io::Result`, so a failure carries its own error rather than leaving
+// one in a global.
 
 use crate::utils;
 
 use std::ffi::c_int;
+use std::io;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -22,19 +25,6 @@ use rustix::net::{
     bind, netlink::SocketAddrNetlink, recv, sendto, socket_with, AddressFamily, RecvFlags,
     SendFlags, SocketFlags, SocketType,
 };
-
-// Set the C-style errno that the surrounding code (and die_with_error()) reads.
-fn set_errno(e: c_int) {
-    // SAFETY: `__errno_location` returns a valid pointer to this thread's
-    // errno slot for as long as the thread lives.
-    unsafe { *libc::__errno_location() = e }
-}
-
-// Bridge a rustix error back into errno. The linux_raw backend does not touch
-// the libc errno, so we set it explicitly to preserve the -1/errno contract.
-fn set_errno_from(e: rustix::io::Errno) {
-    set_errno(e.raw_os_error());
-}
 
 // getpid(), matching the C calls in this file. `rustix` issues the raw syscall
 // (no caching), so the value is identical to `libc::getpid()`.
@@ -195,37 +185,26 @@ fn add_rta(buffer: &mut [u8], type_: u16, size: usize) -> usize {
     rta + RTA_DATA_OFF
 }
 
-// Returns false on failure, with errno set from the failed send.
-fn rtnl_send_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> bool {
+fn rtnl_send_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> io::Result<()> {
     // struct sockaddr_nl dst_addr = { AF_NETLINK, 0 }: the kernel, nl_pid 0.
     let dst_addr = SocketAddrNetlink::new(0, 0);
     let len = nlmsg_len(buffer);
 
-    let sent = retry_on_intr(|| sendto(rtnl_fd, &buffer[..len], SendFlags::empty(), &dst_addr));
-    match sent {
-        Ok(_) => true,
-        Err(e) => {
-            set_errno_from(e);
-            false
-        }
-    }
+    retry_on_intr(|| sendto(rtnl_fd, &buffer[..len], SendFlags::empty(), &dst_addr))?;
+
+    Ok(())
 }
 
-// Returns false if the reply reports an error, is unparseable, or does not
-// belong to this request. Only the paths that set errno leave a meaningful one
-// behind: a sequence-number or pid mismatch reports whatever errno happened to
-// hold, exactly as in C.
-fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> bool {
+// Fails if the reply reports an error, is unparseable, or does not belong to
+// this request. The C code left the errno of a mismatched sequence number or
+// pid to whatever happened to be in the global; those are malformed replies,
+// so they report EBADMSG here like the other unparseable ones.
+fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> io::Result<()> {
     let mut buffer = [0u8; 1024];
+    let bad_msg = || io::Error::from_raw_os_error(libc::EBADMSG);
 
     loop {
-        let received = match retry_on_intr(|| recv(rtnl_fd, &mut buffer[..], RecvFlags::empty())) {
-            Ok((received, _)) => received,
-            Err(e) => {
-                set_errno_from(e);
-                return false;
-            }
-        };
+        let (received, _) = retry_on_intr(|| recv(rtnl_fd, &mut buffer[..], RecvFlags::empty()))?;
 
         // NLMSG_NEXT walks the buffer by advancing an offset while decrementing
         // the remaining byte count; `remaining` is signed because the C
@@ -238,10 +217,10 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> bool {
             let rheader = &buffer[offset..];
 
             if read_u32(rheader, NLMSGHDR_SEQ_OFF) != seq_nr {
-                return false;
+                return Err(bad_msg());
             }
             if read_u32(rheader, NLMSGHDR_PID_OFF) as libc::pid_t != getpid() {
-                return false;
+                return Err(bad_msg());
             }
             let nlmsg_type = read_u16(rheader, NLMSGHDR_TYPE_OFF);
             if nlmsg_type == libc::NLMSG_ERROR as u16 {
@@ -249,29 +228,26 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> bool {
                 // zero for an ACK and a negative errno otherwise. A truncated
                 // message carries no such word; the C read one anyway.
                 if remaining < (NLMSG_DATA_OFF + 4) as isize {
-                    set_errno(libc::EBADMSG);
-                    return false;
+                    return Err(bad_msg());
                 }
                 let err = read_u32(rheader, NLMSG_DATA_OFF) as i32;
                 if err == 0 {
-                    return true;
+                    return Ok(());
                 }
 
                 // Surface why the request failed. The C discarded this, so
                 // callers could only report that something went wrong.
-                set_errno(err.saturating_neg());
-                return false;
+                return Err(io::Error::from_raw_os_error(err.saturating_neg()));
             }
             if nlmsg_type == libc::NLMSG_DONE as u16 {
-                return true;
+                return Ok(());
             }
 
             // NLMSG_NEXT(rheader, received). A header claiming a length
             // shorter than itself would advance by zero and spin forever.
             let claimed = nlmsg_len(rheader);
             if claimed < NLMSG_HDRLEN {
-                set_errno(libc::EBADMSG);
-                return false;
+                return Err(bad_msg());
             }
             let aligned = nlmsg_align(claimed);
             offset += aligned;
@@ -280,10 +256,8 @@ fn rtnl_read_reply(rtnl_fd: BorrowedFd<'_>, seq_nr: u32) -> bool {
     }
 }
 
-fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> bool {
-    if !rtnl_send_request(rtnl_fd, buffer) {
-        return false;
-    }
+fn rtnl_do_request(rtnl_fd: BorrowedFd<'_>, buffer: &[u8]) -> io::Result<()> {
+    rtnl_send_request(rtnl_fd, buffer)?;
 
     rtnl_read_reply(rtnl_fd, read_u32(buffer, NLMSGHDR_SEQ_OFF))
 }
@@ -323,30 +297,26 @@ pub fn loopback_setup() {
     // equivalent, so this stays on libc.
     let if_loopback = unsafe { libc::if_nametoindex(c"lo".as_ptr()) } as c_int;
     if if_loopback <= 0 {
-        utils::die_with_error("loopback: Failed to look up lo");
+        utils::die_with_error("loopback: Failed to look up lo", io::Error::last_os_error());
     }
 
     // socket (PF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE). rustix
     // spells NETLINK_ROUTE (== 0) as the `None` protocol. The returned
     // `OwnedFd` stands in for the C `cleanup_fd` attribute: it closes the
     // socket on scope exit.
-    let rtnl_fd = match socket_with(
+    let rtnl_fd = socket_with(
         AddressFamily::NETLINK,
         SocketType::RAW,
         SocketFlags::CLOEXEC,
         None,
-    ) {
-        Ok(fd) => fd,
-        Err(e) => {
-            set_errno_from(e);
-            utils::die_with_error("loopback: Failed to create NETLINK_ROUTE socket");
-        }
-    };
+    )
+    .unwrap_or_else(|e| {
+        utils::die_with_error("loopback: Failed to create NETLINK_ROUTE socket", e)
+    });
 
-    if let Err(e) = bind(&rtnl_fd, &src_addr) {
-        set_errno_from(e);
-        utils::die_with_error("loopback: Failed to bind NETLINK_ROUTE socket");
-    }
+    bind(&rtnl_fd, &src_addr).unwrap_or_else(|e| {
+        utils::die_with_error("loopback: Failed to bind NETLINK_ROUTE socket", e)
+    });
 
     rtnl_setup_request(
         &mut buffer,
@@ -377,9 +347,8 @@ pub fn loopback_setup() {
 
     assert!(nlmsg_len(&buffer) < buffer.len());
 
-    if !rtnl_do_request(rtnl_fd.as_fd(), &buffer) {
-        utils::die_with_error("loopback: Failed RTM_NEWADDR");
-    }
+    rtnl_do_request(rtnl_fd.as_fd(), &buffer)
+        .unwrap_or_else(|e| utils::die_with_error("loopback: Failed RTM_NEWADDR", e));
 
     rtnl_setup_request(
         &mut buffer,
@@ -410,9 +379,8 @@ pub fn loopback_setup() {
 
     assert!(nlmsg_len(&buffer) < buffer.len());
 
-    if !rtnl_do_request(rtnl_fd.as_fd(), &buffer) {
-        utils::die_with_error("loopback: Failed RTM_NEWLINK");
-    }
+    rtnl_do_request(rtnl_fd.as_fd(), &buffer)
+        .unwrap_or_else(|e| utils::die_with_error("loopback: Failed RTM_NEWLINK", e));
 
     // cleanup_fd handler: close the netlink socket on scope exit.
     drop(rtnl_fd);
