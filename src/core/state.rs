@@ -97,6 +97,11 @@ pub(super) struct State {
     // The capability set we'll target, used if above is true
     pub(super) requested_caps: [u32; 2],
 
+    // The handle onto the diagnostics formatter, so that --level-prefix can
+    // reach it from the option replay. State is what the parser is threaded
+    // through; nothing else here is read by the logging path.
+    pub(super) level_prefix: crate::log::LevelPrefix,
+
     pub(super) ns_infos: [NsInfo; 6],
     pub(super) ops: Vec<SetupOp>,
     pub(super) lock_files: Vec<LockFile>,
@@ -104,8 +109,9 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new() -> State {
+    pub(super) fn new(level_prefix: crate::log::LevelPrefix) -> State {
         State {
+            level_prefix,
             real_uid: 0,
             real_gid: 0,
             overflow_uid: 0,

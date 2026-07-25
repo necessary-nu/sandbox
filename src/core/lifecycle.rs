@@ -1384,7 +1384,11 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
     reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
 )]
 pub fn run(argv: &[CString]) -> i32 {
-    let mut state = State::new();
+    // Before anything can be reported. --level-prefix reaches the formatter
+    // through the returned handle, which State carries to the option replay.
+    let level_prefix = crate::log::init();
+
+    let mut state = State::new(level_prefix);
     let st = &mut state;
 
     early_init(argv);

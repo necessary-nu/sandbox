@@ -22,7 +22,6 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::Ordering;
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::retry_on_intr;
@@ -31,7 +30,7 @@ use rustix::mount::{mount, MountFlags};
 use crate::utils::{
     die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
     mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf,
-    xstrdup, LOG_LEVEL_PREFIX,
+    xstrdup,
 };
 
 bitflags::bitflags! {
@@ -875,17 +874,7 @@ pub fn bind_mount_result_to_string(
 /// the caller and passed as `message`, matching the `die`-family house style.
 pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, message: &str) -> ! {
     let res = e.res;
-    let mut out = String::new();
-
-    if LOG_LEVEL_PREFIX.load(Ordering::Relaxed) {
-        out.push('<');
-        out.push_str(&libc::LOG_ERR.to_string());
-        out.push('>');
-    }
-
-    out.push_str("sandbox: ");
-
-    out.push_str(message);
+    let mut out = String::from(message);
 
     let mut want_errno = true;
     let message = bind_mount_result_to_string(res, failing_path, Some(&mut want_errno));
@@ -907,8 +896,7 @@ pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, mes
         out.push_str(&detail);
     }
 
-    out.push('\n');
-    eprint!("{out}");
+    tracing::error!("{out}");
     process::exit(1);
 }
 

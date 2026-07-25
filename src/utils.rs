@@ -31,7 +31,6 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::retry_on_intr;
@@ -65,38 +64,9 @@ pub use crate::path::{
     path_child, path_equal, path_from_bytes, path_from_vec, path_to_cstring,
 };
 
-/// Whether diagnostics carry a syslog level prefix, e.g. `<3>` for an error.
-///
-/// Set once by `--level-prefix`, before anything is logged, and read by every
-/// fatal path in the crate; the journal and other log readers use the prefix to
-/// classify a line's severity.
-pub static LOG_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
-
-fn log_message(severity: i32, message: &str, detail: Option<&str>) {
-    let mut line = String::new();
-    if LOG_LEVEL_PREFIX.load(Ordering::Relaxed) {
-        line.push('<');
-        line.push_str(&severity.to_string());
-        line.push('>');
-    }
-    line.push_str("sandbox: ");
-    line.push_str(message);
-    if let Some(detail) = detail {
-        line.push_str(": ");
-        line.push_str(detail);
-    }
-    line.push('\n');
-    eprint!("{line}");
-}
-
-/// Write a diagnostic to stderr at the given syslog severity.
-pub fn log(severity: i32, message: &str) {
-    log_message(severity, message, None);
-}
-
 /// Write a warning to stderr and carry on.
 pub fn warn(message: &str) {
-    log(libc::LOG_WARNING, message);
+    tracing::warn!("{message}");
 }
 
 /// Report `message` along with the error that caused it, and exit 1.
@@ -106,7 +76,7 @@ pub fn warn(message: &str) {
 /// `rustix::io::Errno`.
 pub fn die_with_error(message: &str, err: impl Into<io::Error>) -> ! {
     let err = err.into();
-    log_message(libc::LOG_ERR, message, Some(&error_message(&err)));
+    tracing::error!("{message}: {}", error_message(&err));
     process::exit(1);
 }
 
@@ -115,7 +85,7 @@ pub fn die_with_error(message: &str, err: impl Into<io::Error>) -> ! {
 /// "no space left on device".
 pub fn die_with_mount_error(message: &str, err: impl Into<io::Error>) -> ! {
     let err = err.into();
-    log_message(libc::LOG_ERR, message, Some(&mount_error_message(&err)));
+    tracing::error!("{message}: {}", mount_error_message(&err));
     process::exit(1);
 }
 
@@ -124,7 +94,7 @@ pub fn die_with_mount_error(message: &str, err: impl Into<io::Error>) -> ! {
 /// Used for a setup step that must not be allowed to half-succeed: there is no
 /// error to report, the condition itself is fatal.
 pub fn die(message: &str) -> ! {
-    log_message(libc::LOG_ERR, message, None);
+    tracing::error!("{message}");
     process::exit(1);
 }
 
@@ -141,6 +111,10 @@ pub fn die_unless_label_valid(label: &CStr) {
 }
 
 /// Report an allocation failure and exit 1.
+///
+/// Written straight to stderr rather than through `tracing`: formatting and
+/// dispatching an event allocates, which is the one thing that has just been
+/// shown not to work.
 pub fn die_oom() -> ! {
     eprintln!("Out of memory");
     process::exit(1);

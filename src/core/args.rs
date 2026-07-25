@@ -3,14 +3,13 @@
 // pre-pass and the in-order replay of matched options into `State`.
 
 use crate::utils;
-use utils::{cstr_to_path, die, die_with_error, load_file_data, warn, LOG_LEVEL_PREFIX};
+use utils::{cstr_to_path, die, die_with_error, load_file_data, warn};
 
 use std::ffi::{c_ulong, CStr, CString};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process;
-use std::sync::atomic::Ordering;
 
 use super::caps::{cap_from_name, cap_name_is_all, cap_to_mask_0, cap_to_mask_1};
 use super::seccomp::seccomp_program_new;
@@ -595,7 +594,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
 fn try_flag_opt(st: &mut State, name: &str) -> bool {
     match name {
         "level-prefix" => {
-            LOG_LEVEL_PREFIX.store(true, Ordering::Relaxed);
+            st.level_prefix.enable();
         }
         "unshare-all" => {
             // Keep in order with the older (legacy) --unshare arguments; use the

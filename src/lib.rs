@@ -24,6 +24,9 @@ pub mod bind_mount;
 /// Argument parsing and the sandbox lifecycle: everything between the command
 /// line and the sandboxed process.
 pub mod core;
+/// Diagnostics: the `tracing` subscriber that renders everything the sandbox
+/// writes to stderr.
+pub mod log;
 /// Bringing up loopback and configuring interfaces inside a network namespace,
 /// over rtnetlink.
 pub mod network;
