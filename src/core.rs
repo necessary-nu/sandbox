@@ -2938,25 +2938,10 @@ fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
     }
 }
 
-/// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
-/// included, as a C `main()` would have received it.
-pub fn run(argv: &[CString]) -> i32 {
-    // The clone(2) flag word: it is built from the `libc::CLONE_*` constants and
-    // handed straight to the kernel, so it keeps their `c_int` type.
-    let mut clone_flags: c_int;
-
-    let mut event_fd: RawFd = -1;
-
-    let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
-    let mut ns_uid: libc::uid_t;
-    let mut ns_gid: libc::gid_t;
-    let mut intermediate_pids_sockets: [RawFd; 2] = [-1, -1];
-
-    let mut i: usize;
-
-    let mut state = State::new();
-    let st = &mut state;
-
+/// The first things `run` does, before anything can have observed us: answer
+/// `--version`, and reset SIGCHLD to SIG_DFL so that signalfd works in the
+/// monitor even if our parent had set SIGCHLD to SIG_IGN.
+fn early_init(argv: &[CString]) {
     // Handle --version early, before touching privileges.
     if argv.len() == 2 && argv[1].as_c_str() == c"--version" {
         print_version_and_exit();
@@ -2972,7 +2957,11 @@ pub fn run(argv: &[CString]) -> i32 {
         sa.sa_sigaction = libc::SIG_DFL;
         libc::sigaction(libc::SIGCHLD, &sa, ptr::null_mut());
     }
+}
 
+/// Take the (optional) privileges we need, pin PR_SET_NO_NEW_PRIVS, and record
+/// who we are: real uid/gid, the overflow ids, argv[0], and the host tty.
+fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
     st.real_uid = rustix::process::getuid().as_raw();
     st.real_gid = rustix::process::getgid().as_raw();
 
@@ -3000,20 +2989,11 @@ pub fn run(argv: &[CString]) -> i32 {
             }
         }
     }
+}
 
-    // Everything after argv[0] is what the option parser sees.
-    let args: &[CString] = argv.get(1..).unwrap_or_default();
-
-    if args.is_empty() {
-        usage(st, EXIT_FAILURE, false);
-    }
-
-    // The command left over after the options, as C left it in *argvp/*argcp.
-    let cmd = parse_args(st, args);
-
-    // suck the args into a variable to control their lifecycle
-    st.opt_args_data = Vec::new();
-
+/// Reject the incompatible user-namespace option combinations, then DWIM
+/// `--unshare-user` for a non-root caller.
+fn validate_userns_opts(st: &mut State) {
     if st.opt_userns_block_fd != -1 && !st.opt_unshare_user {
         die("--userns-block-fd requires --unshare-user");
     }
@@ -3042,7 +3022,11 @@ pub fn run(argv: &[CString]) -> i32 {
     if rustix::process::getuid().as_raw() != 0 && st.opt_userns_fd == -1 {
         st.opt_unshare_user = true;
     }
+}
 
+/// `--unshare-user-try`: turn on `--unshare-user` unless this kernel has user
+/// namespaces switched off.
+fn probe_unshare_user_try(st: &mut State) {
     if st.opt_unshare_user_try && stat(Path::new("/proc/self/ns/user")).is_ok() {
         let mut disabled = false;
 
@@ -3080,7 +3064,11 @@ pub fn run(argv: &[CString]) -> i32 {
             st.opt_unshare_user = true;
         }
     }
+}
 
+/// Default the sandbox uid/gid to the real ones and reject the remaining
+/// option combinations that need a namespace we are not creating.
+fn validate_opts_and_defaults(st: &mut State, cmd: &[CString]) {
     if cmd.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
@@ -3111,16 +3099,21 @@ pub fn run(argv: &[CString]) -> i32 {
     if st.opt_as_pid_1 && !st.lock_files.is_empty() {
         die("Specifying --as-pid-1 and --lock-file is not permitted");
     }
+}
 
+fn open_proc_fd(st: &mut State) {
     // Keep an fd to /proc open for the pivot_root dance, etc.
     // SAFETY: the path is a NUL-terminated literal.
     st.proc_fd = tfr_int(|| unsafe { libc::open(c"/proc".as_ptr(), libc::O_PATH) });
     if st.proc_fd == -1 {
         die_with_error("Can't open /proc");
     }
+}
 
-    // We need *some* mountpoint where we can mount the root tmpfs.
-    let base_path: &Path = Path::new("/tmp");
+/// The eventfd used to hand the sandbox's exit status back from `do_init`;
+/// -1 when we are not running our own init.
+fn create_event_fd(st: &State) -> RawFd {
+    let mut event_fd: RawFd = -1;
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
         // SAFETY: eventfd() takes no pointers.
@@ -3130,8 +3123,14 @@ pub fn run(argv: &[CString]) -> i32 {
         }
     }
 
-    // We block sigchild here so that we can use signalfd in the monitor.
-    block_sigchild();
+    event_fd
+}
+
+/// Build the clone(2) flag word for the sandbox process.
+fn build_clone_flags(st: &mut State) -> c_int {
+    // The clone(2) flag word: it is built from the `libc::CLONE_*` constants and
+    // handed straight to the kernel, so it keeps their `c_int` type.
+    let mut clone_flags: c_int;
 
     clone_flags = (libc::SIGCHLD | libc::CLONE_NEWNS) as c_int;
     if st.opt_unshare_user {
@@ -3167,6 +3166,15 @@ pub fn run(argv: &[CString]) -> i32 {
         }
     }
 
+    clone_flags
+}
+
+/// The eventfd the sandbox child blocks on until the parent has written the
+/// uid/gid maps, plus the pipe that reports whether pre-exec setup finished
+/// (left as `[-1, -1]` without --json-status-fd).
+fn create_sync_fds(st: &State) -> (RawFd, [RawFd; 2]) {
+    let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
+
     // SAFETY: eventfd() takes no pointers.
     let child_wait_fd: RawFd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if child_wait_fd == -1 {
@@ -3187,6 +3195,10 @@ pub fn run(argv: &[CString]) -> i32 {
         }
     }
 
+    (child_wait_fd, setup_finished_pipe)
+}
+
+fn join_userns_before_clone(st: &State) {
     // Switch to the custom user ns before the clone.
     if st.opt_userns_fd != -1 {
         // SAFETY: opt_userns_fd was handed to us by --userns and stays open.
@@ -3199,6 +3211,12 @@ pub fn run(argv: &[CString]) -> i32 {
             die_with_error("Joining specified user namespace failed");
         }
     }
+}
+
+/// The socketpair used to pass the real pid down through the intermediate pids
+/// created for --pidns; both ends are -1 without --pidns.
+fn prepare_intermediate_pids(st: &State) -> [RawFd; 2] {
+    let mut intermediate_pids_sockets: [RawFd; 2] = [-1, -1];
 
     // Set up code to pass the real pid down through intermediate pids.
     if st.opt_pidns_fd != -1 {
@@ -3208,6 +3226,12 @@ pub fn run(argv: &[CString]) -> i32 {
         create_pid_socketpair(&mut intermediate_pids_sockets);
     }
 
+    intermediate_pids_sockets
+}
+
+/// The clone(2) that creates the sandbox process. Returns in both processes:
+/// the child pid in the parent, 0 in the sandbox.
+fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
     // SAFETY: a clone() with a NULL child stack, i.e. a fork(): the child
     // returns from it on its own stack. Both branches are handled below.
     let pid_raw = unsafe { raw_clone(clone_flags as libc::c_ulong, ptr::null_mut()) };
@@ -3226,86 +3250,95 @@ pub fn run(argv: &[CString]) -> i32 {
 
         die_with_error("Creating new namespace failed");
     }
-    let pid = pid_raw;
 
-    // In C, ns_uid/ns_gid are assigned here and again in the child branch
-    // below; the assignment here is dead in the parent branch (which returns
-    // via monitor_child) so the binding is deferred to the child branch.
-    if pid != 0 {
-        // Parent, outside sandbox, privileged (initially)
-        let mut pid = pid;
+    pid_raw
+}
 
-        if intermediate_pids_sockets[0] != -1 {
-            // SAFETY: this process owns both ends of the socketpair and uses
-            // neither after closing it.
-            unsafe {
-                libc::close(intermediate_pids_sockets[1]);
-                pid = read_pid_from_socket(intermediate_pids_sockets[0]);
-                libc::close(intermediate_pids_sockets[0]);
-            }
-        }
+/// The parent side of the clone: outside the sandbox, privileged (initially).
+/// It reads the namespace ids, drops its privileges, reports the child pid,
+/// releases the child, and monitors it to completion.
+fn run_monitor_parent(
+    st: &mut State,
+    pid: libc::pid_t,
+    intermediate_pids_sockets: &[RawFd; 2],
+    child_wait_fd: RawFd,
+    event_fd: RawFd,
+    setup_finished_pipe: &[RawFd; 2],
+) -> i32 {
+    let mut pid = pid;
 
-        // Discover namespace ids before we drop privileges
-        namespace_ids_read(st, pid);
-
-        if st.opt_userns2_fd != -1 {
-            // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
-            let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
-            if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
-                set_errno_from(e);
-                die_with_error("Setting userns2 failed");
-            }
-        }
-
-        // We don't need any privileges in the launcher, drop them immediately.
-        drop_privs(st, false);
-
-        // Optionally bind our lifecycle to that of the parent
-        handle_die_with_parent(st);
-
-        if st.opt_info_fd != -1 {
-            let output = xasprintf(&format!("{{\n    \"child-pid\": {pid}"));
-            dump_info(st.opt_info_fd, &output, true);
-            namespace_ids_write(st, st.opt_info_fd, false);
-            dump_info(st.opt_info_fd, c"\n}\n", true);
-            // SAFETY: opt_info_fd is ours and is not used again.
-            unsafe { libc::close(st.opt_info_fd) };
-        }
-        if st.opt_json_status_fd != -1 {
-            let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
-            dump_info(st.opt_json_status_fd, &output, true);
-            namespace_ids_write(st, st.opt_json_status_fd, true);
-            dump_info(st.opt_json_status_fd, c" }\n", true);
-        }
-
-        if st.opt_userns_block_fd != -1 {
-            let mut b = [0u8; 1];
-            // SAFETY: the read lands in `b`, which is big enough; the fd is
-            // ours and is not used after the close.
-            unsafe {
-                let _ = tfr_ssize(|| {
-                    libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1)
-                });
-                libc::close(st.opt_userns_block_fd);
-            }
-        }
-
-        // Let child run now that the uid maps are set up
-        let val: u64 = 1;
-        // SAFETY: the eventfd write reads 8 bytes out of `val`; the fd is ours
-        // and is not used after the close.
+    if intermediate_pids_sockets[0] != -1 {
+        // SAFETY: this process owns both ends of the socketpair and uses
+        // neither after closing it.
         unsafe {
-            let _res = tfr_int(|| {
-                libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int
-            });
-            libc::close(child_wait_fd);
+            libc::close(intermediate_pids_sockets[1]);
+            pid = read_pid_from_socket(intermediate_pids_sockets[0]);
+            libc::close(intermediate_pids_sockets[0]);
         }
-
-        // SAFETY: this is the monitor process; the descriptors handed over are
-        // ours and are not touched again (we return its status directly).
-        return unsafe { monitor_child(st, event_fd, pid, setup_finished_pipe[0]) };
     }
 
+    // Discover namespace ids before we drop privileges
+    namespace_ids_read(st, pid);
+
+    if st.opt_userns2_fd != -1 {
+        // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
+        let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
+        if let Err(e) = move_into_link_name_space(userns2_fd, Some(LinkNameSpaceType::User)) {
+            set_errno_from(e);
+            die_with_error("Setting userns2 failed");
+        }
+    }
+
+    // We don't need any privileges in the launcher, drop them immediately.
+    drop_privs(st, false);
+
+    // Optionally bind our lifecycle to that of the parent
+    handle_die_with_parent(st);
+
+    if st.opt_info_fd != -1 {
+        let output = xasprintf(&format!("{{\n    \"child-pid\": {pid}"));
+        dump_info(st.opt_info_fd, &output, true);
+        namespace_ids_write(st, st.opt_info_fd, false);
+        dump_info(st.opt_info_fd, c"\n}\n", true);
+        // SAFETY: opt_info_fd is ours and is not used again.
+        unsafe { libc::close(st.opt_info_fd) };
+    }
+    if st.opt_json_status_fd != -1 {
+        let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
+        dump_info(st.opt_json_status_fd, &output, true);
+        namespace_ids_write(st, st.opt_json_status_fd, true);
+        dump_info(st.opt_json_status_fd, c" }\n", true);
+    }
+
+    if st.opt_userns_block_fd != -1 {
+        let mut b = [0u8; 1];
+        // SAFETY: the read lands in `b`, which is big enough; the fd is
+        // ours and is not used after the close.
+        unsafe {
+            let _ =
+                tfr_ssize(|| libc::read(st.opt_userns_block_fd, b.as_mut_ptr() as *mut c_void, 1));
+            libc::close(st.opt_userns_block_fd);
+        }
+    }
+
+    // Let child run now that the uid maps are set up
+    let val: u64 = 1;
+    // SAFETY: the eventfd write reads 8 bytes out of `val`; the fd is ours
+    // and is not used after the close.
+    unsafe {
+        let _res =
+            tfr_int(|| libc::write(child_wait_fd, &val as *const u64 as *const c_void, 8) as c_int);
+        libc::close(child_wait_fd);
+    }
+
+    // SAFETY: this is the monitor process; the descriptors handed over are
+    // ours and are not touched again (we return its status directly).
+    unsafe { monitor_child(st, event_fd, pid, setup_finished_pipe[0]) }
+}
+
+/// --pidns: join the passed-in pid namespace and fork the intermediate children
+/// needed to actually land in it, then message the real pid to the monitor.
+fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: &[RawFd; 2]) {
     if st.opt_pidns_fd != -1 {
         // SAFETY: opt_pidns_fd was handed to us by --pidns and stays open.
         let pidns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_pidns_fd) };
@@ -3338,9 +3371,12 @@ pub fn run(argv: &[CString]) -> i32 {
             libc::close(intermediate_pids_sockets[1]);
         }
     }
+}
 
-    // Child, in sandbox, privileged in the parent or in the user namespace.
-
+/// The sandbox side, straight after the clone: wait for the parent to init the
+/// uid/gid maps and drop caps, then drop to the user uid keeping the permitted
+/// caps, so that the rest of the setup runs as the user (e.g. fuse).
+fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: RawFd) {
     // SAFETY: the sandbox side owns these copies of the descriptors and does
     // not use them again.
     unsafe {
@@ -3369,9 +3405,14 @@ pub fn run(argv: &[CString]) -> i32 {
     if st.opt_unshare_net {
         loopback_setup(); // Will exit if unsuccessful
     }
+}
 
-    ns_uid = st.opt_sandbox_uid;
-    ns_gid = st.opt_sandbox_gid;
+/// In the unprivileged case the uid/gid maps have to be written in the child,
+/// because we have no caps in the parent. Returns the ids we ended up with,
+/// which are 0/0 rather than the sandbox ids when devpts needs a mapped root.
+fn write_child_uid_gid_map(st: &State) -> (libc::uid_t, libc::gid_t) {
+    let mut ns_uid = st.opt_sandbox_uid;
+    let mut ns_gid = st.opt_sandbox_gid;
     if st.opt_unshare_user && st.opt_userns_block_fd == -1 {
         // In the unprivileged case we have to write the uid/gid maps in the
         // child, because we have no caps in the parent.
@@ -3394,6 +3435,14 @@ pub fn run(argv: &[CString]) -> i32 {
         );
     }
 
+    (ns_uid, ns_gid)
+}
+
+/// Everything from taking the sandbox uid up to and including the first
+/// pivot_root: the tmpfs that becomes the new /, its newroot and oldroot
+/// directories, and the --tmp-overlay upper/work dirs. Returns the umask we
+/// replaced and the cwd we inherited from the host.
+fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (libc::mode_t, Option<PathBuf>) {
     // SAFETY: umask() takes no pointers.
     let old_umask: libc::mode_t = unsafe { libc::umask(0) };
 
@@ -3469,7 +3518,7 @@ pub fn run(argv: &[CString]) -> i32 {
         die_with_error("Creating oldroot failed");
     }
 
-    i = 0;
+    let mut i: usize = 0;
     while i < st.opt_tmp_overlay_count {
         let dirname = PathBuf::from(format!("tmp-overlay-upper-{i}"));
         if let Err(e) = mkdir(&dirname, Mode::from_bits_retain(0o755)) {
@@ -3494,11 +3543,11 @@ pub fn run(argv: &[CString]) -> i32 {
         die_with_error("chdir / (base path)");
     }
 
-    let unshare_pid = st.opt_unshare_pid;
-    setup_newroot(st, unshare_pid);
+    (old_umask, old_cwd)
+}
 
-    close_ops_fd(st);
-
+/// The second pivot_root: detach the old root and make /newroot the real root.
+fn pivot_into_newroot() {
     // The old root better be rprivate or we send unmount events to the parent.
     // This is a propagation change (MS_PRIVATE), for which the kernel ignores
     // the source argument, so rustix's mount_change() (which passes NULL source)
@@ -3550,7 +3599,12 @@ pub fn run(argv: &[CString]) -> i32 {
         // SAFETY: oldrootfd is ours and is not used again.
         unsafe { libc::close(oldrootfd) };
     }
+}
 
+/// Join --userns2 if asked, create the second-level user namespace inside the
+/// first one when the ids still have to change (or --disable-userns was
+/// requested), and verify that further user namespaces are really blocked.
+fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
     if st.opt_userns2_fd != -1 {
         // SAFETY: opt_userns2_fd was handed to us by --userns2 and stays open.
         let userns2_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns2_fd) };
@@ -3617,10 +3671,10 @@ pub fn run(argv: &[CString]) -> i32 {
             die("creation of new user namespaces was not disabled as requested");
         }
     }
+}
 
-    // All privileged ops are done now, so drop caps we don't need
-    drop_privs(st, true);
-
+/// Block on --block-fd if given, then take ownership of the --seccomp program.
+fn wait_block_fd_and_load_seccomp(st: &mut State) {
     if st.opt_block_fd != -1 {
         let mut b = [0u8; 1];
         // SAFETY: the read lands in `b`, which is big enough; the fd is ours
@@ -3640,7 +3694,16 @@ pub fn run(argv: &[CString]) -> i32 {
         unsafe { seccomp_program_new(st, &mut fd) };
         st.opt_seccomp_fd = fd;
     }
+}
 
+/// Restore the umask, chdir into the sandbox's working directory (and export
+/// it as $PWD), then optionally start a new session and set the exec label.
+fn restore_umask_and_enter_cwd(
+    st: &State,
+    old_umask: libc::mode_t,
+    old_cwd: Option<PathBuf>,
+    cmd: &[CString],
+) {
     // SAFETY: umask() takes no pointers.
     unsafe { libc::umask(old_umask) };
 
@@ -3682,7 +3745,12 @@ pub fn run(argv: &[CString]) -> i32 {
     if !utils::label_exec(opt_exec_label_opt(st)) {
         die_with_error(&format!("label_exec {}", cmd[0].to_string_lossy()));
     }
+}
 
+/// Fork off the process that stays behind as pid 1 of the sandbox, to reap
+/// zombies and to own sync_fd / lock_files. Returns the sandbox's exit status
+/// in that process, and `None` in the one that goes on to exec the command.
+fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
     if !st.opt_as_pid_1 && (st.opt_unshare_pid || !st.lock_files.is_empty() || st.opt_sync_fd != -1)
     {
         // We have to have a pid 1 in the pid namespace to reap zombies, or
@@ -3717,10 +3785,16 @@ pub fn run(argv: &[CString]) -> i32 {
 
             // SAFETY: we are pid 1 of the sandbox's pid namespace here, and
             // event_fd is ours (we return its result directly).
-            return unsafe { do_init(st, event_fd, pid1) };
+            return Some(unsafe { do_init(st, event_fd, pid1) });
         }
     }
 
+    None
+}
+
+/// The tail of the sandbox setup: close what must not leak, apply the seccomp
+/// filters, and exec the command. Only returns if execvp() somehow does.
+fn exec_sandbox_command(st: &State, cmd: &[CString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
     // SAFETY: both descriptors are ours and neither is used again.
     unsafe {
         if st.proc_fd != -1 {
@@ -3775,4 +3849,101 @@ pub fn run(argv: &[CString]) -> i32 {
     }
 
     0
+}
+
+/// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
+/// included, as a C `main()` would have received it.
+pub fn run(argv: &[CString]) -> i32 {
+    let mut state = State::new();
+    let st = &mut state;
+
+    early_init(argv);
+
+    acquire_privs_and_identity(st, argv);
+
+    // Everything after argv[0] is what the option parser sees.
+    let args: &[CString] = argv.get(1..).unwrap_or_default();
+
+    if args.is_empty() {
+        usage(st, EXIT_FAILURE, false);
+    }
+
+    // The command left over after the options, as C left it in *argvp/*argcp.
+    let cmd = parse_args(st, args);
+
+    // suck the args into a variable to control their lifecycle
+    st.opt_args_data = Vec::new();
+
+    validate_userns_opts(st);
+
+    probe_unshare_user_try(st);
+
+    validate_opts_and_defaults(st, &cmd);
+
+    open_proc_fd(st);
+
+    // We need *some* mountpoint where we can mount the root tmpfs.
+    let base_path: &Path = Path::new("/tmp");
+
+    let event_fd: RawFd = create_event_fd(st);
+
+    // We block sigchild here so that we can use signalfd in the monitor.
+    block_sigchild();
+
+    let clone_flags: c_int = build_clone_flags(st);
+
+    let (child_wait_fd, setup_finished_pipe) = create_sync_fds(st);
+
+    join_userns_before_clone(st);
+
+    let intermediate_pids_sockets: [RawFd; 2] = prepare_intermediate_pids(st);
+
+    let pid = clone_sandbox_process(st, clone_flags);
+
+    // In C, ns_uid/ns_gid are assigned here and again in the child branch
+    // below; the assignment here is dead in the parent branch (which returns
+    // via monitor_child) so the binding is deferred to the child branch.
+    if pid != 0 {
+        // Parent, outside sandbox, privileged (initially)
+        return run_monitor_parent(
+            st,
+            pid,
+            &intermediate_pids_sockets,
+            child_wait_fd,
+            event_fd,
+            &setup_finished_pipe,
+        );
+    }
+
+    join_pidns_and_fork(st, &intermediate_pids_sockets);
+
+    // Child, in sandbox, privileged in the parent or in the user namespace.
+
+    sandbox_wait_and_switch_user(st, child_wait_fd);
+
+    let (ns_uid, ns_gid) = write_child_uid_gid_map(st);
+
+    let (old_umask, old_cwd) = setup_base_tmpfs(st, base_path);
+
+    let unshare_pid = st.opt_unshare_pid;
+    setup_newroot(st, unshare_pid);
+
+    close_ops_fd(st);
+
+    pivot_into_newroot();
+
+    setup_nested_userns(st, ns_uid, ns_gid);
+
+    // All privileged ops are done now, so drop caps we don't need
+    drop_privs(st, true);
+
+    wait_block_fd_and_load_seccomp(st);
+
+    restore_umask_and_enter_cwd(st, old_umask, old_cwd, &cmd);
+
+    if let Some(rc) = maybe_fork_pid1(st, event_fd) {
+        return rc;
+    }
+
+    exec_sandbox_command(st, &cmd, &setup_finished_pipe)
 }
