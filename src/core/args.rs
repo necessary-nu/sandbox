@@ -72,8 +72,10 @@ pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
                                  WORKDIR an empty directory on the same filesystem as RWSRC\n\
     --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs\n\
     --ro-overlay DEST            Mount overlayfs read-only on DEST\n\
-    --exec-label LABEL           Exec label for the sandbox\n\
-    --file-label LABEL           File label for temporary sandbox content\n\
+    --exec-label LABEL           Exec label for the sandbox (SELinux labelling is not\n\
+                                 implemented; this option always fails)\n\
+    --file-label LABEL           File label for temporary sandbox content (SELinux\n\
+                                 labelling is not implemented; always fails)\n\
     --proc DEST                  Mount new procfs on DEST\n\
     --dev DEST                   Mount new dev on DEST\n\
     --tmpfs DEST                 Mount new tmpfs on DEST\n\

@@ -192,20 +192,6 @@ struct MountInfo {
 // `mountpoint` is `None`) to mirror the C array terminator.
 type MountTab = Vec<MountInfo>;
 
-fn mount_tab_free(tab: MountTab) {
-    // A MountTab owns its MountInfo entries (each with an owned mountpoint
-    // PathBuf); dropping the Vec frees them, matching the C free() loop.
-    drop(tab);
-}
-
-fn cleanup_mount_tabp(p: Option<MountTab>) {
-    // Scope-exit handler; in Rust ownership/Drop covers this. A present table
-    // is freed via mount_tab_free; a None is left untouched.
-    if let Some(tab) = p {
-        mount_tab_free(tab);
-    }
-}
-
 struct MountInfoLine {
     mountpoint: PathBuf,
     options: CString,

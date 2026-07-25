@@ -17,8 +17,13 @@ use super::state::State;
 
 // _LINUX_CAPABILITY_VERSION_3 from <linux/capability.h>.
 const _LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-// CAP_LAST_CAP from <sys/capability.h>; a compile-time value in the C build.
-const CAP_LAST_CAP: c_ulong = 40;
+// Capability sets are two 32-bit words, so 63 is the widest capability the ABI
+// can express. The walk below runs to that rather than to the last capability
+// this build happens to know, because prctl() answers EINVAL for one the
+// running kernel lacks and that is already tolerated — whereas stopping at a
+// compile-time constant would silently leave any newer capability in the
+// bounding set.
+const CAP_ABI_MAX: c_ulong = 63;
 
 #[inline]
 pub(super) fn cap_to_mask_0(x: c_ulong) -> u32 {
@@ -176,7 +181,7 @@ fn prctl_caps(caps: &[u32; 2], do_cap_bounding: bool, do_set_ambient: bool) {
     // We ignore both EINVAL and EPERM, as we are actually relying on
     // PR_SET_NO_NEW_PRIVS to ensure the right capabilities are available.
     let mut cap: c_ulong = 0;
-    while cap <= CAP_LAST_CAP {
+    while cap <= CAP_ABI_MAX {
         let mut keep = false;
         if cap < 32 {
             if cap_to_mask_0(cap) & caps[0] != 0 {
@@ -394,8 +399,12 @@ mod tests {
         assert_eq!(cap_from_name(&cs("cap_setfcap")), Some(31));
         assert_eq!(cap_from_name(&cs("cap_bpf")), Some(39));
         assert_eq!(cap_from_name(&cs("cap_checkpoint_restore")), Some(40));
-        // The table must cover exactly 0..=CAP_LAST_CAP.
-        assert_eq!(CAP_NAMES.len() as c_ulong, CAP_LAST_CAP + 1);
+        // The table names 0..=40 (CAP_CHECKPOINT_RESTORE was the last at time
+        // of writing), and the bounding-set walk must reach past whatever the
+        // table knows, so a capability the kernel gained since is still
+        // dropped rather than left in the set.
+        assert_eq!(CAP_NAMES.len(), 41);
+        assert!(CAP_ABI_MAX as usize >= CAP_NAMES.len());
     }
 
     /// Matching libcap's `cap_from_name`: case-insensitive, `cap_` required.
