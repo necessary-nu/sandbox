@@ -1,4 +1,4 @@
-// Capabilities: the `capget`/`capset` syscall wrappers and the lazily dlopen'd
+// Capabilities: the `capget`/`capset` syscall wrappers and capability-name
 // `cap_from_name`, plus the privilege sequence built on them — acquiring the
 // caps the sandbox needs, dropping the bounding set and the ambient set,
 // switching user, and writing the uid/gid maps.
@@ -6,12 +6,10 @@
 use crate::utils;
 use utils::{die, die_with_error, write_file_at};
 
-use std::ffi::{c_char, c_int, c_ulong, c_void, CStr, CString};
+use std::ffi::{c_int, c_ulong, CStr, CString};
 use std::io;
-use std::mem;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use rustix::fs::{openat, Mode, OFlags};
 
@@ -34,8 +32,6 @@ pub(super) fn cap_to_mask_1(x: c_ulong) -> u32 {
 
 // ---------------------------------------------------------------------------
 // Capability syscalls (glibc wrappers, not exposed by the libc crate) and
-// cap_from_name (from libcap, loaded lazily via dlopen since -lcap is not
-// linkable in this build).
 // ---------------------------------------------------------------------------
 // struct __user_cap_header_struct from <linux/capability.h>.
 #[repr(C)]
@@ -58,36 +54,64 @@ extern "C" {
     fn capset(hdr: *const CapUserHeader, data: *const CapUserData) -> c_int;
 }
 
-// cap_from_name(const char *, cap_value_t *) -> int; cap_value_t is int.
-type CapFromNameFn = unsafe extern "C" fn(*const c_char, *mut c_int) -> c_int;
+// Capability names, indexed by capability number. These are kernel ABI: the
+// values are fixed by <linux/capability.h> and new capabilities are only ever
+// appended, so a table is as durable as asking libcap was — and it does not
+// require loading a shared library at runtime to parse an argument.
+const CAP_NAMES: [&str; 41] = [
+    "cap_chown",
+    "cap_dac_override",
+    "cap_dac_read_search",
+    "cap_fowner",
+    "cap_fsetid",
+    "cap_kill",
+    "cap_setgid",
+    "cap_setuid",
+    "cap_setpcap",
+    "cap_linux_immutable",
+    "cap_net_bind_service",
+    "cap_net_broadcast",
+    "cap_net_admin",
+    "cap_net_raw",
+    "cap_ipc_lock",
+    "cap_ipc_owner",
+    "cap_sys_module",
+    "cap_sys_rawio",
+    "cap_sys_chroot",
+    "cap_sys_ptrace",
+    "cap_sys_pacct",
+    "cap_sys_admin",
+    "cap_sys_boot",
+    "cap_sys_nice",
+    "cap_sys_resource",
+    "cap_sys_time",
+    "cap_sys_tty_config",
+    "cap_mknod",
+    "cap_lease",
+    "cap_audit_write",
+    "cap_audit_control",
+    "cap_setfcap",
+    "cap_mac_override",
+    "cap_mac_admin",
+    "cap_syslog",
+    "cap_wake_alarm",
+    "cap_block_suspend",
+    "cap_audit_read",
+    "cap_perfmon",
+    "cap_bpf",
+    "cap_checkpoint_restore",
+];
 
-/// # Safety
+/// The capability number for a `cap_*` name, or `None` if it names none.
 ///
-/// The libcap symbol is resolved with `dlsym` and called through a hand-written
-/// signature: the caller asserts that the `cap_from_name` found at runtime has
-/// the `int cap_from_name(const char *, cap_value_t *)` ABI assumed here. On
-/// success `*cap` is set to the parsed capability value.
-pub(super) unsafe fn cap_from_name(name: &CStr, cap: &mut c_int) -> c_int {
-    // Lazily dlopen libcap once (since -lcap is not linkable in this build) and
-    // cache the resolved symbol (or its absence) for the process lifetime. The
-    // cached value stands in for the C helper's `tried`/`func` file statics.
-    static FN: OnceLock<Option<CapFromNameFn>> = OnceLock::new();
-
-    let f = FN.get_or_init(|| unsafe {
-        let libcap = libc::dlopen(c"libcap.so.2".as_ptr(), libc::RTLD_NOW);
-        if !libcap.is_null() {
-            let sym = libc::dlsym(libcap, c"cap_from_name".as_ptr());
-            if !sym.is_null() {
-                return Some(mem::transmute::<*mut c_void, CapFromNameFn>(sym));
-            }
-        }
-        None
-    });
-
-    match f {
-        Some(f) => f(name.as_ptr(), cap),
-        None => -1,
-    }
+/// Matches libcap's `cap_from_name`: the `cap_` prefix is required and the
+/// comparison is case-insensitive.
+pub(super) fn cap_from_name(name: &CStr) -> Option<c_int> {
+    let name = std::str::from_utf8(name.to_bytes()).ok()?;
+    CAP_NAMES
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case(name))
+        .map(|i| i as c_int)
 }
 
 // Whether a --cap-add/--cap-drop argument is the special name "ALL". The C code
@@ -346,4 +370,54 @@ pub(super) fn write_uid_gid_map(
 
     write_file_at(dir_fd.as_fd(), Path::new("gid_map"), Some(&gid_map))
         .unwrap_or_else(|e| die_with_error("setting up gid map", e));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cs(s: &str) -> CString {
+        CString::new(s).unwrap()
+    }
+
+    /// The table is kernel ABI. A wrong number here would silently add or drop
+    /// a capability the user did not ask for, so the boundaries and a few
+    /// well-known values are pinned rather than trusted.
+    #[test]
+    fn cap_numbers_match_the_kernel() {
+        assert_eq!(cap_from_name(&cs("cap_chown")), Some(0));
+        assert_eq!(cap_from_name(&cs("cap_dac_override")), Some(1));
+        assert_eq!(cap_from_name(&cs("cap_setuid")), Some(7));
+        assert_eq!(cap_from_name(&cs("cap_setpcap")), Some(8));
+        assert_eq!(cap_from_name(&cs("cap_net_admin")), Some(12));
+        assert_eq!(cap_from_name(&cs("cap_sys_admin")), Some(21));
+        assert_eq!(cap_from_name(&cs("cap_setfcap")), Some(31));
+        assert_eq!(cap_from_name(&cs("cap_bpf")), Some(39));
+        assert_eq!(cap_from_name(&cs("cap_checkpoint_restore")), Some(40));
+        // The table must cover exactly 0..=CAP_LAST_CAP.
+        assert_eq!(CAP_NAMES.len() as c_ulong, CAP_LAST_CAP + 1);
+    }
+
+    /// Matching libcap's `cap_from_name`: case-insensitive, `cap_` required.
+    #[test]
+    fn cap_name_matching() {
+        assert_eq!(cap_from_name(&cs("CAP_NET_ADMIN")), Some(12));
+        assert_eq!(cap_from_name(&cs("Cap_Net_Admin")), Some(12));
+        // Without the prefix, libcap rejects it and so do we.
+        assert_eq!(cap_from_name(&cs("net_admin")), None);
+        assert_eq!(cap_from_name(&cs("bogus_cap")), None);
+        assert_eq!(cap_from_name(&cs("")), None);
+        // "ALL" is handled by the caller, not the table.
+        assert_eq!(cap_from_name(&cs("all")), None);
+        assert!(cap_name_is_all(&cs("ALL")));
+        assert!(cap_name_is_all(&cs("all")));
+        assert!(!cap_name_is_all(&cs("cap_chown")));
+    }
+
+    /// Bit 21 (cap_sys_admin) belongs in word 0; bit 39 (cap_bpf) in word 1.
+    #[test]
+    fn cap_masks_pick_the_right_word() {
+        assert_eq!(cap_to_mask_0(21), 1 << 21);
+        assert_eq!(cap_to_mask_1(39), 1 << (39 - 32));
+    }
 }

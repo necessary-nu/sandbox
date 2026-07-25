@@ -40,9 +40,9 @@
 // `clone`/`prctl` flag words.
 //
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
-// of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
-// pointer handed to the kernel that must stay alive; each such function
-// documents it under `# Safety`. Everything else, `run` included, is a
+// of a raw fd, the process it has to run in, or a pointer handed to the
+// kernel that must stay alive; each such function documents it under
+// `# Safety`. Everything else, `run` included, is a
 // safe function with the FFI calls contained in `unsafe {}` blocks. Numbers
 // come off the command line through the `c_strtol`/`c_strtoul` helpers, which
 // reproduce what C's `strtol`/`strtoul` would have accepted.

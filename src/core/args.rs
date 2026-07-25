@@ -991,13 +991,10 @@ fn cap_number(val: &CStr) -> Option<c_int> {
     if cap_name_is_all(val) {
         return None;
     }
-    let mut cap: c_int = 0;
-    // SAFETY: see cap_from_name(); the libcap symbol resolved at runtime is
-    // assumed to have the documented signature.
-    if unsafe { cap_from_name(val, &mut cap) } < 0 {
-        die(&format!("unknown cap: {}", val.to_string_lossy()));
+    match cap_from_name(val) {
+        Some(cap) => Some(cap),
+        None => die(&format!("unknown cap: {}", val.to_string_lossy())),
     }
-    Some(cap)
 }
 
 fn apply_cap_add(st: &mut State, val: &CStr) {
