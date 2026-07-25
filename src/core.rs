@@ -17,6 +17,11 @@
 // the remaining C `char *` values as owned `CString`s (they feed syscalls that
 // need NUL-terminated bytes), `NULL` becoming `None`.
 //
+// File descriptors are `RawFd`, counts and sizes `usize`, flag sets the
+// `bitflags` types, and exit codes `i32`. The `c_*` types survive only where a
+// value really crosses into libc: errno, wait(2) status words, the `#[repr(C)]`
+// capability/seccomp structs, and the `clone`/`prctl` flag words.
+//
 // `unsafe fn` is kept only where a caller has a contract to uphold — ownership
 // of a raw fd, a dlsym'd symbol's ABI, the process it has to run in, or a
 // pointer handed to the kernel that must stay alive; each such function
@@ -41,7 +46,7 @@ use utils::{
 
 use std::ffi::{c_char, c_int, c_short, c_ulong, c_ushort, c_void, CStr, CString};
 use std::mem;
-use std::os::fd::IntoRawFd;
+use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -106,8 +111,8 @@ const _LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 // CAP_LAST_CAP from <sys/capability.h>; a compile-time value in the C build.
 const CAP_LAST_CAP: c_ulong = 40;
 // EXIT_SUCCESS / EXIT_FAILURE from <stdlib.h>.
-const EXIT_SUCCESS: c_int = 0;
-const EXIT_FAILURE: c_int = 1;
+const EXIT_SUCCESS: i32 = 0;
+const EXIT_FAILURE: i32 = 1;
 // We limit the size of a tmpfs to half the architecture's address space.
 const MAX_TMPFS_BYTES: usize = usize::MAX >> 1;
 
@@ -213,7 +218,7 @@ struct State {
     overflow_gid: libc::gid_t,
     argv0: Option<PathBuf>,
     host_tty_dev: Option<PathBuf>,
-    proc_fd: c_int,
+    proc_fd: RawFd,
     opt_exec_label: Option<CString>,
     opt_file_label: Option<CString>,
     opt_as_pid_1: bool,
@@ -235,24 +240,26 @@ struct State {
     opt_die_with_parent: bool,
     opt_sandbox_uid: libc::uid_t,
     opt_sandbox_gid: libc::gid_t,
-    opt_sync_fd: c_int,
-    opt_block_fd: c_int,
-    opt_userns_block_fd: c_int,
-    opt_info_fd: c_int,
-    opt_json_status_fd: c_int,
-    opt_seccomp_fd: c_int,
+    opt_sync_fd: RawFd,
+    opt_block_fd: RawFd,
+    opt_userns_block_fd: RawFd,
+    opt_info_fd: RawFd,
+    opt_json_status_fd: RawFd,
+    opt_seccomp_fd: RawFd,
     opt_sandbox_hostname: Option<CString>,
     // Owns the NUL-separated argument stream last read by `--args FD`; the
     // arguments themselves are copied out of it, so it only has to outlive the
     // read (C kept the buffer allocated for the process lifetime).
     opt_args_data: Vec<u8>,
-    opt_userns_fd: c_int,
-    opt_userns2_fd: c_int,
-    opt_pidns_fd: c_int,
-    opt_tmp_overlay_count: c_int,
-    next_perms: c_int,
-    next_size_arg: libc::size_t,
-    next_overlay_src_count: c_int,
+    opt_userns_fd: RawFd,
+    opt_userns2_fd: RawFd,
+    opt_pidns_fd: RawFd,
+    opt_tmp_overlay_count: usize,
+    // The pending `--perms` modifier: `None` until one is given, cleared again
+    // by the option that consumes it (C used a -1 sentinel).
+    next_perms: Option<u32>,
+    next_size_arg: usize,
+    next_overlay_src_count: usize,
     opt_not_a_security_boundary: bool,
 
     // Set if --cap-add or --cap-drop were used
@@ -309,7 +316,7 @@ impl State {
             opt_userns2_fd: -1,
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
-            next_perms: -1,
+            next_perms: None,
             next_size_arg: 0,
             next_overlay_src_count: 0,
             opt_not_a_security_boundary: false,
@@ -397,7 +404,7 @@ use SetupOpType::*;
 bitflags::bitflags! {
     /// Flags on a setup operation.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    struct SetupOpFlags: c_int {
+    struct SetupOpFlags: u32 {
         const NO_CREATE_DEST = 1 << 0;
         const ALLOW_NOTEXIST = 1 << 1;
     }
@@ -412,10 +419,10 @@ struct SetupOp {
     // the requested hostname.
     source: Option<PathBuf>,
     dest: Option<PathBuf>,
-    fd: c_int,
+    fd: RawFd,
     flags: SetupOpFlags,
-    perms: c_int,
-    size: libc::size_t, // number of bytes, zero means unset/default
+    perms: u32,
+    size: usize, // number of bytes, zero means unset/default
 }
 
 // Appends a fresh op to `state.ops` and returns its index.
@@ -438,7 +445,7 @@ fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
 // The C linked list becomes `State::lock_files`.
 struct LockFile {
     path: PathBuf,
-    fd: c_int,
+    fd: RawFd,
 }
 
 fn lock_file_new(st: &mut State, path: PathBuf) {
@@ -463,7 +470,7 @@ struct SeccompProgram {
 /// Takes ownership of the raw file descriptor in `*fd`: it is read to EOF and
 /// closed, and `*fd` is set to -1. The caller must pass a descriptor it owns
 /// and must not use it afterwards.
-unsafe fn seccomp_program_new(st: &mut State, fd: &mut c_int) {
+unsafe fn seccomp_program_new(st: &mut State, fd: &mut RawFd) {
     // load_file_data returns the buffer with an added trailing NUL; the C `len`
     // out-param is the byte count without that terminator.
     let data = load_file_data(*fd);
@@ -524,7 +531,7 @@ unsafe fn seccomp_programs_apply(st: &State) {
 // ---------------------------------------------------------------------------
 // usage
 // ---------------------------------------------------------------------------
-fn usage(st: &State, ecode: c_int, use_stdout: bool) -> ! {
+fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
     let a0 = match &st.argv0 {
         None => "sandbox".to_string(),
         Some(argv0) => argv0.display().to_string(),
@@ -662,25 +669,25 @@ fn unblock_sigchild() {
 /// Closes `fd`, which this process may not own; the caller must guarantee that
 /// no live wrapper (or later code) still uses the descriptors it hands over.
 /// `extra_fds` is a -1-terminated exemption list, as in C.
-unsafe fn close_extra_fds(extra_fds: &[c_int], fd: c_int) -> c_int {
+unsafe fn close_extra_fds(extra_fds: &[RawFd], fd: RawFd) {
     for &keep in extra_fds {
         if keep == -1 {
             break;
         }
         if fd == keep {
-            return 0;
+            return;
         }
     }
 
     if fd <= 2 {
-        return 0;
+        return;
     }
 
     libc::close(fd);
-    0
 }
 
-fn propagate_exit_status(status: c_int) -> c_int {
+// `status` is a wait(2) status word, so it stays `c_int` for the W* macros.
+fn propagate_exit_status(status: c_int) -> i32 {
     if libc::WIFEXITED(status) {
         return libc::WEXITSTATUS(status);
     }
@@ -695,9 +702,9 @@ fn propagate_exit_status(status: c_int) -> c_int {
     255
 }
 
-fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
+fn dump_info(fd: RawFd, output: &CStr, exit_on_error: bool) {
     let bytes = output.to_bytes();
-    if write_to_fd(fd, bytes) != 0 && exit_on_error {
+    if !write_to_fd(fd, bytes) && exit_on_error {
         die_with_error("Write to info_fd");
     }
 }
@@ -707,7 +714,7 @@ fn dump_info(fd: c_int, output: &CStr, exit_on_error: bool) {
 /// Reads from `setup_finished_fd` and closes both it and `st.opt_json_status_fd`
 /// on the way out; the caller must own those descriptors and not use them
 /// afterwards.
-unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_fd: c_int) {
+unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd: RawFd) {
     let mut data = [0u8; 2];
     if st.opt_json_status_fd == -1 || setup_finished_fd == -1 {
         return;
@@ -739,18 +746,19 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: c_int, setup_finished_
 /// three. The caller must not use any of its descriptors afterwards.
 unsafe fn monitor_child(
     st: &mut State,
-    event_fd: c_int,
+    event_fd: RawFd,
     child_pid: libc::pid_t,
-    setup_finished_fd: c_int,
-) -> c_int {
+    setup_finished_fd: RawFd,
+) -> i32 {
     let mut val: u64 = 0;
     let mut mask: libc::sigset_t = mem::zeroed();
     let mut fds: [libc::pollfd; 2] = mem::zeroed();
 
     let mut fdsi: libc::signalfd_siginfo = mem::zeroed();
-    let mut dont_close: [c_int; 4] = [-1, -1, -1, -1];
+    let mut dont_close: [RawFd; 4] = [-1, -1, -1, -1];
     let mut j: usize = 0;
     let exitc;
+    // A wait(2) status word filled in by waitpid().
     let mut died_status: c_int = 0;
 
     // Close all extra fds in the monitoring process. Any passed in fds have been
@@ -768,7 +776,7 @@ unsafe fn monitor_child(
         j += 1;
     }
     assert!(j < dont_close.len());
-    let mut cb = |fd: c_int| -> c_int { close_extra_fds(&dont_close, fd) };
+    let mut cb = |fd: RawFd| close_extra_fds(&dont_close, fd);
     utils::fdwalk(st.proc_fd, &mut cb);
 
     libc::sigemptyset(&mut mask);
@@ -803,7 +811,7 @@ unsafe fn monitor_child(
             if s == -1 && errno() != libc::EINTR && errno() != libc::EAGAIN {
                 die_with_error("read eventfd");
             } else if s == 8 {
-                exitc = val as c_int - 1;
+                exitc = val as i32 - 1;
                 report_child_exit_status(st, exitc, setup_finished_fd);
                 return exitc;
             }
@@ -844,7 +852,7 @@ unsafe fn monitor_child(
 /// Must run as pid 1 of the sandbox's pid namespace: it reaps every child of
 /// the process and reports the initial child's status on `event_fd`, which it
 /// takes ownership of (as it does the lock-file descriptors it opens).
-unsafe fn do_init(st: &mut State, event_fd: c_int, initial_pid: libc::pid_t) -> c_int {
+unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> i32 {
     let mut initial_exit_status = 1;
 
     let mut k = 0;
@@ -1140,11 +1148,11 @@ fn write_uid_gid_map(
         CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
     };
 
-    if write_file_at(dir_fd, Path::new("uid_map"), Some(&uid_map)) != 0 {
+    if !write_file_at(dir_fd, Path::new("uid_map"), Some(&uid_map)) {
         die_with_error("setting up uid map");
     }
 
-    if deny_groups && write_file_at(dir_fd, Path::new("setgroups"), Some(c"deny\n")) != 0 {
+    if deny_groups && !write_file_at(dir_fd, Path::new("setgroups"), Some(c"deny\n")) {
         // If /proc/[pid]/setgroups does not exist, assume we are running a linux
         // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
         if errno() != libc::ENOENT {
@@ -1152,7 +1160,7 @@ fn write_uid_gid_map(
         }
     }
 
-    if write_file_at(dir_fd, Path::new("gid_map"), Some(&gid_map)) != 0 {
+    if !write_file_at(dir_fd, Path::new("gid_map"), Some(&gid_map)) {
         die_with_error("setting up gid map");
     }
 
@@ -1196,7 +1204,7 @@ fn octal_hash(v: u32) -> String {
     }
 }
 
-fn setup_op_tmpfs_mount(st: &State, perms: u32, size: libc::size_t, dest: &Path) {
+fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die_with_error(&format!(
@@ -1261,13 +1269,12 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
         let op_dest = st.ops[i].dest.clone();
         let mut source: Option<PathBuf> = None;
         let mut dest: Option<PathBuf> = None;
-        let mut source_mode: c_int = 0;
+        let mut source_mode: u32 = 0;
 
         if let Some(op_source) = op_source.as_deref() {
             if st.ops[i].kind != MakeSymlink {
                 let s = get_oldroot_path(op_source);
-                source_mode = get_file_mode(&s);
-                if source_mode < 0 {
+                let Some(mode) = get_file_mode(&s) else {
                     if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
                         && errno() == libc::ENOENT
                     {
@@ -1275,7 +1282,8 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                         continue; // Ignore and move on
                     }
                     die_with_error(&format!("Can't get type of source {}", op_source.display()));
-                }
+                };
+                source_mode = mode;
                 source = Some(s);
             }
         }
@@ -1286,18 +1294,20 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
                 // If we're creating a file that is inaccessible by the owning
                 // group, try to achieve least-astonishment by creating parents
-                // also inaccessible by that group.
-                if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o070) == 0 {
+                // also inaccessible by that group. `perms` defaults to 0, so an
+                // op that never set one takes both branches -- as it did in C,
+                // where the `perms >= 0` guard was likewise always true.
+                if (st.ops[i].perms & 0o070) == 0 {
                     parent_mode &= !0o050;
                 }
 
                 // The same, but for users other than the owner and group.
-                if st.ops[i].perms >= 0 && (st.ops[i].perms & 0o007) == 0 {
+                if (st.ops[i].perms & 0o007) == 0 {
                     parent_mode &= !0o005;
                 }
 
                 let d = get_newroot_path(op_dest);
-                if mkdir_with_parents(&d, parent_mode, false) != 0 {
+                if !mkdir_with_parents(&d, parent_mode, false) {
                     die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()));
                 }
                 dest = Some(d);
@@ -1308,14 +1318,14 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
             RoBindMount | DevBindMount | BindMount => {
                 let dest = dest.as_ref().unwrap();
                 let source = source.as_ref().unwrap();
-                if source_mode == libc::S_IFDIR as c_int {
-                    if ensure_dir(dest, 0o755) != 0 {
+                if source_mode == libc::S_IFDIR {
+                    if !ensure_dir(dest, 0o755) {
                         die_with_error(&format!(
                             "Can't mkdir {}",
                             op_dest.as_ref().unwrap().display()
                         ));
                     }
-                } else if ensure_file(dest, 0o444) != 0 {
+                } else if !ensure_file(dest, 0o444) {
                     die_with_error(&format!(
                         "Can't create file at {}",
                         op_dest.as_ref().unwrap().display()
@@ -1371,7 +1381,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let mut sb: Vec<u8> = Vec::new();
                 let mut multi_src = false;
 
-                if ensure_dir(dest, 0o755) != 0 {
+                if !ensure_dir(dest, 0o755) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
@@ -1467,7 +1477,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             MountProc => {
                 let dest = dest.as_ref().unwrap();
-                if ensure_dir(dest, 0o755) != 0 {
+                if !ensure_dir(dest, 0o755) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
@@ -1514,7 +1524,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             MountDev => {
                 let dest = dest.as_ref().unwrap();
-                if ensure_dir(dest, 0o755) != 0 {
+                if !ensure_dir(dest, 0o755) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
@@ -1528,7 +1538,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 for node in devnodes {
                     let node_dest = path_child(dest, node);
                     let node_src = path_child(Path::new("/oldroot/dev"), node);
-                    if create_file(&node_dest, 0o444, None) != 0 {
+                    if !create_file(&node_dest, 0o444, None) {
                         die_with_error(&format!(
                             "Can't create file {}/{}",
                             op_dest.as_ref().unwrap().display(),
@@ -1618,7 +1628,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     let src_tty_dev = path_append(Path::new("/oldroot"), path_bytes(host_tty_dev));
                     let dest_console = path_append(dest, b"/console");
 
-                    if create_file(&dest_console, 0o444, None) != 0 {
+                    if !create_file(&dest_console, 0o444, None) {
                         die_with_error(&format!(
                             "creating {}/console",
                             op_dest.as_ref().unwrap().display()
@@ -1631,22 +1641,21 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             MountTmpfs => {
                 let dest = dest.as_ref().unwrap();
-                assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                if ensure_dir(dest, 0o755) != 0 {
+                if !ensure_dir(dest, 0o755) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
                     ));
                 }
 
-                setup_op_tmpfs_mount(st, st.ops[i].perms as u32, st.ops[i].size, dest);
+                setup_op_tmpfs_mount(st, st.ops[i].perms, st.ops[i].size, dest);
             }
 
             MountMqueue => {
                 let dest = dest.as_ref().unwrap();
-                if ensure_dir(dest, 0o755) != 0 {
+                if !ensure_dir(dest, 0o755) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
@@ -1667,10 +1676,9 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             MakeDir => {
                 let dest = dest.as_ref().unwrap();
-                assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                if ensure_dir(dest, st.ops[i].perms as libc::mode_t) != 0 {
+                if !ensure_dir(dest, st.ops[i].perms as libc::mode_t) {
                     die_with_error(&format!(
                         "Can't mkdir {}",
                         op_dest.as_ref().unwrap().display()
@@ -1683,14 +1691,13 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 // We used NO_CREATE_DEST so we have to use get_newroot_path().
                 assert!(dest.is_none());
                 let d = get_newroot_path(op_dest);
-                assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
-                if let Err(e) = chmod(&d, Mode::from_bits_retain(st.ops[i].perms as u32)) {
+                if let Err(e) = chmod(&d, Mode::from_bits_retain(st.ops[i].perms)) {
                     set_errno_from(e);
                     die_with_error(&format!(
                         "Can't chmod {} {}",
-                        octal_hash(st.ops[i].perms as u32),
+                        octal_hash(st.ops[i].perms),
                         op_dest.display()
                     ));
                 }
@@ -1698,7 +1705,6 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             MakeFile => {
                 let dest = dest.as_ref().unwrap();
-                assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
                 // SAFETY: `dest_c` is a NUL-terminated local holding the path.
@@ -1712,7 +1718,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                     ));
                 }
 
-                if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
+                if !copy_file_data(st.ops[i].fd, dest_fd) {
                     die_with_error(&format!(
                         "Can't write data to file {}",
                         op_dest.as_ref().unwrap().display()
@@ -1730,7 +1736,6 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 let op_dest = op_dest.as_ref().unwrap();
                 let mut tempfile = *b"/bindfileXXXXXX\0";
 
-                assert!(st.ops[i].perms >= 0);
                 assert!(st.ops[i].perms <= 0o7777);
 
                 // SAFETY: mkstemp() rewrites the trailing XXXXXX of the local
@@ -1744,12 +1749,12 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 if unsafe { libc::fchmod(dest_fd, st.ops[i].perms as libc::mode_t) } != 0 {
                     die_with_error(&format!(
                         "Can't set mode {} on file to be used for {}",
-                        octal_hash(st.ops[i].perms as u32),
+                        octal_hash(st.ops[i].perms),
                         op_dest.display()
                     ));
                 }
 
-                if copy_file_data(st.ops[i].fd, dest_fd) != 0 {
+                if !copy_file_data(st.ops[i].fd, dest_fd) {
                     die_with_error(&format!("Can't write data to file {}", op_dest.display()));
                 }
 
@@ -1758,7 +1763,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 st.ops[i].fd = -1;
                 unsafe { libc::close(dest_fd) };
 
-                if ensure_file(dest, 0o444) != 0 {
+                if !ensure_file(dest, 0o444) {
                     die_with_error(&format!("Can't create file at {}", op_dest.display()));
                 }
 
@@ -1836,7 +1841,7 @@ fn setup_newroot(st: &mut State, unshare_pid: bool) {
 
             OverlaySrc => {
                 // handled by OverlayMount
-                die(&format!("Unexpected type {}", st.ops[i].kind as c_int));
+                die(&format!("Unexpected type {}", st.ops[i].kind as i32));
             }
         }
 
@@ -1896,8 +1901,8 @@ fn print_version_and_exit() -> ! {
 // Kept as a faithful port of the C helper; the clap front end applies the same
 // test by option name (see apply_matches), so nothing calls this.
 #[allow(dead_code)]
-fn is_modifier_option(option: &CStr) -> c_int {
-    (option == c"--perms" || option == c"--size") as c_int
+fn is_modifier_option(option: &CStr) -> bool {
+    option == c"--perms" || option == c"--size"
 }
 
 fn warn_only_last_option(name: &str) {
@@ -1988,8 +1993,8 @@ fn accumulate_digits(digits: &[u8], base: u32) -> (u64, bool) {
     (acc, overflow)
 }
 
-// `strtol()`: value saturated at the c_long bounds on overflow, plus the number
-// of bytes consumed.
+// `strtol()`: value saturated at the i64 (C `long`) bounds on overflow, plus
+// the number of bytes consumed.
 fn c_strtol(bytes: &[u8], base: u32) -> (i64, usize) {
     let (negative, digits, base, consumed) = scan_c_int(bytes, base);
     let (acc, overflow) = accumulate_digits(digits, base);
@@ -2187,9 +2192,9 @@ fn build_command() -> clap::Command {
 
 // Parse an fd argument exactly like the C parser (base-10, fully consumed,
 // non-negative), dying with the same diagnostic otherwise.
-fn parse_fd_arg(c: &CStr) -> c_int {
+fn parse_fd_arg(c: &CStr) -> RawFd {
     let (v, ok) = strtol_full(c, 10);
-    let fd = v as c_int;
+    let fd = v as RawFd;
     if !ok || fd < 0 {
         die(&format!("Invalid fd: {}", c.to_string_lossy()));
     }
@@ -2213,11 +2218,11 @@ fn expand_args(
     st: &mut State,
     argv: &[CString],
     in_file: bool,
-    total_parsed_argc: &mut c_int,
+    total_parsed_argc: &mut usize,
     out: &mut Vec<CString>,
 ) {
     // I can't imagine a case where someone wants more than this.
-    const MAX_ARGS: c_int = 9000;
+    const MAX_ARGS: usize = 9000;
 
     if *total_parsed_argc > MAX_ARGS {
         die(&format!("Exceeded maximum number of arguments {MAX_ARGS}"));
@@ -2243,7 +2248,7 @@ fn expand_args(
             }
 
             let (the_fd_l, ok) = strtol_full(&argv[i + 1], 10);
-            let the_fd = the_fd_l as c_int;
+            let the_fd = the_fd_l as RawFd;
             if !ok || the_fd < 0 {
                 die(&format!("Invalid fd: {}", argv[i + 1].to_string_lossy()));
             }
@@ -2457,7 +2462,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             }
             st.opt_file_label = Some(vals[0].clone());
             utils::die_unless_label_valid(&vals[0]);
-            if utils::label_create_file(Some(&vals[0])) != 0 {
+            if !utils::label_create_file(Some(&vals[0])) {
                 die_with_error("--file-label setup failed");
             }
         }
@@ -2471,12 +2476,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].dest = Some(path(0));
 
             // We historically hard-coded the mode of a tmpfs as 0755.
-            if st.next_perms >= 0 {
-                st.ops[op].perms = st.next_perms;
-            } else {
-                st.ops[op].perms = 0o755;
-            }
-            st.next_perms = -1;
+            st.ops[op].perms = st.next_perms.take().unwrap_or(0o755);
 
             // If unset, st.next_size_arg is zero, which yields the default size.
             st.ops[op].size = st.next_size_arg;
@@ -2491,12 +2491,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].dest = Some(path(0));
 
             // We historically hard-coded the mode of a --dir as 0755.
-            if st.next_perms >= 0 {
-                st.ops[op].perms = st.next_perms;
-            } else {
-                st.ops[op].perms = 0o755;
-            }
-            st.next_perms = -1;
+            st.ops[op].perms = st.next_perms.take().unwrap_or(0o755);
         }
         "file" => {
             let file_fd = parse_fd_arg(&vals[0]);
@@ -2505,12 +2500,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].dest = Some(path(1));
 
             // We historically hard-coded the mode of a --file as 0666.
-            if st.next_perms >= 0 {
-                st.ops[op].perms = st.next_perms;
-            } else {
-                st.ops[op].perms = 0o666;
-            }
-            st.next_perms = -1;
+            st.ops[op].perms = st.next_perms.take().unwrap_or(0o666);
         }
         "bind-data" => {
             let file_fd = parse_fd_arg(&vals[0]);
@@ -2519,12 +2509,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].dest = Some(path(1));
 
             // Consistent with previous behaviour: mkstemp() gives 0600.
-            if st.next_perms >= 0 {
-                st.ops[op].perms = st.next_perms;
-            } else {
-                st.ops[op].perms = 0o600;
-            }
-            st.next_perms = -1;
+            st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
         }
         "ro-bind-data" => {
             let file_fd = parse_fd_arg(&vals[0]);
@@ -2532,12 +2517,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.ops[op].fd = file_fd;
             st.ops[op].dest = Some(path(1));
 
-            if st.next_perms >= 0 {
-                st.ops[op].perms = st.next_perms;
-            } else {
-                st.ops[op].perms = 0o600;
-            }
-            st.next_perms = -1;
+            st.ops[op].perms = st.next_perms.take().unwrap_or(0o600);
         }
         "symlink" => {
             let op = setup_op_new(st, MakeSymlink);
@@ -2614,7 +2594,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             st.opt_pidns_fd = parse_fd_arg(&vals[0]);
         }
         "setenv" => {
-            utils::xsetenv(&vals[0], &vals[1], 1);
+            utils::xsetenv(&vals[0], &vals[1], true);
         }
         "unsetenv" => {
             utils::xunsetenv(&vals[0]);
@@ -2624,7 +2604,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                 warn_only_last_option("--uid");
             }
             let (the_uid_l, ok) = strtol_full(&vals[0], 10);
-            let the_uid = the_uid_l as c_int;
+            let the_uid = the_uid_l as i32;
             if !ok || the_uid < 0 {
                 die(&format!("Invalid uid: {}", vals[0].to_string_lossy()));
             }
@@ -2635,7 +2615,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                 warn_only_last_option("--gid");
             }
             let (the_gid_l, ok) = strtol_full(&vals[0], 10);
-            let the_gid = the_gid_l as c_int;
+            let the_gid = the_gid_l as i32;
             if !ok || the_gid < 0 {
                 die(&format!("Invalid gid: {}", vals[0].to_string_lossy()));
             }
@@ -2688,14 +2668,14 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             }
         }
         "perms" => {
-            if st.next_perms != -1 {
+            if st.next_perms.is_some() {
                 die("--perms given twice for the same action");
             }
             let (perms, ok, _) = strtoul_full(&vals[0], 8);
             if !ok || perms > 0o7777 {
                 die("--perms takes an octal argument <= 07777");
             }
-            st.next_perms = perms as c_int;
+            st.next_perms = Some(perms as u32);
         }
         "size" => {
             if st.next_size_arg != 0 {
@@ -2716,7 +2696,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
                     "--size (for tmpfs) is limited to {MAX_TMPFS_BYTES}"
                 ));
             }
-            st.next_size_arg = size as libc::size_t;
+            st.next_size_arg = size as usize;
         }
         "chmod" => {
             let (perms, ok, _) = strtoul_full(&vals[0], 8);
@@ -2725,7 +2705,7 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
             }
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
-            st.ops[op].perms = perms as c_int;
+            st.ops[op].perms = perms as u32;
             st.ops[op].dest = Some(path(1));
         }
         _ => unreachable!("unhandled option {name}"),
@@ -2799,7 +2779,7 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
         // If --perms was set but the current action didn't consume it, --perms
         // wasn't suitable for this action.
         let is_modifier = ev.name == "perms" || ev.name == "size";
-        if !is_modifier && st.next_perms >= 0 {
+        if !is_modifier && st.next_perms.is_some() {
             die("--perms must be followed by an option that creates a file");
         }
 
@@ -2844,7 +2824,7 @@ fn die_from_clap_error(e: &clap::Error) -> ! {
 fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     // Pre-pass: splice in any --args FD streams (the one construct clap cannot
     // model) to obtain a single flat token stream.
-    let mut total_parsed_argc = args.len() as c_int;
+    let mut total_parsed_argc = args.len();
     let mut flat: Vec<CString> = Vec::new();
     expand_args(st, args, false, &mut total_parsed_argc, &mut flat);
 
@@ -2936,7 +2916,7 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     unsafe { libc::close(ns_fd) };
 }
 
-fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
+fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
     for info in st.ns_infos.iter() {
         let nsid = info.id;
 
@@ -2959,17 +2939,19 @@ fn namespace_ids_write(st: &State, fd: c_int, in_json: bool) {
 
 /// The sandbox entry point. `argv` is the process argument vector, `argv[0]`
 /// included, as a C `main()` would have received it.
-pub fn run(argv: &[CString]) -> c_int {
+pub fn run(argv: &[CString]) -> i32 {
+    // The clone(2) flag word: it is built from the `libc::CLONE_*` constants and
+    // handed straight to the kernel, so it keeps their `c_int` type.
     let mut clone_flags: c_int;
 
-    let mut event_fd: c_int = -1;
+    let mut event_fd: RawFd = -1;
 
-    let mut setup_finished_pipe: [c_int; 2] = [-1, -1];
+    let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
     let mut ns_uid: libc::uid_t;
     let mut ns_gid: libc::gid_t;
-    let mut intermediate_pids_sockets: [c_int; 2] = [-1, -1];
+    let mut intermediate_pids_sockets: [RawFd; 2] = [-1, -1];
 
-    let mut i: c_int;
+    let mut i: usize;
 
     let mut state = State::new();
     let st = &mut state;
@@ -3185,7 +3167,7 @@ pub fn run(argv: &[CString]) -> c_int {
     }
 
     // SAFETY: eventfd() takes no pointers.
-    let child_wait_fd: c_int = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
+    let child_wait_fd: RawFd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if child_wait_fd == -1 {
         die_with_error("eventfd()");
     }
@@ -3597,7 +3579,7 @@ pub fn run(argv: &[CString]) -> c_int {
                 die_with_error("cannot open /proc/sys/user/max_user_namespaces");
             }
 
-            if write_to_fd(sysctl_fd, b"1") < 0 {
+            if !write_to_fd(sysctl_fd, b"1") {
                 die_with_error("sysctl user.max_user_namespaces = 1");
             }
             // SAFETY: sysctl_fd is ours and is not used again.
@@ -3689,14 +3671,14 @@ pub fn run(argv: &[CString]) -> c_int {
         }
     }
     // PWD is an environment variable, so it goes to setenv() as C bytes.
-    utils::xsetenv(c"PWD", &path_to_cstring(&new_cwd), 1);
+    utils::xsetenv(c"PWD", &path_to_cstring(&new_cwd), true);
 
     // SAFETY: setsid() takes no pointers.
     if st.opt_new_session && unsafe { libc::setsid() } == -1 {
         die_with_error("setsid");
     }
 
-    if utils::label_exec(opt_exec_label_opt(st)) == -1 {
+    if !utils::label_exec(opt_exec_label_opt(st)) {
         die_with_error(&format!("label_exec {}", cmd[0].to_string_lossy()));
     }
 
@@ -3716,7 +3698,7 @@ pub fn run(argv: &[CString]) -> c_int {
 
             // Close fds in pid 1, except stdio and optionally event_fd and
             // st.opt_sync_fd.
-            let mut dont_close: [c_int; 3] = [-1, -1, -1];
+            let mut dont_close: [RawFd; 3] = [-1, -1, -1];
             let mut j = 0;
             if event_fd != -1 {
                 dont_close[j] = event_fd;
@@ -3729,7 +3711,7 @@ pub fn run(argv: &[CString]) -> c_int {
             dont_close[j] = -1;
             // SAFETY: this is the pid-1 process; every descriptor it closes
             // is a copy it owns and does not use again.
-            let mut cb = |fd: c_int| -> c_int { unsafe { close_extra_fds(&dont_close, fd) } };
+            let mut cb = |fd: RawFd| unsafe { close_extra_fds(&dont_close, fd) };
             utils::fdwalk(st.proc_fd, &mut cb);
 
             // SAFETY: we are pid 1 of the sandbox's pid namespace here, and

@@ -5,18 +5,22 @@
 // other C `char *` values map to `&CStr` / `CString`, and the `die*` family
 // maps to `-> !` functions that exit the process.
 //
-// The C signatures pass file descriptors as bare `int`s and the ported call
-// sites keep that contract, so handing one to `rustix` needs
+// File descriptors are passed around as `RawFd` (borrowed, not owned: the
+// caller keeps them open across the call), so handing one to `rustix` needs
 // `BorrowedFd::borrow_raw`. Those one-line `unsafe` blocks all share the same
 // justification and are not commented individually:
 //
-//   SAFETY: the fd is supplied by the caller, who owns it and (per the C
-//   contract) keeps it open across the call; the borrow never escapes the
-//   function it is created in, so it cannot outlive the descriptor.
+//   SAFETY: the fd is supplied by the caller, who owns it and keeps it open
+//   across the call; the borrow never escapes the function it is created in,
+//   so it cannot outlive the descriptor.
+//
+// `c_int` survives only where a value really is handed to (or comes back from)
+// libc: errno itself, `strerror`, and the `setenv` overwrite flag.
 
 use std::ffi::{c_int, c_void, CStr, CString};
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,7 +80,7 @@ pub use crate::path::{
 
 pub static BWRAP_LEVEL_PREFIX: AtomicBool = AtomicBool::new(false);
 
-fn log_message(severity: c_int, message: &str, detail: Option<&str>) {
+fn log_message(severity: i32, message: &str, detail: Option<&str>) {
     let mut line = String::new();
     if BWRAP_LEVEL_PREFIX.load(Ordering::Relaxed) {
         line.push_str(&format!("<{severity}>"));
@@ -90,7 +94,7 @@ fn log_message(severity: c_int, message: &str, detail: Option<&str>) {
     eprint!("{line}");
 }
 
-pub fn log(severity: c_int, message: &str) {
+pub fn log(severity: i32, message: &str) {
     log_message(severity, message, None);
 }
 
@@ -169,12 +173,12 @@ pub fn xclearenv() {
     }
 }
 
-pub fn xsetenv(name: &CStr, value: &CStr, overwrite: c_int) {
+pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
     // SAFETY: same environment-mutation reasoning as `xclearenv`. `env::set_var`
     // is not usable here: it panics on an invalid name instead of reporting the
     // failure the C code checks for, and it cannot express `overwrite == 0`.
     // The pointers come from live `&CStr`s and are only read by `setenv`.
-    if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), overwrite) } != 0 {
+    if unsafe { libc::setenv(name.as_ptr(), value.as_ptr(), overwrite as c_int) } != 0 {
         die("setenv failed");
     }
 }
@@ -222,9 +226,10 @@ pub fn xasprintf(formatted: &str) -> CString {
     }
 }
 
-pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
-    let mut res = 0;
-
+// Invoke `cb` for every open descriptor of the process. The C helper let the
+// callback abort the walk by returning non-zero and propagated that value out;
+// no caller ever did, so the callback simply returns nothing.
+pub fn fdwalk(proc_fd: RawFd, cb: &mut dyn FnMut(RawFd)) {
     let proc = unsafe { BorrowedFd::borrow_raw(proc_fd) };
     let dfd = match retry_on_intr(|| {
         rustix::fs::openat(
@@ -239,7 +244,7 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
         )
     }) {
         Ok(fd) => fd,
-        Err(_) => return res,
+        Err(_) => return,
     };
 
     // The directory fd is consumed by `Dir`; remember its raw value so we can
@@ -265,7 +270,7 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
                 None => continue,
             };
 
-            let fd = l as c_int;
+            let fd = l as RawFd;
 
             if fd as i64 != l {
                 continue;
@@ -275,34 +280,26 @@ pub fn fdwalk(proc_fd: c_int, cb: &mut dyn FnMut(c_int) -> c_int) -> c_int {
                 continue;
             }
 
-            res = cb(fd);
-            if res != 0 {
-                break;
-            }
+            cb(fd);
         }
 
-        return res;
+        return;
     }
 
     // SAFETY: `sysconf` is a pure query with no safe wrapper (rustix exposes
     // no _SC_OPEN_MAX equivalent, and getrlimit(RLIMIT_NOFILE) is not the same
     // value); it takes a plain int and touches no caller memory.
-    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as c_int;
+    let open_max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } as RawFd;
 
     let mut fd = 0;
     while fd < open_max {
-        res = cb(fd);
-        if res != 0 {
-            break;
-        }
+        cb(fd);
         fd += 1;
     }
-
-    res
 }
 
-// Sets errno on error (!= 0), ENOSPC on short write.
-pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
+// Returns false and sets errno on error, ENOSPC on short write.
+pub fn write_to_fd(fd: RawFd, content: &[u8]) -> bool {
     let mut off = 0usize;
     let mut len = content.len();
 
@@ -312,7 +309,7 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
             Ok(0) => {
                 // Unexpected short write, should not happen when writing to a file.
                 set_errno(libc::ENOSPC);
-                return -1;
+                return false;
             }
             Ok(n) => {
                 len -= n;
@@ -321,16 +318,16 @@ pub fn write_to_fd(fd: c_int, content: &[u8]) -> c_int {
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => {
                 set_errno_from(e);
-                return -1;
+                return false;
             }
         }
     }
 
-    0
+    true
 }
 
-// Sets errno on error (!= 0), ENOSPC on short write.
-pub fn write_file_at(dfd: c_int, path: &Path, content: Option<&CStr>) -> c_int {
+// Returns false and sets errno on error, ENOSPC on short write.
+pub fn write_file_at(dfd: RawFd, path: &Path, content: Option<&CStr>) -> bool {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
         rustix::fs::openat(dirfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
@@ -338,11 +335,11 @@ pub fn write_file_at(dfd: c_int, path: &Path, content: Option<&CStr>) -> c_int {
         Ok(fd) => fd,
         Err(e) => {
             set_errno_from(e);
-            return -1;
+            return false;
         }
     };
 
-    let mut res = 0;
+    let mut res = true;
     if let Some(content) = content {
         res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
     }
@@ -355,8 +352,8 @@ pub fn write_file_at(dfd: c_int, path: &Path, content: Option<&CStr>) -> c_int {
     res
 }
 
-// Sets errno on error (!= 0), ENOSPC on short write.
-pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> c_int {
+// Returns false and sets errno on error, ENOSPC on short write.
+pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> bool {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = match retry_on_intr(|| {
         rustix::fs::open(
@@ -368,11 +365,11 @@ pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> c
         Ok(fd) => fd,
         Err(e) => {
             set_errno_from(e);
-            return -1;
+            return false;
         }
     };
 
-    let mut res = 0;
+    let mut res = true;
     if let Some(content) = content {
         res = write_to_fd(fd.as_raw_fd(), content.to_bytes());
     }
@@ -384,7 +381,8 @@ pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> c
     res
 }
 
-pub fn ensure_file(path: &Path, mode: libc::mode_t) -> c_int {
+// Returns false and sets errno on error.
+pub fn ensure_file(path: &Path, mode: libc::mode_t) -> bool {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
     // acceptable mount point; a dangling symlink shows up as S_ISLNK.
@@ -392,21 +390,21 @@ pub fn ensure_file(path: &Path, mode: libc::mode_t) -> c_int {
         if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
             && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
         {
-            return 0;
+            return true;
         }
     }
 
-    if create_file(path, mode, None) != 0 && errno() != libc::EEXIST {
-        return -1;
+    if !create_file(path, mode, None) && errno() != libc::EEXIST {
+        return false;
     }
 
-    0
+    true
 }
 
 const BUFSIZE: usize = 8192;
 
-// Sets errno on error (!= 0), ENOSPC on short write.
-pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
+// Returns false and sets errno on error, ENOSPC on short write.
+pub fn copy_file_data(sfd: RawFd, dfd: RawFd) -> bool {
     let mut buffer = [0u8; BUFSIZE];
 
     let src = unsafe { BorrowedFd::borrow_raw(sfd) };
@@ -416,7 +414,7 @@ pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
             Err(rustix::io::Errno::INTR) => continue,
             Err(e) => {
                 set_errno_from(e);
-                return -1;
+                return false;
             }
         };
 
@@ -424,23 +422,23 @@ pub fn copy_file_data(sfd: c_int, dfd: c_int) -> c_int {
             break;
         }
 
-        if write_to_fd(dfd, &buffer[..bytes_read]) != 0 {
-            return -1;
+        if !write_to_fd(dfd, &buffer[..bytes_read]) {
+            return false;
         }
     }
 
-    0
+    true
 }
 
-// Sets errno on error (!= 0), ENOSPC on short write.
-pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> c_int {
+// Returns false and sets errno on error, ENOSPC on short write.
+pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> bool {
     let sfd = match retry_on_intr(|| {
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
     }) {
         Ok(fd) => fd,
         Err(e) => {
             set_errno_from(e);
-            return -1;
+            return false;
         }
     };
 
@@ -456,7 +454,7 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> c_int 
         Err(e) => {
             set_errno_from(e);
             drop(sfd);
-            return -1;
+            return false;
         }
     };
 
@@ -471,7 +469,7 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> c_int 
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
+pub fn load_file_data(fd: RawFd) -> Option<Vec<u8>> {
     let mut data: Vec<u8> = Vec::new();
     let mut data_read: libc::ssize_t = 0;
     let mut data_len: libc::ssize_t = 4080;
@@ -513,7 +511,7 @@ pub fn load_file_data(fd: c_int) -> Option<Vec<u8>> {
 }
 
 // Sets errno on error (== None), always ensures terminating zero.
-pub fn load_file_at(dfd: c_int, path: &Path) -> Option<Vec<u8>> {
+pub fn load_file_at(dfd: RawFd, path: &Path) -> Option<Vec<u8>> {
     let dirfd = unsafe { BorrowedFd::borrow_raw(dfd) };
     let fd = match retry_on_intr(|| {
         rustix::fs::openat(dirfd, path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
@@ -534,51 +532,52 @@ pub fn load_file_at(dfd: c_int, path: &Path) -> Option<Vec<u8>> {
     data
 }
 
-// Sets errno on error (< 0).
-pub fn get_file_mode(pathname: &Path) -> c_int {
+// The file-type bits (S_IFMT) of `pathname`, or None with errno set on error.
+pub fn get_file_mode(pathname: &Path) -> Option<u32> {
     let buf = match rustix::fs::stat(pathname) {
         Ok(buf) => buf,
         Err(e) => {
             set_errno_from(e);
-            return -1;
+            return None;
         }
     };
 
-    (buf.st_mode & libc::S_IFMT) as c_int
+    Some((buf.st_mode & libc::S_IFMT) as u32)
 }
 
-pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> c_int {
+// Returns false and sets errno on error.
+pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> bool {
     // We check this ahead of time, otherwise the mkdir call can fail in the
     // read-only case with EROFS instead of EEXIST on some filesystems (such as
     // NFS). We follow symlinks: it's OK if path is a symlink to a directory.
     if let Ok(buf) = rustix::fs::stat(path) {
         if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR {
             set_errno(libc::ENOTDIR);
-            return -1;
+            return false;
         }
 
-        return 0;
+        return true;
     }
 
     if let Err(e) = rustix::fs::mkdir(path, Mode::from_bits_retain(mode as _)) {
         set_errno_from(e);
         if e != rustix::io::Errno::EXIST {
-            return -1;
+            return false;
         }
     }
 
-    0
+    true
 }
 
-// Sets errno on error (!= 0).
-pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool) -> c_int {
+// Returns false and sets errno on error.
+pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool) -> bool {
     // The C code worked on a mutable copy of the path, NUL-terminating it at
     // the separator it had reached and handing that prefix to ensure_dir();
     // here the prefix is simply a subslice of the path's bytes.
     let fn_ = path_bytes(pathname);
     if fn_.is_empty() {
         set_errno(libc::EINVAL);
-        return -1;
+        return false;
     }
 
     let mut p = 0usize;
@@ -598,8 +597,8 @@ pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool
         }
 
         let elem = path_from_bytes(&fn_[..p]);
-        if ensure_dir(elem, mode) != 0 {
-            return -1;
+        if !ensure_dir(elem, mode) {
+            return false;
         }
 
         if !at_end {
@@ -612,12 +611,12 @@ pub fn mkdir_with_parents(pathname: &Path, mode: libc::mode_t, create_last: bool
         }
     }
 
-    0
+    true
 }
 
 // Send a ucred with current pid/uid/gid over a socket, read back with
 // read_pid_from_socket(); the kernel translates it between namespaces.
-pub fn send_pid_on_socket(sockfd: c_int) {
+pub fn send_pid_on_socket(sockfd: RawFd) {
     let buf = [0u8; 1];
     let iov = [IoSlice::new(&buf)];
 
@@ -637,7 +636,7 @@ pub fn send_pid_on_socket(sockfd: c_int) {
     }
 }
 
-pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
+pub fn create_pid_socketpair(sockets: &mut [RawFd; 2]) {
     let (sock0, sock1) = match socketpair(
         AddressFamily::UNIX,
         SocketType::SEQPACKET,
@@ -651,8 +650,8 @@ pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
         }
     };
 
-    // Keep raw int fds (the C contract); ownership is intentionally leaked so
-    // the fds stay open for the caller.
+    // Keep raw fds; ownership is intentionally leaked so the fds stay open for
+    // the caller, which closes them itself.
     sockets[0] = sock0.into_raw_fd();
     sockets[1] = sock1.into_raw_fd();
 
@@ -663,7 +662,7 @@ pub fn create_pid_socketpair(sockets: &mut [c_int; 2]) {
     }
 }
 
-pub fn read_pid_from_socket(sockfd: c_int) -> c_int {
+pub fn read_pid_from_socket(sockfd: RawFd) -> libc::pid_t {
     let mut recv_buf = [0u8; 1];
     let mut iov = [IoSliceMut::new(&mut recv_buf)];
 
@@ -723,16 +722,19 @@ pub fn readlink_malloc(pathname: &Path) -> Option<PathBuf> {
 /// - Because glibc's internal state (TLS, the pthread cache, malloc arenas) is
 ///   not updated, the child may only run async-signal-safe code until it execs
 ///   or exits.
-pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int {
+///
+/// Returns the raw `clone(2)` result: the child pid in the parent, 0 in the
+/// child, or -1 with errno set.
+pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> libc::pid_t {
     // On s390 and cris the order of the first and second arguments of the raw
     // clone() system call is reversed.
     #[cfg(target_arch = "s390x")]
     {
-        libc::syscall(libc::SYS_clone, child_stack, flags) as c_int
+        libc::syscall(libc::SYS_clone, child_stack, flags) as libc::pid_t
     }
     #[cfg(not(target_arch = "s390x"))]
     {
-        libc::syscall(libc::SYS_clone, flags, child_stack) as c_int
+        libc::syscall(libc::SYS_clone, flags, child_stack) as libc::pid_t
     }
 }
 
@@ -746,6 +748,8 @@ pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> c_int
 /// paths behind already-open descriptors that later code resolves via
 /// `/proc/self/fd`. The caller must have unshared its mount namespace and must
 /// be prepared for all absolute paths to change meaning on return.
+///
+/// Returns the raw syscall status: 0 on success, -1 with errno set on failure.
 pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
     // The raw syscall needs NUL-terminated bytes; both locals outlive the call.
     let new_root = path_to_cstring(new_root);
@@ -758,14 +762,14 @@ pub fn label_mount(opt: Option<&CStr>, _mount_label: Option<&CStr>) -> Option<CS
     opt.map(CString::from)
 }
 
-pub fn label_create_file(_file_label: Option<&CStr>) -> c_int {
+pub fn label_create_file(_file_label: Option<&CStr>) -> bool {
     // Built without SELINUX support.
-    0
+    true
 }
 
-pub fn label_exec(_exec_label: Option<&CStr>) -> c_int {
+pub fn label_exec(_exec_label: Option<&CStr>) -> bool {
     // Built without SELINUX support.
-    0
+    true
 }
 
 // Like strerror(), but specialized for a failed mount(2) call.

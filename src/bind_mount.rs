@@ -7,8 +7,13 @@
 // `first_child` / `next_sibling` pointers; the tree is ported using indices
 // into an owned `Vec<MountInfoLine>` (the buffer is allocated once and never
 // resized, so index handles reproduce the C pointer graph faithfully).
+//
+// File descriptors are `RawFd` and line/mount counts are `usize`; `c_int`
+// survives only for errno and `strerror`, and `c_ulong` for the `mount(2)` flag
+// words built from the `libc::MS_*` constants.
 
-use std::ffi::{c_int, c_uint, c_ulong, CStr, CString};
+use std::ffi::{c_int, c_ulong, CStr, CString};
+use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::Ordering;
@@ -63,7 +68,7 @@ bitflags::bitflags! {
     /// Options controlling a bind mount. Callers combine flags; `bind_mount`
     /// tests individual bits.
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    pub struct BindOptions: c_int {
+    pub struct BindOptions: u32 {
         const READONLY = 1 << 0;
         const DEVICES = 1 << 2;
         const RECURSIVE = 1 << 3;
@@ -157,6 +162,8 @@ fn match_token(token: &[u8], str_: &[u8]) -> bool {
     }
 }
 
+// The result is a `mount(2)` flag word, so it keeps the `c_ulong` type of the
+// `libc::MS_*` constants it is built from and is later handed to the kernel.
 fn decode_mountoptions(options: &CStr) -> c_ulong {
     let options = options.to_bytes();
     // The C table is terminated by a { 0, NULL } sentinel; here the sentinel is
@@ -227,14 +234,14 @@ struct MountInfoLine {
     mountpoint: PathBuf,
     options: CString,
     covered: bool,
-    id: c_int,
-    parent_id: c_int,
+    id: i32,
+    parent_id: i32,
     first_child: Option<usize>,
     next_sibling: Option<usize>,
 }
 
-fn count_lines(data: &[u8]) -> c_uint {
-    let mut count: c_uint = 0;
+fn count_lines(data: &[u8]) -> usize {
+    let mut count = 0usize;
     let mut p = 0usize;
 
     while p < data.len() && data[p] != 0 {
@@ -252,8 +259,8 @@ fn count_lines(data: &[u8]) -> c_uint {
     count
 }
 
-fn count_mounts(lines: &[MountInfoLine], line: usize) -> c_int {
-    let mut res = 0;
+fn count_mounts(lines: &[MountInfoLine], line: usize) -> usize {
+    let mut res = 0usize;
 
     if !lines[line].covered {
         res += 1;
@@ -292,7 +299,7 @@ fn collect_mounts(info: &mut MountTab, lines: &[MountInfoLine], line: usize) {
 // absolute index into `data` just past the trailing whitespace (the position
 // the C `%n` records, relative to the start of the line, added to the line
 // pointer).
-fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, usize) {
+fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (usize, i32, i32, usize) {
     let is_space =
         |c: u8| c == b' ' || c == b'\t' || c == b'\n' || c == 0x0b || c == 0x0c || c == b'\r';
 
@@ -328,9 +335,9 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, us
     }
 
     let mut i = start;
-    let mut rc = 0;
-    let mut id: c_int = 0;
-    let mut parent_id: c_int = 0;
+    let mut rc = 0usize;
+    let mut id: i32 = 0;
+    let mut parent_id: i32 = 0;
 
     // %d (id)
     while is_space(data[i]) {
@@ -338,7 +345,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, us
     }
     match parse_signed(data, i) {
         Some((v, ni)) => {
-            id = v as c_int;
+            id = v as i32;
             i = ni;
             rc += 1;
         }
@@ -351,7 +358,7 @@ fn parse_mountinfo_prefix(data: &[u8], start: usize) -> (c_int, c_int, c_int, us
     }
     match parse_signed(data, i) {
         Some((v, ni)) => {
-            parent_id = v as c_int;
+            parent_id = v as i32;
             i = ni;
             rc += 1;
         }
@@ -412,21 +419,21 @@ fn extract_path(data: &[u8], start: usize) -> PathBuf {
     path_from_bytes(extract_bytes(data, start)).to_owned()
 }
 
-fn parse_mountinfo(proc_fd: c_int, root_mount: &Path) -> MountTab {
+fn parse_mountinfo(proc_fd: RawFd, root_mount: &Path) -> MountTab {
     let mut mountinfo = match load_file_at(proc_fd, Path::new("self/mountinfo")) {
         Some(m) => m,
         None => die_with_error("Can't open /proc/self/mountinfo"),
     };
 
     let n_lines = count_lines(&mountinfo);
-    let mut lines: Vec<MountInfoLine> = Vec::with_capacity(n_lines as usize);
+    let mut lines: Vec<MountInfoLine> = Vec::with_capacity(n_lines);
 
-    let mut max_id: c_int = 0;
+    let mut max_id: i32 = 0;
     let mut line = 0usize;
     let mut i = 0usize;
     let mut root: isize = -1;
     while line < mountinfo.len() && mountinfo[line] != 0 {
-        assert!(i < n_lines as usize);
+        assert!(i < n_lines);
 
         // end = strchr (line, '\n')
         let mut end = line;
@@ -488,7 +495,7 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &Path) -> MountTab {
         i += 1;
         line = next_line;
     }
-    assert!(i == n_lines as usize);
+    assert!(i == n_lines);
 
     if root == -1 {
         return vec![MountInfo {
@@ -560,10 +567,10 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &Path) -> MountTab {
     }
 
     let n_mounts = count_mounts(&lines, root as usize);
-    let mut mount_tab: MountTab = Vec::with_capacity(n_mounts as usize + 1);
+    let mut mount_tab: MountTab = Vec::with_capacity(n_mounts + 1);
 
     collect_mounts(&mut mount_tab, &lines, root as usize);
-    assert!(mount_tab.len() == n_mounts as usize);
+    assert!(mount_tab.len() == n_mounts);
     mount_tab.push(MountInfo {
         mountpoint: None,
         options: 0,
@@ -573,7 +580,7 @@ fn parse_mountinfo(proc_fd: c_int, root_mount: &Path) -> MountTab {
 }
 
 pub fn bind_mount(
-    proc_fd: c_int,
+    proc_fd: RawFd,
     src: Option<&Path>,
     dest: &Path,
     options: BindOptions,
