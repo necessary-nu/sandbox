@@ -5,4 +5,5 @@ pub mod bind_mount;
 pub mod core;
 pub mod network;
 pub mod path;
+pub mod selinux;
 pub mod utils;

@@ -397,10 +397,10 @@ cannot be combined with `--seccomp`.
 
 **`--exec-label LABEL`**
 
-Exec label for the sandbox. **Not implemented**: this tool is built without
-SELinux support, so the option always fails with "labeling not supported on
-this system". It is accepted by the parser only so that the failure is
-explicit rather than the label being silently ignored.
+Exec label for the sandbox: the SELinux context the sandboxed command
+transitions to on exec. Requires SELinux to be enabled on the host; without it
+the option fails with "labeling not supported on this system" rather than
+silently doing nothing.
 
 **`--file-label LABEL`**
 

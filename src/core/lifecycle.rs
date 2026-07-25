@@ -1240,11 +1240,8 @@ fn restore_umask_and_enter_cwd(
         }
     }
 
-    if !utils::label_exec(opt_exec_label_opt(st)) {
-        die_with_error(
-            &format!("label_exec {}", cmd[0].to_string_lossy()),
-            io::Error::last_os_error(),
-        );
+    if let Err(e) = utils::label_exec(opt_exec_label_opt(st)) {
+        die_with_error(&format!("label_exec {}", cmd[0].to_string_lossy()), e);
     }
 }
 

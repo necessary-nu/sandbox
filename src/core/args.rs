@@ -72,10 +72,8 @@ pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
                                  WORKDIR an empty directory on the same filesystem as RWSRC\n\
     --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs\n\
     --ro-overlay DEST            Mount overlayfs read-only on DEST\n\
-    --exec-label LABEL           Exec label for the sandbox (SELinux labelling is not\n\
-                                 implemented; this option always fails)\n\
-    --file-label LABEL           File label for temporary sandbox content (SELinux\n\
-                                 labelling is not implemented; always fails)\n\
+    --exec-label LABEL           Exec label for the sandbox (requires SELinux)\n\
+    --file-label LABEL           File label for temporary sandbox content (requires SELinux)\n\
     --proc DEST                  Mount new procfs on DEST\n\
     --dev DEST                   Mount new dev on DEST\n\
     --tmpfs DEST                 Mount new tmpfs on DEST\n\
@@ -942,8 +940,8 @@ fn try_id_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
             }
             st.opt_file_label = Some(vals[0].clone());
             utils::die_unless_label_valid(&vals[0]);
-            if !utils::label_create_file(Some(&vals[0])) {
-                die_with_error("--file-label setup failed", std::io::Error::last_os_error());
+            if let Err(e) = utils::label_create_file(Some(&vals[0])) {
+                die_with_error("--file-label setup failed", e);
             }
         }
         "uid" => set_sandbox_uid(st, &vals[0]),

@@ -107,9 +107,16 @@ pub fn die(message: &str) -> ! {
     process::exit(1);
 }
 
-pub fn die_unless_label_valid(_label: &CStr) {
-    // Built without SELINUX support.
-    die("labeling not supported on this system");
+/// Reject a label the kernel would not accept, and reject any label at all on
+/// a system without SELinux — silently ignoring one would leave the caller
+/// believing the sandbox was labelled when it was not.
+pub fn die_unless_label_valid(label: &CStr) {
+    if !crate::selinux::is_enabled() {
+        die("labeling not supported on this system");
+    }
+    if let Err(e) = crate::selinux::context_is_valid(label) {
+        die_with_error(&format!("invalid label {}", label.to_string_lossy()), e);
+    }
 }
 
 pub fn die_oom() -> ! {
@@ -655,19 +662,27 @@ pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
     libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) as c_int
 }
 
-pub fn label_mount(opt: Option<&CStr>, _mount_label: Option<&CStr>) -> Option<CString> {
-    // Built without SELINUX support.
-    opt.map(CString::from)
+/// Mount options with the file label applied, if one was requested.
+pub fn label_mount(opt: Option<&CStr>, mount_label: Option<&CStr>) -> Option<CString> {
+    crate::selinux::mount_options_with_label(opt, mount_label)
 }
 
-pub fn label_create_file(_file_label: Option<&CStr>) -> bool {
-    // Built without SELINUX support.
-    true
+/// Label files this process creates from here on. A no-op when no label was
+/// requested or SELinux is not enabled.
+pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
+    match file_label {
+        Some(label) if crate::selinux::is_enabled() => crate::selinux::set_fscreate_context(label),
+        _ => Ok(()),
+    }
 }
 
-pub fn label_exec(_exec_label: Option<&CStr>) -> bool {
-    // Built without SELINUX support.
-    true
+/// Set the context the sandboxed command will transition to on exec. A no-op
+/// when no label was requested or SELinux is not enabled.
+pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
+    match exec_label {
+        Some(label) if crate::selinux::is_enabled() => crate::selinux::set_exec_context(label),
+        _ => Ok(()),
+    }
 }
 
 // Like error_message(), but specialized for a failed mount(2) call.
