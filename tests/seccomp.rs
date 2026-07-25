@@ -182,7 +182,7 @@ fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], use_add_fd: bool, syscal
         .collect();
 
     let mut cmd = Command::new(sandbox);
-    cmd.arg("--ro-bind").arg("/").arg("/");
+    cmd.arg("--bind:ro").arg("/").arg("/");
 
     if use_add_fd {
         for p in &pipes {
@@ -222,7 +222,7 @@ const ECONNREFUSED_I: i32 = libc::ECONNREFUSED;
 /// the environment supports running sandbox.
 fn sandbox_usable() -> bool {
     Command::new(env!("CARGO_BIN_EXE_sandbox"))
-        .args(["--ro-bind", "/", "/", "true"])
+        .args(["--bind:ro", "/", "/", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -243,7 +243,7 @@ fn no_seccomp_baseline() {
 
     let code = |syscall: &str| -> i32 {
         Command::new(sandbox)
-            .args(["--ro-bind", "/", "/", try_syscall, syscall])
+            .args(["--bind:ro", "/", "/", try_syscall, syscall])
             .stdin(std::process::Stdio::null())
             .status()
             .expect("spawn sandbox")
@@ -335,7 +335,7 @@ fn seccomp_invalid_args() {
 
     // Negative fd.
     let out = Command::new(sandbox)
-        .args(["--ro-bind", "/", "/", "--add-seccomp-fd", "-1", "true"])
+        .args(["--bind:ro", "/", "/", "--add-seccomp-fd", "-1", "true"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
@@ -348,7 +348,7 @@ fn seccomp_invalid_args() {
 
     // Non-numeric fd.
     let out = Command::new(sandbox)
-        .args(["--ro-bind", "/", "/", "--seccomp", "0a", "true"])
+        .args(["--bind:ro", "/", "/", "--seccomp", "0a", "true"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
@@ -366,7 +366,7 @@ fn seccomp_invalid_args() {
     let p_sec = SeccompPipe::new(&program_bytes(&empty));
     let out = Command::new(sandbox)
         .args([
-            "--ro-bind",
+            "--bind:ro",
             "/",
             "/",
             "--add-seccomp-fd",

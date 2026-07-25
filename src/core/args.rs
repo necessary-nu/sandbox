@@ -6,7 +6,7 @@ use crate::utils;
 use utils::{cstr_to_path, die, die_with_error, load_file_data, warn};
 
 use std::ffi::{c_ulong, CStr, CString};
-use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process;
@@ -61,14 +61,13 @@ pub(super) fn usage(st: &State, ecode: i32, use_stdout: bool) -> ! {
     --unsetenv VAR               Unset an environment variable\n\
     --lock-file DEST             Take a lock on DEST while sandbox is running\n\
     --sync-fd FD                 Keep this fd open while sandbox is running\n\
-    --bind SRC DEST              Bind mount the host path SRC on DEST\n\
-    --bind-try SRC DEST          Equal to --bind but ignores non-existent SRC\n\
-    --dev-bind SRC DEST          Bind mount the host path SRC on DEST, allowing device access\n\
-    --dev-bind-try SRC DEST      Equal to --dev-bind but ignores non-existent SRC\n\
-    --ro-bind SRC DEST           Bind mount the host path SRC readonly on DEST\n\
-    --ro-bind-try SRC DEST       Equal to --ro-bind but ignores non-existent SRC\n\
-    --bind-fd FD DEST            Bind open directory or path fd on DEST\n\
-    --ro-bind-fd FD DEST         Bind open directory or path fd read-only on DEST\n\
+    --bind[:OPTS] SRC DEST       Bind mount the host path SRC on DEST. OPTS is a comma-\n\
+                                 separated list of:\n\
+                                   ro    mount read-only\n\
+                                   dev   allow device access (cannot combine with ro)\n\
+                                   try   ignore a non-existent SRC\n\
+                                   fd    SRC is an open directory or path fd, not a path\n\
+                                 e.g. --bind:ro,try /etc /etc  or  --bind:fd 3 /data\n\
     --remount-ro DEST            Remount DEST as readonly; does not recursively remount\n\
     --overlay-src SRC            Read files from SRC in the following overlay\n\
     --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and\n\
@@ -292,84 +291,102 @@ struct OptSpec {
     pub(super) name: &'static str, // long name without the leading "--"
     pub(super) arity: u8,
     short_err: &'static str,
+    // The `--name:opt,opt` suffixes this option accepts. Empty for an option
+    // that takes none. The suffix lives in the option name, never in a value,
+    // so no path is ever parsed for separators and nothing needs escaping.
+    modifiers: &'static [&'static str],
 }
+
+impl OptSpec {
+    // How many values clap groups per occurrence. An option that accepts
+    // modifiers carries the (possibly empty) list as a leading value, injected
+    // by split_modifier_suffixes, so it is one wider than its declared arity.
+    const fn value_count(&self) -> usize {
+        self.arity as usize + if self.modifiers.is_empty() { 0 } else { 1 }
+    }
+}
+
+// The modifiers --bind accepts. Every combination is meaningful and every
+// combination is reachable, which was not true of the eight separately named
+// options these replace (there was no way to spell a device-capable bind from a
+// file descriptor, or a tolerant one).
+const BIND_MODIFIERS: &[&str] = &["ro", "dev", "try", "fd"];
 
 const OPTS: &[OptSpec] = &[
     // Flags (arity 0).
-    OptSpec { name: "level-prefix", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-all", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-user", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-user-try", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-ipc", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-pid", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-net", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-uts", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-cgroup", arity: 0, short_err: "" },
-    OptSpec { name: "unshare-cgroup-try", arity: 0, short_err: "" },
-    OptSpec { name: "share-net", arity: 0, short_err: "" },
-    OptSpec { name: "disable-userns", arity: 0, short_err: "" },
-    OptSpec { name: "assert-userns-disabled", arity: 0, short_err: "" },
-    OptSpec { name: "clearenv", arity: 0, short_err: "" },
-    OptSpec { name: "new-session", arity: 0, short_err: "" },
-    OptSpec { name: "die-with-parent", arity: 0, short_err: "" },
-    OptSpec { name: "as-pid-1", arity: 0, short_err: "" },
-    OptSpec { name: "not-a-security-boundary", arity: 0, short_err: "" },
+    OptSpec { name: "level-prefix", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-all", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-user", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-user-try", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-ipc", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-pid", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-net", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-uts", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-cgroup", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "unshare-cgroup-try", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "share-net", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "disable-userns", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "assert-userns-disabled", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "clearenv", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "new-session", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "die-with-parent", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "as-pid-1", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "not-a-security-boundary", arity: 0, short_err: "", modifiers: &[] },
     // Single-value options.
-    OptSpec { name: "argv0", arity: 1, short_err: "--argv0 takes one argument" },
-    OptSpec { name: "chdir", arity: 1, short_err: "--chdir takes one argument" },
-    OptSpec { name: "remount-ro", arity: 1, short_err: "--remount-ro takes one argument" },
+    OptSpec { name: "argv0", arity: 1, short_err: "--argv0 takes one argument", modifiers: &[] },
+    OptSpec { name: "chdir", arity: 1, short_err: "--chdir takes one argument", modifiers: &[] },
+    OptSpec { name: "remount-ro", arity: 1, short_err: "--remount-ro takes one argument", modifiers: &[] },
     OptSpec {
         name: "overlay-src",
         arity: 1,
         // No value at all means the trailing --overlay-src cannot be followed by
         // a mount; the C parser reported this via its end-of-parse check.
         short_err: "--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay",
+        modifiers: &[],
     },
-    OptSpec { name: "tmp-overlay", arity: 1, short_err: "--tmp-overlay takes an argument" },
-    OptSpec { name: "ro-overlay", arity: 1, short_err: "--ro-overlay takes an argument" },
-    OptSpec { name: "proc", arity: 1, short_err: "--proc takes an argument" },
-    OptSpec { name: "exec-label", arity: 1, short_err: "--exec-label takes an argument" },
-    OptSpec { name: "file-label", arity: 1, short_err: "--file-label takes an argument" },
-    OptSpec { name: "dev", arity: 1, short_err: "--dev takes an argument" },
-    OptSpec { name: "tmpfs", arity: 1, short_err: "--tmpfs takes an argument" },
-    OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument" },
-    OptSpec { name: "dir", arity: 1, short_err: "--dir takes an argument" },
-    OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument" },
-    OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument" },
-    OptSpec { name: "block-fd", arity: 1, short_err: "--block-fd takes an argument" },
-    OptSpec { name: "userns-block-fd", arity: 1, short_err: "--userns-block-fd takes an argument" },
-    OptSpec { name: "info-fd", arity: 1, short_err: "--info-fd takes an argument" },
-    OptSpec { name: "json-status-fd", arity: 1, short_err: "--json-status-fd takes an argument" },
-    OptSpec { name: "seccomp", arity: 1, short_err: "--seccomp takes an argument" },
-    OptSpec { name: "add-seccomp-fd", arity: 1, short_err: "--add-seccomp-fd takes an argument" },
-    OptSpec { name: "userns", arity: 1, short_err: "--userns takes an argument" },
-    OptSpec { name: "userns2", arity: 1, short_err: "--userns2 takes an argument" },
-    OptSpec { name: "pidns", arity: 1, short_err: "--pidns takes an argument" },
-    OptSpec { name: "unsetenv", arity: 1, short_err: "--unsetenv takes an argument" },
-    OptSpec { name: "uid", arity: 1, short_err: "--uid takes an argument" },
-    OptSpec { name: "gid", arity: 1, short_err: "--gid takes an argument" },
-    OptSpec { name: "hostname", arity: 1, short_err: "--hostname takes an argument" },
-    OptSpec { name: "cap-add", arity: 1, short_err: "--cap-add takes an argument" },
-    OptSpec { name: "cap-drop", arity: 1, short_err: "--cap-drop takes an argument" },
-    OptSpec { name: "perms", arity: 1, short_err: "--perms takes an argument" },
-    OptSpec { name: "size", arity: 1, short_err: "--size takes an argument" },
+    OptSpec { name: "tmp-overlay", arity: 1, short_err: "--tmp-overlay takes an argument", modifiers: &[] },
+    OptSpec { name: "ro-overlay", arity: 1, short_err: "--ro-overlay takes an argument", modifiers: &[] },
+    OptSpec { name: "proc", arity: 1, short_err: "--proc takes an argument", modifiers: &[] },
+    OptSpec { name: "exec-label", arity: 1, short_err: "--exec-label takes an argument", modifiers: &[] },
+    OptSpec { name: "file-label", arity: 1, short_err: "--file-label takes an argument", modifiers: &[] },
+    OptSpec { name: "dev", arity: 1, short_err: "--dev takes an argument", modifiers: &[] },
+    OptSpec { name: "tmpfs", arity: 1, short_err: "--tmpfs takes an argument", modifiers: &[] },
+    OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument", modifiers: &[] },
+    OptSpec { name: "dir", arity: 1, short_err: "--dir takes an argument", modifiers: &[] },
+    OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument", modifiers: &[] },
+    OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "block-fd", arity: 1, short_err: "--block-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "userns-block-fd", arity: 1, short_err: "--userns-block-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "info-fd", arity: 1, short_err: "--info-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "json-status-fd", arity: 1, short_err: "--json-status-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "seccomp", arity: 1, short_err: "--seccomp takes an argument", modifiers: &[] },
+    OptSpec { name: "add-seccomp-fd", arity: 1, short_err: "--add-seccomp-fd takes an argument", modifiers: &[] },
+    OptSpec { name: "userns", arity: 1, short_err: "--userns takes an argument", modifiers: &[] },
+    OptSpec { name: "userns2", arity: 1, short_err: "--userns2 takes an argument", modifiers: &[] },
+    OptSpec { name: "pidns", arity: 1, short_err: "--pidns takes an argument", modifiers: &[] },
+    OptSpec { name: "unsetenv", arity: 1, short_err: "--unsetenv takes an argument", modifiers: &[] },
+    OptSpec { name: "uid", arity: 1, short_err: "--uid takes an argument", modifiers: &[] },
+    OptSpec { name: "gid", arity: 1, short_err: "--gid takes an argument", modifiers: &[] },
+    OptSpec { name: "hostname", arity: 1, short_err: "--hostname takes an argument", modifiers: &[] },
+    OptSpec { name: "cap-add", arity: 1, short_err: "--cap-add takes an argument", modifiers: &[] },
+    OptSpec { name: "cap-drop", arity: 1, short_err: "--cap-drop takes an argument", modifiers: &[] },
+    OptSpec { name: "perms", arity: 1, short_err: "--perms takes an argument", modifiers: &[] },
+    OptSpec { name: "size", arity: 1, short_err: "--size takes an argument", modifiers: &[] },
     // Two-value options.
-    OptSpec { name: "bind", arity: 2, short_err: "--bind takes two arguments" },
-    OptSpec { name: "bind-try", arity: 2, short_err: "--bind-try takes two arguments" },
-    OptSpec { name: "ro-bind", arity: 2, short_err: "--ro-bind takes two arguments" },
-    OptSpec { name: "ro-bind-try", arity: 2, short_err: "--ro-bind-try takes two arguments" },
-    OptSpec { name: "dev-bind", arity: 2, short_err: "--dev-bind takes two arguments" },
-    OptSpec { name: "dev-bind-try", arity: 2, short_err: "--dev-bind-try takes two arguments" },
-    OptSpec { name: "bind-fd", arity: 2, short_err: "--bind-fd takes two arguments" },
-    OptSpec { name: "ro-bind-fd", arity: 2, short_err: "--bind-fd takes two arguments" },
-    OptSpec { name: "file", arity: 2, short_err: "--file takes two arguments" },
-    OptSpec { name: "bind-data", arity: 2, short_err: "--bind-data takes two arguments" },
-    OptSpec { name: "ro-bind-data", arity: 2, short_err: "--ro-bind-data takes two arguments" },
-    OptSpec { name: "symlink", arity: 2, short_err: "--symlink takes two arguments" },
-    OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments" },
-    OptSpec { name: "chmod", arity: 2, short_err: "--chmod takes two arguments" },
+    OptSpec {
+        name: "bind",
+        arity: 2,
+        short_err: "--bind takes two arguments",
+        modifiers: BIND_MODIFIERS,
+    },
+    OptSpec { name: "file", arity: 2, short_err: "--file takes two arguments", modifiers: &[] },
+    OptSpec { name: "bind-data", arity: 2, short_err: "--bind-data takes two arguments", modifiers: &[] },
+    OptSpec { name: "ro-bind-data", arity: 2, short_err: "--ro-bind-data takes two arguments", modifiers: &[] },
+    OptSpec { name: "symlink", arity: 2, short_err: "--symlink takes two arguments", modifiers: &[] },
+    OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments", modifiers: &[] },
+    OptSpec { name: "chmod", arity: 2, short_err: "--chmod takes two arguments", modifiers: &[] },
     // Three-value options.
-    OptSpec { name: "overlay", arity: 3, short_err: "--overlay takes three arguments" },
+    OptSpec { name: "overlay", arity: 3, short_err: "--overlay takes three arguments", modifiers: &[] },
 ];
 
 // The identifier clap uses for the trailing COMMAND [ARGS...] positional.
@@ -378,7 +395,18 @@ const COMMAND_ID: &str = "__command__";
 fn opt_spec(name: &CStr) -> Option<&'static OptSpec> {
     let bytes = name.to_bytes();
     let stripped = bytes.strip_prefix(b"--")?;
-    OPTS.iter().find(|o| o.name.as_bytes() == stripped)
+    OPTS.iter()
+        .find(|o| o.name.as_bytes() == option_stem(stripped))
+}
+
+// The option name with any `:modifiers` suffix removed. Recognising the option
+// has to happen on the stem, because --args expansion walks the token stream by
+// arity before the suffixes are lifted out.
+fn option_stem(name: &[u8]) -> &[u8] {
+    match name.iter().position(|&b| b == b':') {
+        Some(k) => &name[..k],
+        None => name,
+    }
 }
 
 // Build the clap Command from the option table. clap owns option definitions,
@@ -398,7 +426,7 @@ fn build_command() -> clap::Command {
             arg.action(clap::ArgAction::Count)
         } else {
             arg.action(clap::ArgAction::Append)
-                .num_args(o.arity as usize)
+                .num_args(o.value_count())
                 // The C parser consumes the next N tokens verbatim regardless of
                 // their spelling, so option-looking values must be accepted too.
                 .allow_hyphen_values(true)
@@ -427,14 +455,28 @@ fn parse_fd_arg(c: &CStr) -> RawFd {
 }
 
 // Take over a descriptor named by number on the command line, so that it is
-// closed when the option that consumes it is done with it (--bind-fd, --file,
+// closed when the option that consumes it is done with it (--bind:fd, --file,
 // --bind-data, --ro-bind-data, --add-seccomp-fd). The options whose fds have to
 // outlive us -- the ones the sandboxed process inherits across the exec, such
 // as --sync-fd, --info-fd or --block-fd -- keep their bare `RawFd` instead.
 fn take_fd_arg(fd: RawFd) -> OwnedFd {
-    // SAFETY: the caller passed this descriptor for the option to consume, and
-    // nothing else in this process refers to it afterwards. This mirrors the C
-    // code, which likewise closed it once the option was done with it.
+    // Check the descriptor is actually open before taking ownership of it.
+    // Closing a descriptor that was never open is an I/O safety violation
+    // rather than a recoverable error, so an OwnedFd built over a bad number
+    // aborts the process when it is dropped -- with a runtime message, not a
+    // diagnostic. A number the caller got wrong deserves the same complaint as
+    // any other bad argument.
+    //
+    // SAFETY: borrowed only for the check, and not held past it.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    if rustix::io::fcntl_getfd(borrowed).is_err() {
+        die(&format!("Invalid fd: {fd}"));
+    }
+
+    // SAFETY: the caller passed this descriptor for the option to consume,
+    // it is open (just checked), and nothing else in this process refers to it
+    // afterwards. This mirrors the C code, which likewise closed it once the
+    // option was done with it.
     unsafe { OwnedFd::from_raw_fd(fd) }
 }
 
@@ -627,6 +669,55 @@ fn try_flag_opt(st: &mut State, name: &str) -> bool {
 }
 
 // Options that queue a bind, overlay or link setup op.
+bitflags::bitflags! {
+    // The modifiers on a --bind, as parsed from `--bind:ro,dev,try,fd`.
+    //
+    // The vocabulary is validated during the pre-pass, so anything reaching
+    // here is a name this option defines.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    struct BindMods: u8 {
+        // Mount read-only.
+        const RO = 1 << 0;
+        // Allow device nodes under the mount to be opened.
+        const DEV = 1 << 1;
+        // Ignore a non-existent source instead of failing.
+        const TRY = 1 << 2;
+        // The source is a descriptor number, not a path.
+        const FD = 1 << 3;
+    }
+}
+
+impl BindMods {
+    fn parse(val: &CStr) -> BindMods {
+        let mut mods = BindMods::empty();
+        for m in val.to_bytes().split(|&b| b == b',') {
+            mods |= match m {
+                b"ro" => BindMods::RO,
+                b"dev" => BindMods::DEV,
+                b"try" => BindMods::TRY,
+                b"fd" => BindMods::FD,
+                // Empty is the plain form, `--bind` with no suffix at all.
+                b"" => BindMods::empty(),
+                other => unreachable!("unvalidated bind modifier {other:?}"),
+            };
+        }
+        mods
+    }
+
+    // `dev` and `ro` name different mount types rather than composing, because
+    // that is how the setup ops are shaped: a device-capable mount is writable
+    // by construction. Asking for both is contradictory, so it is refused
+    // rather than silently resolved one way.
+    fn op_type(self) -> super::state::SetupOpType {
+        match (self.contains(BindMods::RO), self.contains(BindMods::DEV)) {
+            (true, true) => die("--bind: ro and dev cannot be combined"),
+            (true, false) => RoBindMount,
+            (false, true) => DevBindMount,
+            (false, false) => BindMount,
+        }
+    }
+}
+
 fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) -> bool {
     // An option value that names a path. The value was built by CString::new()
     // when the arguments were collected, so a path with an interior NUL has
@@ -638,43 +729,25 @@ fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec
             let op = setup_op_new(st, RemountRoNoRecursive);
             st.ops[op].dest = Some(path(0));
         }
-        "bind" | "bind-try" => {
-            let op = setup_op_new(st, BindMount);
-            st.ops[op].source = Some(path(0));
-            st.ops[op].dest = Some(path(1));
-            if name == "bind-try" {
-                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
-            }
-        }
-        "ro-bind" | "ro-bind-try" => {
-            let op = setup_op_new(st, RoBindMount);
-            st.ops[op].source = Some(path(0));
-            st.ops[op].dest = Some(path(1));
-            if name == "ro-bind-try" {
-                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
-            }
-        }
-        "dev-bind" | "dev-bind-try" => {
-            let op = setup_op_new(st, DevBindMount);
-            st.ops[op].source = Some(path(0));
-            st.ops[op].dest = Some(path(1));
-            if name == "dev-bind-try" {
-                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
-            }
-        }
-        "bind-fd" | "ro-bind-fd" => {
-            let src_fd = parse_fd_arg(&vals[0]);
-            let op = if name == "ro-bind-fd" {
-                setup_op_new(st, RoBindMount)
+        "bind" => {
+            // vals[0] is the modifier list; the two paths follow it.
+            let mods = BindMods::parse(&vals[0]);
+
+            let op = setup_op_new(st, mods.op_type());
+            if mods.contains(BindMods::FD) {
+                let src_fd = parse_fd_arg(&vals[1]);
+                // The op's source path names the descriptor by number, so the
+                // fd has to stay open until the bind is done; the op owns it
+                // until then.
+                st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
+                st.ops[op].fd = Some(take_fd_arg(src_fd));
             } else {
-                setup_op_new(st, BindMount)
-            };
-            // The op's source path names the descriptor by number, so the fd
-            // has to stay open until the bind is done; the op owns it until
-            // then.
-            st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
-            st.ops[op].fd = Some(take_fd_arg(src_fd));
-            st.ops[op].dest = Some(path(1));
+                st.ops[op].source = Some(path(1));
+            }
+            st.ops[op].dest = Some(path(2));
+            if mods.contains(BindMods::TRY) {
+                st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
+            }
         }
         "overlay-src" => {
             st.next_overlay_src_count += 1;
@@ -1084,7 +1157,7 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
                 .indices_of(o.name)
                 .map(std::iter::Iterator::collect)
                 .unwrap_or_default();
-            let a = o.arity as usize;
+            let a = o.value_count();
             for (k, chunk) in vals.chunks(a).enumerate() {
                 events.push(OptEvent {
                     idx: idxs[k * a],
@@ -1147,12 +1220,101 @@ fn die_from_clap_error(e: &clap::Error) -> ! {
 
 // Returns the trailing COMMAND [ARGS...], which the C code left behind in
 // *argvp / *argcp.
+// Split a `--name:opt,opt` suffix off the option name, so clap sees a plain
+// `--name` whose first value is the modifier list.
+//
+// The suffix rides on the option name rather than on a value, which is what
+// makes it safe: option names are a closed vocabulary, while a value may be any
+// path, and a path may contain any byte but NUL. Nothing here ever looks for a
+// separator inside a path, so no path needs quoting or escaping -- by the
+// caller, by a script, or by whatever wrote an --args stream.
+//
+// An option that accepts modifiers always ends up carrying the list, so a bare
+// `--name` gains an empty one. That keeps its arity fixed, which is what lets
+// clap group the values that follow.
+//
+// The walk has to know each option's arity, because a *value* may look exactly
+// like an option: `--setenv X --bind:ro` sets X to the literal string
+// "--bind:ro", and rewriting it there would corrupt it.
+fn split_modifier_suffixes(flat: &[CString]) -> Vec<CString> {
+    let mut out: Vec<CString> = Vec::with_capacity(flat.len());
+    let mut i = 0;
+
+    while i < flat.len() {
+        let tok = flat[i].to_bytes();
+
+        // `--` ends the options, and the first bare token is the command; from
+        // either point on, every remaining token belongs to the child.
+        if tok == b"--" || !tok.starts_with(b"--") {
+            out.extend_from_slice(&flat[i..]);
+            return out;
+        }
+
+        let body = &tok[2..];
+        let stem = option_stem(body);
+        let suffix = (stem.len() < body.len()).then(|| &body[stem.len() + 1..]);
+
+        let Some(spec) = OPTS.iter().find(|o| o.name.as_bytes() == stem) else {
+            // Unknown: pass it through for clap to report, and carry on rather
+            // than guessing how many values it would have taken.
+            out.push(flat[i].clone());
+            i += 1;
+            continue;
+        };
+
+        if spec.modifiers.is_empty() {
+            if suffix.is_some() {
+                die(&format!("--{} does not take :modifiers", spec.name));
+            }
+            out.push(flat[i].clone());
+        } else {
+            let suffix = suffix.unwrap_or(b"");
+            check_modifiers(spec, suffix);
+            out.push(CString::new(format!("--{}", spec.name)).expect("option names are NUL-free"));
+            out.push(CString::new(suffix).expect("an argv element cannot contain a NUL"));
+        }
+
+        // Copy this option's values through untouched: they may be paths, and a
+        // path is never inspected here.
+        i += 1;
+        let values = usize::from(spec.arity).min(flat.len() - i);
+        out.extend_from_slice(&flat[i..i + values]);
+        i += values;
+    }
+
+    out
+}
+
+// Reject a modifier the option does not define, naming the ones it does. An
+// empty list is valid and means the plain form of the option.
+fn check_modifiers(spec: &OptSpec, suffix: &[u8]) {
+    if suffix.is_empty() {
+        return;
+    }
+    for m in suffix.split(|&b| b == b',') {
+        let m = String::from_utf8_lossy(m);
+        if !spec.modifiers.contains(&m.as_ref()) {
+            die(&format!(
+                "--{}: unknown modifier {:?}; valid modifiers are {}",
+                spec.name,
+                m,
+                spec.modifiers.join(", ")
+            ));
+        }
+    }
+}
+
 pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     // Pre-pass: splice in any --args FD streams (the one construct clap cannot
     // model) to obtain a single flat token stream.
     let mut total_parsed_argc = args.len();
     let mut flat: Vec<CString> = Vec::new();
     expand_args(st, args, false, &mut total_parsed_argc, &mut flat);
+
+    // Second pre-pass: lift `--name:opt,opt` suffixes into values. It runs
+    // after --args expansion so an option that arrived over the fd is treated
+    // exactly like one typed on the command line.
+    let flat = split_modifier_suffixes(&flat);
 
     // Hand the flat stream to clap for option definitions, value grouping,
     // `--`/command handling, and validation.
@@ -1175,6 +1337,114 @@ pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
     }
 
     cmd
+}
+
+#[cfg(test)]
+mod modifier_tests {
+    use super::*;
+
+    fn toks(v: &[&str]) -> Vec<CString> {
+        v.iter().map(|s| CString::new(*s).unwrap()).collect()
+    }
+
+    fn strs(v: &[CString]) -> Vec<String> {
+        v.iter().map(|c| c.to_string_lossy().into_owned()).collect()
+    }
+
+    /// A suffix becomes a leading value, and a bare occurrence gets an empty
+    /// one, so every occurrence of the option is the same width.
+    #[test]
+    fn suffix_becomes_a_leading_value() {
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&[
+                "--bind:ro,try",
+                "/a",
+                "/b"
+            ]))),
+            ["--bind", "ro,try", "/a", "/b"]
+        );
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&["--bind", "/a", "/b"]))),
+            ["--bind", "", "/a", "/b"]
+        );
+    }
+
+    /// The reason the suffix rides on the option name: a *value* may be any
+    /// path, and a path may look exactly like an option. Rewriting one would
+    /// silently corrupt it.
+    #[test]
+    fn values_that_look_like_options_are_untouched() {
+        // --setenv takes two values; neither is an option however it is spelt.
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&[
+                "--setenv",
+                "X",
+                "--bind:ro",
+                "--bind",
+                "/a",
+                "/b"
+            ]))),
+            ["--setenv", "X", "--bind:ro", "--bind", "", "/a", "/b"]
+        );
+
+        // A path that is literally an option name, as a bind source.
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&[
+                "--bind:ro",
+                "--bind:dev",
+                "/b"
+            ]))),
+            ["--bind", "ro", "--bind:dev", "/b"]
+        );
+    }
+
+    /// Everything after `--`, and everything from the command onwards, belongs
+    /// to the child and is never rewritten.
+    #[test]
+    fn the_command_is_never_rewritten() {
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&[
+                "--bind:ro",
+                "/a",
+                "/b",
+                "--",
+                "prog",
+                "--bind:dev"
+            ]))),
+            ["--bind", "ro", "/a", "/b", "--", "prog", "--bind:dev"]
+        );
+        assert_eq!(
+            strs(&split_modifier_suffixes(&toks(&[
+                "--bind:ro",
+                "/a",
+                "/b",
+                "prog",
+                "--bind:dev"
+            ]))),
+            ["--bind", "ro", "/a", "/b", "prog", "--bind:dev"]
+        );
+    }
+
+    /// Every combination parses, including the four the old separately-named
+    /// options had no spelling for.
+    #[test]
+    fn every_combination_parses() {
+        let m = |s: &str| BindMods::parse(&CString::new(s).unwrap());
+
+        assert_eq!(m(""), BindMods::empty());
+        assert_eq!(m("ro"), BindMods::RO);
+        assert_eq!(m("dev"), BindMods::DEV);
+        assert_eq!(m("try"), BindMods::TRY);
+        assert_eq!(m("fd"), BindMods::FD);
+
+        // Previously unspellable: a device-capable bind from a descriptor, and
+        // a tolerant one.
+        assert_eq!(m("dev,fd"), BindMods::DEV | BindMods::FD);
+        assert_eq!(m("fd,try"), BindMods::FD | BindMods::TRY);
+
+        // Order is not significant.
+        assert_eq!(m("ro,try"), m("try,ro"));
+    }
 }
 
 #[cfg(test)]

@@ -30,10 +30,10 @@ fn sandbox_bin() -> &'static str {
 fn base() -> Vec<&'static str> {
     vec![
         "--unshare-user",
-        "--ro-bind",
+        "--bind:ro",
         "/usr",
         "/usr",
-        "--ro-bind",
+        "--bind:ro",
         "/etc",
         "/etc",
         "--symlink",
@@ -91,6 +91,35 @@ fn run_stdin(extra: &[&str], data: &[u8]) -> Output {
         .write_all(data)
         .expect("write stdin");
     child.wait_with_output().expect("wait sandbox")
+}
+
+/// Run sandbox (base + extra) with `dir` open as a directory descriptor on the
+/// given `fd` number inside the child. `--bind:fd` binds a directory, so it
+/// needs a directory fd rather than the file one `run_with_fd` provides.
+fn run_with_dir_fd(extra: &[&str], fd: i32, dir: &str) -> Output {
+    let d = std::fs::File::open(dir).unwrap();
+    let raw = std::os::unix::io::AsRawFd::as_raw_fd(&d);
+
+    let mut cmd = Command::new(sandbox_bin());
+    cmd.args(base())
+        .args(extra)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        cmd.pre_exec(move || {
+            if raw != fd && libc::dup2(raw, fd) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("failed to spawn sandbox");
+    drop(d);
+    out
 }
 
 /// Run sandbox (base + extra) with `data` readable on the given `fd` number
@@ -225,12 +254,12 @@ fn ro_bind_runs_command() {
 // command, and option-looking argv0s are defanged.
 #[test]
 fn double_dash_defangs_options() {
-    // `--dev-bind` after `--` must be treated as a (nonexistent) command name,
+    // `--bind:dev` after `--` must be treated as a (nonexistent) command name,
     // not an option, so exec fails rather than mounting anything.
-    let out = run(&["--", "--dev-bind", "/dev", "/dev"]);
+    let out = run(&["--", "--bind:dev", "/dev", "/dev"]);
     assert!(
         !out.status.success(),
-        "`--dev-bind` after -- should not have been interpreted as an option"
+        "`--bind:dev` after -- should not have been interpreted as an option"
     );
     // And a normal command after -- runs fine.
     let out = run(&["--", &tool("echo"), "hi"]);
@@ -299,11 +328,11 @@ fn bind_nonexistent_source_errors() {
     );
 }
 
-// --dev-bind can bind real device nodes into the sandbox.
+// --bind:dev can bind real device nodes into the sandbox.
 #[test]
 fn dev_bind_devices() {
     let out = run(&[
-        "--dev-bind",
+        "--bind:dev",
         "/dev",
         "/dev",
         &tool("sh"),
@@ -403,7 +432,7 @@ fn perms_dir_mode() {
 }
 
 // Ported from test-run.sh read-only enforcement (the /etc/shadow cases): a
-// path mounted with `--ro-bind` cannot be written to from inside.
+// path mounted with `--bind:ro` cannot be written to from inside.
 #[test]
 fn ro_bind_is_read_only() {
     // /etc is bound read-only by base(); attempting to create a file fails.
@@ -414,7 +443,7 @@ fn ro_bind_is_read_only() {
     ]);
     assert!(
         !out.status.success(),
-        "write to --ro-bind path unexpectedly succeeded"
+        "write to --bind:ro path unexpectedly succeeded"
     );
     assert!(
         stderr(&out).contains("Read-only file system"),
@@ -816,6 +845,98 @@ fn malformed_rust_log_is_not_fatal() {
         "default filter not restored: {}",
         stderr(&out)
     );
+}
+
+// The four bind combinations the old separately-named options could not spell:
+// there was no --dev-bind-fd, and no -try form of any fd variant.
+#[test]
+fn bind_modifiers_reach_every_combination() {
+    // dev + fd: device access through a descriptor.
+    let out = run_with_dir_fd(
+        &[
+            "--bind:dev,fd",
+            "3",
+            "/d",
+            "/bin/sh",
+            "-c",
+            "head -c1 /d/zero && echo DEV-FD-OK",
+        ],
+        3,
+        "/dev",
+    );
+    assert!(
+        stdout(&out).contains("DEV-FD-OK"),
+        "stdout: {} stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
+
+// `try` tolerates a missing source; without it the same bind is fatal.
+#[test]
+fn bind_try_tolerates_a_missing_source() {
+    let out = run(&["--bind:try", "/nonexistent", "/x", "/bin/echo", "TRY-OK"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("TRY-OK"));
+
+    let out = run(&["--bind", "/nonexistent", "/x", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Can't find source path /nonexistent"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// ro and dev name different mount types rather than composing, so asking for
+// both is refused rather than silently resolved one way.
+#[test]
+fn bind_ro_and_dev_are_refused_together() {
+    let out = run(&["--bind:ro,dev", "/tmp", "/w", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("ro and dev cannot be combined"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// An unknown modifier names itself and lists the valid ones.
+#[test]
+fn unknown_bind_modifier_is_reported() {
+    let out = run(&["--bind:rw", "/tmp", "/w", "/bin/true"]);
+    assert!(!out.status.success());
+    let e = stderr(&out);
+    assert!(e.contains("unknown modifier"), "stderr: {e}");
+    assert!(e.contains("ro, dev, try, fd"), "stderr: {e}");
+
+    // An option that takes no modifiers says so rather than silently ignoring.
+    let out = run(&["--chdir:ro", "/", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("--chdir does not take :modifiers"),
+        "stderr: {}",
+        stderr(&out)
+    );
+}
+
+// A descriptor that is not open is an argument error. Before `fd` and `try`
+// could be combined this was unreachable: the run always died on the missing
+// source before the descriptor was dropped. With `try` it survived to the drop,
+// where closing a never-open descriptor aborts the process instead of
+// reporting anything.
+#[test]
+fn a_closed_fd_is_reported_not_fatal() {
+    for opts in ["--bind:fd", "--bind:fd,try"] {
+        let out = run(&[opts, "99", "/d", "/bin/true"]);
+        assert!(!out.status.success(), "{opts} should fail");
+        let e = stderr(&out);
+        assert!(e.contains("Invalid fd: 99"), "{opts} stderr: {e}");
+        assert!(
+            !e.contains("IO Safety violation"),
+            "{opts} aborted instead of reporting: {e}"
+        );
+    }
 }
 
 // Ported from test-run.sh "Accepts --not-a-security-boundary".

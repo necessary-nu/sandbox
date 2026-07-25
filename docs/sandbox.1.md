@@ -238,39 +238,41 @@ return to the default size for `/b`. Note that `--perms` and `--size` can be
 combined: `--size 10485760 --perms 0700 --tmpfs /s` will apply permissions as
 well as a maximum size to the created tmpfs.
 
-**`--bind SRC DEST`**
+**`--bind[:OPTS] SRC DEST`**
 
 Bind mount the host path SRC on DEST.
 
-**`--bind-try SRC DEST`**
+OPTS is a comma-separated list of modifiers, in any order. They may be freely
+combined, with the one exception noted below:
 
-Equal to `--bind` but ignores non-existent SRC.
+`ro`
+: Mount read-only.
 
-**`--dev-bind SRC DEST`**
+`dev`
+: Allow device nodes under the mount to be opened. Cannot be combined with
+  `ro`: a device-capable mount is writable by construction, so asking for both
+  is contradictory and is refused rather than silently resolved one way.
 
-Bind mount the host path SRC on DEST, allowing device access.
+`try`
+: Ignore a non-existent SRC instead of failing.
 
-**`--dev-bind-try SRC DEST`**
+`fd`
+: SRC is an already-open file descriptor (a directory fd, or an `O_PATH` fd)
+  given as a number, rather than a path. The descriptor is taken over by this
+  option and closed once the bind mount has been set up.
 
-Equal to `--dev-bind` but ignores non-existent SRC.
+The modifiers ride on the option name rather than on a value, so no path is
+ever inspected for separators. Any byte but NUL is legal in a Linux path,
+including `:` and `,`, and paths passed to `--bind` need no quoting or escaping
+of any kind.
 
-**`--ro-bind SRC DEST`**
+Examples:
 
-Bind mount the host path SRC readonly on DEST.
-
-**`--ro-bind-try SRC DEST`**
-
-Equal to `--ro-bind` but ignores non-existent SRC.
-
-**`--bind-fd FD DEST`**
-
-Bind mount the host directory or path referred to by the already-open file
-descriptor FD (a directory fd, or an `O_PATH` fd) on DEST. The descriptor is
-taken over by this option and closed once the bind mount has been set up.
-
-**`--ro-bind-fd FD DEST`**
-
-Like `--bind-fd`, but the mount is readonly.
+    --bind /home /home                  writable
+    --bind:ro /usr /usr                 read-only
+    --bind:dev /dev /dev                device nodes usable
+    --bind:ro,try /etc/hosts /etc/hosts read-only, skipped if absent
+    --bind:fd 3 /data                   from a descriptor
 
 **`--remount-ro DEST`**
 

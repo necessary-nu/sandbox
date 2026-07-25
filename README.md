@@ -45,7 +45,7 @@ session:
 
 ```sh
 sandbox \
-    --ro-bind /usr /usr \
+    --bind:ro /usr /usr \
     --symlink usr/lib /lib \
     --symlink usr/lib64 /lib64 \
     --symlink usr/bin /bin \
