@@ -134,6 +134,40 @@ fn scratch_dir(tag: &str) -> PathBuf {
     p
 }
 
+/// Absolute path to a host tool, resolved through `PATH` at run time.
+///
+/// The sandbox in `base()` binds the host's `/usr` read-only and points the
+/// merged-usr compatibility symlinks at it, so a tool living under `/usr` is
+/// reachable inside the sandbox at the same path. Resolving instead of
+/// hardcoding keeps these tests working where coreutils lives somewhere other
+/// than `/usr/bin` (busybox systems, for instance).
+///
+/// Panics with an actionable message rather than failing obscurely inside the
+/// sandbox if the tool is missing or lives outside `/usr`, since the latter
+/// would not be bound into the sandbox at all.
+fn tool(name: &str) -> String {
+    let found = std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .map(|d| d.join(name))
+                .find(|c| c.is_file())
+        })
+        .unwrap_or(None)
+        .unwrap_or_else(|| panic!("required test tool {name:?} not found on PATH"));
+    let resolved = std::fs::canonicalize(&found)
+        .unwrap_or_else(|e| panic!("canonicalize {}: {e}", found.display()));
+    assert!(
+        resolved.starts_with("/usr"),
+        "test tool {name:?} resolved to {} which is outside /usr, so it is not \
+         bound into the sandbox; these tests assume a merged-/usr host",
+        resolved.display()
+    );
+    resolved
+        .to_str()
+        .expect("tool path is not UTF-8")
+        .to_owned()
+}
+
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -173,7 +207,7 @@ fn unknown_option_rejected() {
 // End-to-end smoke: a plain read-only-root sandbox runs a command and exits 0.
 #[test]
 fn ro_bind_runs_command() {
-    let out = run(&["/bin/echo", "hello-sandbox"]);
+    let out = run(&[&tool("echo"), "hello-sandbox"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "hello-sandbox");
 }
@@ -190,7 +224,7 @@ fn double_dash_defangs_options() {
         "`--dev-bind` after -- should not have been interpreted as an option"
     );
     // And a normal command after -- runs fine.
-    let out = run(&["--", "/bin/echo", "hi"]);
+    let out = run(&["--", &tool("echo"), "hi"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "hi");
 }
@@ -202,7 +236,7 @@ fn args_from_fd() {
     // NUL-separated argument stream: `--dir DEST`.
     let args_data = b"--dir\0/fromargs/deep\0";
     let out = run_with_fd(
-        &["--args", "3", "/usr/bin/test", "-d", "/fromargs/deep"],
+        &["--args", "3", &tool("test"), "-d", "/fromargs/deep"],
         3,
         args_data,
     );
@@ -227,7 +261,7 @@ fn bind_writable() {
         "--bind",
         &mount,
         "/w",
-        "/bin/sh",
+        &tool("sh"),
         "-c",
         "cat /w/hostfile && echo written > /w/newfile && cat /w/newfile",
     ]);
@@ -263,7 +297,7 @@ fn dev_bind_devices() {
         "--dev-bind",
         "/dev",
         "/dev",
-        "/bin/sh",
+        &tool("sh"),
         "-c",
         "test -c /dev/null && test -c /dev/urandom && echo devok",
     ]);
@@ -274,7 +308,7 @@ fn dev_bind_devices() {
 // Ported from test-run.sh "can mount /proc": a fresh procfs is mounted.
 #[test]
 fn proc_mount() {
-    let out = run(&["/usr/bin/test", "-f", "/proc/self/status"]);
+    let out = run(&[&tool("test"), "-f", "/proc/self/status"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
 }
 
@@ -286,7 +320,7 @@ fn symlink_creates_link() {
         "--symlink",
         "/dev/null",
         "/mylink",
-        "/usr/bin/readlink",
+        &tool("readlink"),
         "/mylink",
     ]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
@@ -318,7 +352,7 @@ fn symlink_conflict_errors() {
 // missing parents).
 #[test]
 fn dir_creates_nested() {
-    let out = run(&["--dir", "/a/b/c", "/usr/bin/test", "-d", "/a/b/c"]);
+    let out = run(&["--dir", "/a/b/c", &tool("test"), "-d", "/a/b/c"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
 }
 
@@ -332,7 +366,7 @@ fn chmod_sets_mode() {
         "--chmod",
         "1755",
         "/cd",
-        "/usr/bin/stat",
+        &tool("stat"),
         "-c",
         "%a",
         "/cd",
@@ -350,7 +384,7 @@ fn perms_dir_mode() {
         "1741",
         "--dir",
         "/pd",
-        "/usr/bin/stat",
+        &tool("stat"),
         "-c",
         "%a",
         "/pd",
@@ -365,7 +399,7 @@ fn perms_dir_mode() {
 fn ro_bind_is_read_only() {
     // /etc is bound read-only by base(); attempting to create a file fails.
     let out = run(&[
-        "/bin/sh",
+        &tool("sh"),
         "-c",
         "echo x > /etc/sandbox-test-should-fail 2>/proc/self/fd/2",
     ]);
@@ -393,7 +427,7 @@ fn file_from_fd_default_perms() {
             "--file",
             "0",
             "/myfile",
-            "/bin/sh",
+            &tool("sh"),
             "-c",
             "cat /myfile; echo; stat -c %a /myfile",
         ],
@@ -414,7 +448,7 @@ fn file_from_fd_custom_perms() {
             "--file",
             "0",
             "/myfile",
-            "/usr/bin/stat",
+            &tool("stat"),
             "-c",
             "%a",
             "/myfile",
@@ -434,7 +468,7 @@ fn bind_data_default_perms() {
             "--bind-data",
             "0",
             "/mydata",
-            "/bin/sh",
+            &tool("sh"),
             "-c",
             "cat /mydata; echo; stat -c %a /mydata",
         ],
@@ -452,7 +486,7 @@ fn bind_data_default_perms() {
 // the child PID 1 in its own PID namespace.
 #[test]
 fn unshare_pid_as_pid_1() {
-    let out = run(&["--unshare-pid", "--as-pid-1", "/bin/sh", "-c", "echo $$"]);
+    let out = run(&["--unshare-pid", "--as-pid-1", &tool("sh"), "-c", "echo $$"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1");
 }
@@ -465,7 +499,7 @@ fn unshare_uts_hostname() {
         "--unshare-uts",
         "--hostname",
         "sandboxhost",
-        "/bin/hostname",
+        &tool("hostname"),
     ]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "sandboxhost");
@@ -486,11 +520,19 @@ fn hostname_requires_unshare_uts() {
 // `--unshare-user --uid N` writes a uid map so the process sees uid N inside.
 #[test]
 fn uid_gid_mapping() {
-    let out = run(&["--uid", "0", "--gid", "0", "/bin/sh", "-c", "id -u; id -g"]);
+    let out = run(&[
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        &tool("sh"),
+        "-c",
+        "id -u; id -g",
+    ]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out), "0\n0\n");
 
-    let out = run(&["--uid", "1000", "/usr/bin/id", "-u"]);
+    let out = run(&["--uid", "1000", &tool("id"), "-u"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1000");
 }
@@ -504,7 +546,7 @@ fn uid_gid_mapping() {
 #[test]
 fn exit_code_propagates() {
     for code in [0, 1, 42, 17] {
-        let out = run(&["/bin/sh", "-c", &format!("exit {code}")]);
+        let out = run(&[&tool("sh"), "-c", &format!("exit {code}")]);
         assert_eq!(
             out.status.code(),
             Some(code),
@@ -518,7 +560,7 @@ fn exit_code_propagates() {
 #[test]
 fn killed_by_signal_exit_code() {
     // SIGKILL == 9 -> 137
-    let out = run(&["/bin/sh", "-c", "kill -9 $$"]);
+    let out = run(&[&tool("sh"), "-c", "kill -9 $$"]);
     assert_eq!(
         out.status.code(),
         Some(137),
@@ -526,7 +568,7 @@ fn killed_by_signal_exit_code() {
         stderr(&out)
     );
     // SIGTERM == 15 -> 143
-    let out = run(&["/bin/sh", "-c", "kill -TERM $$"]);
+    let out = run(&[&tool("sh"), "-c", "kill -TERM $$"]);
     assert_eq!(out.status.code(), Some(143), "stderr: {}", stderr(&out));
 }
 
@@ -572,7 +614,7 @@ fn die_with_parent_kills_child() {
         .args(base())
         .args([
             "--die-with-parent",
-            "/bin/sh",
+            &tool("sh"),
             "-c",
             &format!("echo $$ > {marker_s}.child 2>/dev/null; exec sleep 300"),
         ])
@@ -631,7 +673,7 @@ fn environment_manipulation() {
             "--setenv",
             "FOO",
             "bar",
-            "/bin/sh",
+            &tool("sh"),
             "-c",
             "echo \"$FOO$BAR\"",
         ])
@@ -649,7 +691,7 @@ fn environment_manipulation() {
         .args([
             "--unsetenv",
             "FOO",
-            "/bin/sh",
+            &tool("sh"),
             "-c",
             "printf '%s%s' \"$FOO\" \"$BAR\"",
         ])
@@ -664,7 +706,7 @@ fn environment_manipulation() {
     // --clearenv wipes everything (env sets only PWD-ish defaults).
     let out = Command::new(sandbox_bin())
         .args(base())
-        .args(["--clearenv", "/usr/bin/env"])
+        .args(["--clearenv", &tool("env")])
         .env("FOO", "wrong")
         .stdin(Stdio::null())
         .output()
@@ -680,11 +722,11 @@ fn environment_manipulation() {
 // Ported from test-run.sh "argv0 manipulation": --argv0 overrides argv[0].
 #[test]
 fn argv0_manipulation() {
-    let out = run(&["/bin/sh", "-c", "echo $0"]);
+    let out = run(&[&tool("sh"), "-c", "echo $0"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
-    assert_eq!(stdout(&out).trim(), "/bin/sh");
+    assert_eq!(stdout(&out).trim(), &tool("sh"));
 
-    let out = run(&["--argv0", "renamed", "/bin/sh", "-c", "echo $0"]);
+    let out = run(&["--argv0", "renamed", &tool("sh"), "-c", "echo $0"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "renamed");
 }
@@ -739,7 +781,7 @@ fn tmpfs_permissions() {
         "01777",
         "--tmpfs",
         &m,
-        "/usr/bin/stat",
+        &tool("stat"),
         "-c",
         "%a",
         &m,
@@ -755,7 +797,7 @@ fn dev_creates_expected_devices() {
     let out = run(&[
         "--dev",
         "/dev",
-        "/bin/sh",
+        &tool("sh"),
         "-c",
         "test -c /dev/null && test -c /dev/random && echo ok",
     ]);
