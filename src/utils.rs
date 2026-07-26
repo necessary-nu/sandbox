@@ -24,7 +24,7 @@
 // on libc, as std has no equivalent (see `xclearenv`).
 
 use std::env;
-use std::ffi::{c_int, c_void, CStr, CString, OsStr};
+use std::ffi::{c_int, c_void, CString, OsStr};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -101,7 +101,7 @@ pub fn die(message: &str) -> ! {
 /// Reject a label the kernel would not accept, and reject any label at all on
 /// a system without `SELinux` — silently ignoring one would leave the caller
 /// believing the sandbox was labelled when it was not.
-pub fn die_unless_label_valid(label: &CStr) {
+pub fn die_unless_label_valid(label: &OsStr) {
     if !crate::selinux::is_enabled() {
         die("labeling not supported on this system");
     }
@@ -139,12 +139,6 @@ pub fn fork_intermediate_child() {
     }
 }
 
-/// Copy a borrowed C string into an owned one.
-#[must_use]
-pub fn xstrdup(str: &CStr) -> CString {
-    CString::from(str)
-}
-
 // ---------------------------------------------------------------------------
 // Path <-> bytes bridges
 // ---------------------------------------------------------------------------
@@ -155,13 +149,6 @@ pub fn xstrdup(str: &CStr) -> CString {
 
 /// Whether `str` begins with `prefix`, compared as bytes.
 ///
-/// This is a plain byte prefix; for a path, where a prefix must line up with a
-/// whole path element, use [`has_path_prefix`] instead.
-#[must_use]
-pub fn has_prefix(str: &CStr, prefix: &CStr) -> bool {
-    str.to_bytes().starts_with(prefix.to_bytes())
-}
-
 /// Empty the environment, exiting on failure.
 pub fn xclearenv() {
     // SAFETY: `clearenv` has no std equivalent (iterating `env::vars` and
@@ -181,8 +168,8 @@ pub fn xclearenv() {
 // `env::remove_var` *panic* on exactly these names instead of reporting the
 // failure the C code checks for, so they are rejected before the call and
 // reported the way C did.
-fn env_name_is_valid(name: &CStr) -> bool {
-    let bytes = name.to_bytes();
+fn env_name_is_valid(name: &OsStr) -> bool {
+    let bytes = name.as_bytes();
     !bytes.is_empty() && !bytes.contains(&b'=')
 }
 
@@ -190,12 +177,10 @@ fn env_name_is_valid(name: &CStr) -> bool {
 ///
 /// With `overwrite` false an existing value is left alone, as `setenv(3)` does.
 /// An empty name, or one containing `=`, is the `EINVAL` case and is fatal.
-pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
+pub fn xsetenv(name: &OsStr, value: &OsStr, overwrite: bool) {
     if !env_name_is_valid(name) {
         die("setenv failed");
     }
-
-    let name = OsStr::from_bytes(name.to_bytes());
 
     // `env::set_var` always overwrites, so `overwrite == 0` becomes the
     // "leave any existing value alone" check setenv(3) does for us.
@@ -203,68 +188,26 @@ pub fn xsetenv(name: &CStr, value: &CStr, overwrite: bool) {
         return;
     }
 
-    env::set_var(name, OsStr::from_bytes(value.to_bytes()));
+    env::set_var(name, value);
 }
 
 /// Remove an environment variable, exiting on failure.
 ///
 /// An empty name, or one containing `=`, is the `EINVAL` case and is fatal.
-pub fn xunsetenv(name: &CStr) {
+pub fn xunsetenv(name: &OsStr) {
     if !env_name_is_valid(name) {
         die("unsetenv failed");
     }
 
-    env::remove_var(OsStr::from_bytes(name.to_bytes()));
+    env::remove_var(name);
 }
 
 /// # Panics
 ///
-/// Only if the concatenation contained an interior NUL byte, which it cannot:
-/// the inputs come from `&CStr`, whose contents are NUL-free by construction.
-#[must_use]
-pub fn strconcat(s1: Option<&CStr>, s2: Option<&CStr>) -> CString {
-    let mut res: Vec<u8> = Vec::new();
-    if let Some(s1) = s1 {
-        res.extend_from_slice(s1.to_bytes());
-    }
-    if let Some(s2) = s2 {
-        res.extend_from_slice(s2.to_bytes());
-    }
-    CString::new(res).unwrap()
-}
-
 /// # Panics
 ///
-/// Only if the concatenation contained an interior NUL byte, which it cannot:
-/// the inputs come from `&CStr`, whose contents are NUL-free by construction.
-#[must_use]
-pub fn strconcat3(s1: Option<&CStr>, s2: Option<&CStr>, s3: Option<&CStr>) -> CString {
-    let mut res: Vec<u8> = Vec::new();
-    if let Some(s1) = s1 {
-        res.extend_from_slice(s1.to_bytes());
-    }
-    if let Some(s2) = s2 {
-        res.extend_from_slice(s2.to_bytes());
-    }
-    if let Some(s3) = s3 {
-        res.extend_from_slice(s3.to_bytes());
-    }
-    CString::new(res).unwrap()
-}
-
 /// Turn an already-formatted string into a `CString`, exiting if it cannot be.
 ///
-/// C's varargs `xasprintf`, with the formatting done by the caller. An interior
-/// NUL is reported as an allocation failure, as the C path could not produce
-/// one at all.
-#[must_use]
-pub fn xasprintf(formatted: &str) -> CString {
-    match CString::new(formatted) {
-        Ok(s) => s,
-        Err(_) => die_oom(),
-    }
-}
-
 /// Invoke `cb` once for every open descriptor of this process.
 ///
 /// The C helper let the callback abort the walk by returning non-zero and
@@ -380,14 +323,14 @@ pub fn write_to_fd(fd: BorrowedFd<'_>, content: &[u8]) -> io::Result<()> {
 ///
 /// Returns the `openat(2)` error, or the write error from [`write_to_fd`]
 /// (including `ENOSPC` on a short write).
-pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -> io::Result<()> {
+pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&[u8]>) -> io::Result<()> {
     let fd = retry_on_intr(|| {
         rustix::fs::openat(dfd, path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty())
     })?;
 
     // The descriptor is closed by dropping it on the way out, on both paths.
     match content {
-        Some(content) => write_to_fd(fd.as_fd(), content.to_bytes()),
+        Some(content) => write_to_fd(fd.as_fd(), content),
         None => Ok(()),
     }
 }
@@ -398,7 +341,7 @@ pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&CStr>) -
 ///
 /// Returns the `open(2)` error, or the write error from [`write_to_fd`]
 /// (including `ENOSPC` on a short write).
-pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> io::Result<()> {
+pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&[u8]>) -> io::Result<()> {
     // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = retry_on_intr(|| {
         rustix::fs::open(
@@ -409,7 +352,7 @@ pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&CStr>) -> i
     })?;
 
     match content {
-        Some(content) => write_to_fd(fd.as_fd(), content.to_bytes()),
+        Some(content) => write_to_fd(fd.as_fd(), content),
         None => Ok(()),
     }
 }
@@ -783,7 +726,7 @@ pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
 
 /// Mount options with the file label applied, if one was requested.
 #[must_use]
-pub fn label_mount(opt: Option<&CStr>, mount_label: Option<&CStr>) -> Option<CString> {
+pub fn label_mount(opt: Option<&OsStr>, mount_label: Option<&OsStr>) -> Option<CString> {
     crate::selinux::mount_options_with_label(opt, mount_label)
 }
 
@@ -793,7 +736,7 @@ pub fn label_mount(opt: Option<&CStr>, mount_label: Option<&CStr>) -> Option<CSt
 /// # Errors
 ///
 /// Returns the error from writing `/proc/self/attr/fscreate`.
-pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
+pub fn label_create_file(file_label: Option<&OsStr>) -> io::Result<()> {
     match file_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_fscreate_context(label),
         _ => Ok(()),
@@ -806,7 +749,7 @@ pub fn label_create_file(file_label: Option<&CStr>) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns the error from writing `/proc/self/attr/exec`.
-pub fn label_exec(exec_label: Option<&CStr>) -> io::Result<()> {
+pub fn label_exec(exec_label: Option<&OsStr>) -> io::Result<()> {
     match exec_label {
         Some(label) if crate::selinux::is_enabled() => crate::selinux::set_exec_context(label),
         _ => Ok(()),
@@ -837,50 +780,11 @@ mod tests {
     use super::*;
 
     // Helper to build a `&CStr` argument from a string literal.
-    fn cs(s: &str) -> CString {
-        CString::new(s).unwrap()
-    }
 
     // Helper to build a `&Path` argument from a string literal.
     fn p(s: &str) -> &Path {
         Path::new(s)
     }
-
-    #[test]
-    fn test_strconcat() {
-        let a = cs("aaa");
-        let b = cs("bbb");
-        assert_eq!(strconcat(Some(&a), Some(&b)).to_bytes(), b"aaabbb");
-        assert_eq!(strconcat(Some(&a), None).to_bytes(), b"aaa");
-        assert_eq!(strconcat(None, Some(&b)).to_bytes(), b"bbb");
-        assert_eq!(strconcat(None, None).to_bytes(), b"");
-    }
-
-    #[test]
-    fn test_strconcat3() {
-        let a = cs("aaa");
-        let b = cs("bbb");
-        let c = cs("ccc");
-        assert_eq!(
-            strconcat3(Some(&a), Some(&b), Some(&c)).to_bytes(),
-            b"aaabbbccc"
-        );
-        assert_eq!(strconcat3(Some(&a), None, Some(&c)).to_bytes(), b"aaaccc");
-        assert_eq!(strconcat3(None, None, None).to_bytes(), b"");
-    }
-
-    #[test]
-    fn test_has_prefix() {
-        assert!(has_prefix(&cs("foo"), &cs("foo")));
-        assert!(has_prefix(&cs("foobar"), &cs("foo")));
-        assert!(!has_prefix(&cs("foobar"), &cs("fool")));
-        assert!(!has_prefix(&cs("foo"), &cs("fool")));
-        assert!(has_prefix(&cs("foo"), &cs("")));
-        assert!(has_prefix(&cs(""), &cs("")));
-        assert!(!has_prefix(&cs(""), &cs("no")));
-        assert!(!has_prefix(&cs("yes"), &cs("no")));
-    }
-
     #[test]
     fn test_has_path_prefix() {
         let cases: &[(&str, &str, bool)] = &[

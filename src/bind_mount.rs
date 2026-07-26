@@ -29,8 +29,7 @@ use rustix::mount::{mount, MountFlags};
 
 use crate::utils::{
     die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
-    mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn, xasprintf,
-    xstrdup,
+    mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn,
 };
 
 bitflags::bitflags! {
@@ -824,36 +823,36 @@ pub fn bind_mount_result_to_string(
     res: BindMountResult,
     failing_path: Option<&Path>,
     want_errno_p: Option<&mut bool>,
-) -> CString {
+) -> String {
     let mut want_errno = true;
 
     // glibc's printf renders a NULL "%s" argument as "(null)".
     let fp = failing_path.map_or_else(|| "(null)".to_string(), |p| p.display().to_string());
 
-    let string: CString = match res {
-        ErrorMount => xstrdup(c"Unable to mount source on destination"),
+    let string: String = match res {
+        ErrorMount => "Unable to mount source on destination".to_string(),
 
-        ErrorRealpathDest => xstrdup(c"realpath(destination)"),
+        ErrorRealpathDest => "realpath(destination)".to_string(),
 
-        ErrorReopenDest => xasprintf(&format!("open(\"{fp}\", O_PATH)")),
+        ErrorReopenDest => format!("open(\"{fp}\", O_PATH)"),
 
-        ErrorReadlinkDestProcFd => xasprintf(&format!("readlink(/proc/self/fd/N) for \"{fp}\"")),
+        ErrorReadlinkDestProcFd => format!("readlink(/proc/self/fd/N) for \"{fp}\""),
 
         ErrorFindDestMount => {
-            let s = xasprintf(&format!("Unable to find \"{fp}\" in mount table"));
+            let s = format!("Unable to find \"{fp}\" in mount table");
             want_errno = false;
             s
         }
 
-        ErrorRemountDest => xasprintf(&format!(
-            "Unable to remount destination \"{fp}\" with correct flags"
-        )),
-
-        ErrorRemountSubmount => {
-            xasprintf(&format!("Unable to apply mount flags: remount \"{fp}\""))
+        ErrorRemountDest => {
+            format!("Unable to remount destination \"{fp}\" with correct flags")
         }
 
-        Success => xstrdup(c"Success"),
+        ErrorRemountSubmount => {
+            format!("Unable to apply mount flags: remount \"{fp}\"")
+        }
+
+        Success => "Success".to_string(),
         // The C `default` case ("(unknown/invalid BindMountResult)") handles
         // out-of-range enum values; the Rust enum is exhaustive so it cannot be
         // reached.
@@ -879,7 +878,7 @@ pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, mes
     let mut want_errno = true;
     let message = bind_mount_result_to_string(res, failing_path, Some(&mut want_errno));
     out.push_str(": ");
-    out.push_str(&message.to_string_lossy());
+    out.push_str(&message);
     // message is leaked in C, but we're exiting unsuccessfully anyway, so ignore
 
     if want_errno {
@@ -1018,11 +1017,7 @@ mod tests {
     #[test]
     fn test_bind_mount_result_to_string() {
         let fp = PathBuf::from("/some/path");
-        let s = |res, path: Option<&Path>| {
-            bind_mount_result_to_string(res, path, None)
-                .to_string_lossy()
-                .into_owned()
-        };
+        let s = |res, path: Option<&Path>| bind_mount_result_to_string(res, path, None);
 
         // One message per enum variant.
         assert_eq!(s(Success, None), "Success");

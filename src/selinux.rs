@@ -11,8 +11,9 @@
 // write is not retried, because the kernel treats each write as one complete
 // value rather than as a byte stream.
 
-use std::ffi::CStr;
+use std::ffi::{CString, OsStr};
 use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// Where selinuxfs is mounted on any system this runs on. libselinux consults
@@ -45,7 +46,7 @@ fn enabled_under(fs: &Path) -> bool {
 /// Returns the error from opening or writing `/sys/fs/selinux/context`: the
 /// kernel rejects an invalid context with `EINVAL`, and the file is absent
 /// altogether when `SELinux` is not enabled.
-pub fn context_is_valid(context: &CStr) -> io::Result<()> {
+pub fn context_is_valid(context: &OsStr) -> io::Result<()> {
     write_attr(&Path::new(SELINUX_FS).join("context"), context)
 }
 
@@ -55,7 +56,7 @@ pub fn context_is_valid(context: &CStr) -> io::Result<()> {
 ///
 /// Returns the error from opening or writing `/proc/self/attr/exec`, which the
 /// kernel refuses for a context the policy does not permit.
-pub fn set_exec_context(context: &CStr) -> io::Result<()> {
+pub fn set_exec_context(context: &OsStr) -> io::Result<()> {
     write_attr(Path::new("/proc/self/attr/exec"), context)
 }
 
@@ -65,7 +66,7 @@ pub fn set_exec_context(context: &CStr) -> io::Result<()> {
 ///
 /// Returns the error from opening or writing `/proc/self/attr/fscreate`, which
 /// the kernel refuses for a context the policy does not permit.
-pub fn set_fscreate_context(context: &CStr) -> io::Result<()> {
+pub fn set_fscreate_context(context: &OsStr) -> io::Result<()> {
     write_attr(Path::new("/proc/self/attr/fscreate"), context)
 }
 
@@ -74,10 +75,15 @@ pub fn set_fscreate_context(context: &CStr) -> io::Result<()> {
 /// The trailing NUL is included: that is what libselinux writes, and the kernel
 /// accepts it, so keeping it avoids depending on which of the two the running
 /// kernel is more forgiving about.
-fn write_attr(path: &Path, context: &CStr) -> io::Result<()> {
+fn write_attr(path: &Path, context: &OsStr) -> io::Result<()> {
+    // The terminator is appended here rather than carried in the type: a
+    // context arrives as a command-line argument, which is bytes.
+    let mut buf = context.as_bytes().to_vec();
+    buf.push(0);
+
     let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
-    let n = f.write(context.to_bytes_with_nul())?;
-    if n != context.to_bytes_with_nul().len() {
+    let n = f.write(&buf)?;
+    if n != buf.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
             "short write setting SELinux context",
@@ -97,34 +103,45 @@ fn write_attr(path: &Path, context: &CStr) -> io::Result<()> {
 /// cannot: both parts come from `&CStr`, whose contents are NUL-free.
 #[must_use]
 pub fn mount_options_with_label(
-    opt: Option<&CStr>,
-    mount_label: Option<&CStr>,
-) -> Option<std::ffi::CString> {
-    use std::ffi::CString;
+    opt: Option<&OsStr>,
+    mount_label: Option<&OsStr>,
+) -> Option<CString> {
+    // Assembled as bytes: a label is an argument, and the kernel parses the
+    // result, so neither part has to be valid UTF-8 on the way through.
+    let quoted = |label: &OsStr| {
+        let mut v = b"context=\"".to_vec();
+        v.extend_from_slice(label.as_bytes());
+        v.push(b'"');
+        v
+    };
     match (opt, mount_label) {
-        (Some(opt), Some(label)) => Some(
-            CString::new(format!(
-                "{},context=\"{}\"",
-                opt.to_string_lossy(),
-                label.to_string_lossy()
-            ))
-            .expect("mount options cannot contain an interior NUL"),
-        ),
-        (None, Some(label)) => Some(
-            CString::new(format!("context=\"{}\"", label.to_string_lossy()))
-                .expect("mount options cannot contain an interior NUL"),
-        ),
-        (Some(opt), None) => Some(CString::from(opt)),
+        (Some(opt), Some(label)) => {
+            let mut v = opt.as_bytes().to_vec();
+            v.push(b',');
+            v.extend_from_slice(&quoted(label));
+            Some(as_cstring(v))
+        }
+        (None, Some(label)) => Some(as_cstring(quoted(label))),
+        (Some(opt), None) => Some(as_cstring(opt.as_bytes().to_vec())),
         (None, None) => None,
     }
+}
+
+fn as_cstring(v: Vec<u8>) -> CString {
+    CString::new(v).expect("mount options cannot contain an interior NUL")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::CString;
 
-    fn cs(s: &str) -> CString {
+    // Inputs come from the command line, so they are OsStr.
+    fn cs(s: &str) -> &OsStr {
+        OsStr::new(s)
+    }
+
+    // The assembled result goes to mount(2), so it is a CString.
+    fn expect(s: &str) -> CString {
         CString::new(s).unwrap()
     }
 
@@ -136,18 +153,18 @@ mod tests {
 
         // Existing options keep their place and the context is appended.
         assert_eq!(
-            mount_options_with_label(Some(&cs("mode=0755")), Some(&label)).unwrap(),
-            cs("mode=0755,context=\"system_u:object_r:container_file_t:s0\"")
+            mount_options_with_label(Some(cs("mode=0755")), Some(label)).unwrap(),
+            expect("mode=0755,context=\"system_u:object_r:container_file_t:s0\"")
         );
         // With no other options, the context stands alone — no leading comma.
         assert_eq!(
-            mount_options_with_label(None, Some(&label)).unwrap(),
-            cs("context=\"system_u:object_r:container_file_t:s0\"")
+            mount_options_with_label(None, Some(label)).unwrap(),
+            expect("context=\"system_u:object_r:container_file_t:s0\"")
         );
         // No label: options pass through untouched.
         assert_eq!(
-            mount_options_with_label(Some(&cs("mode=0755")), None).unwrap(),
-            cs("mode=0755")
+            mount_options_with_label(Some(cs("mode=0755")), None).unwrap(),
+            expect("mode=0755")
         );
         // Neither: nothing to mount with.
         assert!(mount_options_with_label(None, None).is_none());
@@ -170,7 +187,7 @@ mod tests {
             // real effects, so this case only asserts the negative.
             return;
         }
-        assert!(context_is_valid(&cs("system_u:object_r:tmp_t:s0")).is_err());
+        assert!(context_is_valid(cs("system_u:object_r:tmp_t:s0")).is_err());
     }
 
     /// The enabled-probe keys off `enforce`, which selinuxfs always exposes.
@@ -201,12 +218,15 @@ mod tests {
 
         let ctx = cs("system_u:object_r:container_file_t:s0");
         std::fs::write(&f, b"").unwrap();
-        write_attr(&f, &ctx).unwrap();
-        assert_eq!(std::fs::read(&f).unwrap(), ctx.to_bytes_with_nul());
+        write_attr(&f, ctx).unwrap();
+        // Written as the context bytes plus the terminator the kernel expects.
+        let mut want = ctx.as_bytes().to_vec();
+        want.push(0);
+        assert_eq!(std::fs::read(&f).unwrap(), want);
 
         // A path that does not exist is an error, not a silent success — this
         // is the shape of the failure on a host without SELinux.
-        assert!(write_attr(&dir.join("nope"), &ctx).is_err());
+        assert!(write_attr(&dir.join("nope"), ctx).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

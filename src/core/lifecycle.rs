@@ -6,14 +6,15 @@ use crate::{network, utils};
 use network::loopback_setup;
 use utils::{
     create_pid_socketpair, cstr_to_path, die, die_with_error, die_with_mount_error,
-    fork_intermediate_child, load_file_at, path_to_cstring, pivot_root, raw_clone,
-    read_pid_from_socket, send_pid_on_socket, write_to_fd, xasprintf,
+    fork_intermediate_child, load_file_at, pivot_root, raw_clone, read_pid_from_socket,
+    send_pid_on_socket, write_to_fd,
 };
 
-use std::ffi::{c_char, c_int, CStr, CString};
+use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
 use std::io;
 use std::mem;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -131,8 +132,8 @@ fn propagate_exit_status(status: WaitStatus) -> i32 {
 
 // `fd` is one of the descriptors named on the command line (--info-fd,
 // --json-status-fd), which stay `RawFd`; it is only borrowed for the write.
-fn dump_info(fd: RawFd, output: &CStr, exit_on_error: bool) {
-    let bytes = output.to_bytes();
+fn dump_info(fd: RawFd, output: &str, exit_on_error: bool) {
+    let bytes = output.as_bytes();
     // SAFETY: the caller keeps the descriptor open across the call and the
     // borrow does not escape it.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
@@ -167,7 +168,7 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
         return;
     }
 
-    let output = xasprintf(&format!("{{ \"exit-code\": {exitc} }}\n"));
+    let output = format!("{{ \"exit-code\": {exitc} }}\n");
     dump_info(st.opt_status_fd, &output, false);
     libc::close(st.opt_status_fd);
     st.opt_status_fd = -1;
@@ -452,12 +453,12 @@ fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
         }
 
         let indent = if in_json { " " } else { "\n    " };
-        let output = xasprintf(&format!(
+        let output = format!(
             ",{}\"{}-namespace\": {}",
             indent,
             info.name.to_string_lossy(),
             nsid
-        ));
+        );
 
         dump_info(fd, &output, true);
     }
@@ -466,9 +467,9 @@ fn namespace_ids_write(st: &State, fd: RawFd, in_json: bool) {
 /// The first things `run` does, before anything can have observed us: answer
 /// `--version`, and reset SIGCHLD to `SIG_DFL` so that signalfd works in the
 /// monitor even if our parent had set SIGCHLD to `SIG_IGN`.
-fn early_init(argv: &[CString]) {
+fn early_init(argv: &[OsString]) {
     // Handle --version early, before touching privileges.
-    if argv.len() == 2 && argv[1].as_c_str() == c"--version" {
+    if argv.len() == 2 && argv[1] == "--version" {
         print_version_and_exit();
     }
 
@@ -486,7 +487,7 @@ fn early_init(argv: &[CString]) {
 
 /// Take the (optional) privileges we need, pin `PR_SET_NO_NEW_PRIVS`, and record
 /// who we are: real uid/gid, the overflow ids, argv[0], and the host tty.
-fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
+fn acquire_privs_and_identity(st: &mut State, argv: &[OsString]) {
     st.real_uid = rustix::process::getuid().as_raw();
     st.real_gid = rustix::process::getgid().as_raw();
 
@@ -505,7 +506,7 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[CString]) {
     // The initial code runs with high permissions, so take lots of care.
     read_overflowids(st);
 
-    st.argv0 = argv.first().map(|a| cstr_to_path(a).to_owned());
+    st.argv0 = argv.first().map(PathBuf::from);
 
     // isatty(1) / ttyname(1), on stdout. A ttyname() that fails (the C's NULL)
     // simply leaves us without a host tty, as it did there — and that is the
@@ -598,7 +599,7 @@ fn probe_unshare_user_try(st: &mut State) {
 
 /// Default the sandbox uid/gid to the real ones and reject the remaining
 /// option combinations that need a namespace we are not creating.
-fn validate_opts_and_defaults(st: &mut State, cmd: &[CString]) {
+fn validate_opts_and_defaults(st: &mut State, cmd: &[OsString]) {
     if cmd.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
@@ -837,10 +838,10 @@ fn run_monitor_parent(
     handle_die_with_parent(st);
 
     if st.opt_status_fd != -1 {
-        let output = xasprintf(&format!("{{ \"child-pid\": {pid}"));
+        let output = format!("{{ \"child-pid\": {pid}");
         dump_info(st.opt_status_fd, &output, true);
         namespace_ids_write(st, st.opt_status_fd, true);
-        dump_info(st.opt_status_fd, c" }\n", true);
+        dump_info(st.opt_status_fd, " }\n", true);
     }
 
     if st.opt_userns_block_fd != -1 {
@@ -1198,7 +1199,7 @@ fn restore_umask_and_enter_cwd(
     st: &State,
     old_umask: Mode,
     old_cwd: Option<PathBuf>,
-    cmd: &[CString],
+    cmd: &[OsString],
 ) {
     umask(old_umask);
 
@@ -1225,7 +1226,7 @@ fn restore_umask_and_enter_cwd(
         }
     }
     // PWD is an environment variable, so it goes to setenv() as C bytes.
-    utils::xsetenv(c"PWD", &path_to_cstring(&new_cwd), true);
+    utils::xsetenv(OsStr::new("PWD"), new_cwd.as_os_str(), true);
 
     if st.opt_new_session {
         if let Err(e) = rustix::process::setsid() {
@@ -1289,7 +1290,7 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
 
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
 /// filters, and exec the command. Only returns if `execvp()` somehow does.
-fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
+fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
     // Dropping our /proc handle closes it.
     st.proc_fd = None;
 
@@ -1325,18 +1326,34 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
         let _res = write_to_fd(fd, std::slice::from_ref(&data));
     }
 
-    // Hand the command to execve() as a NUL-terminated C argv, the way the C
-    // code passed on the tail of its own argv.
-    let mut cmd_argv: Vec<*const c_char> = cmd.iter().map(|c| c.as_ptr()).collect();
+    // The one place a C string is actually required. Arguments are carried as
+    // OsString everywhere else, because that is what the kernel handed us and
+    // what it will take back; execve is the boundary where they need a NUL, so
+    // the conversion happens here and nowhere else.
+    //
+    // An argument cannot contain an interior NUL -- the kernel delivered argv
+    // as NUL-terminated strings, and an --args stream is cut on NUL -- so the
+    // conversion cannot fail.
+    let owned: Vec<CString> = cmd
+        .iter()
+        .map(|a| CString::new(a.as_bytes()).expect("an argument cannot contain an interior NUL"))
+        .collect();
+    let argv0 = st
+        .opt_argv0
+        .as_ref()
+        .map(|a| CString::new(a.as_bytes()).expect("an argument cannot contain an interior NUL"));
+
+    let mut cmd_argv: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
     cmd_argv.push(ptr::null());
 
     let exec_path: *const c_char = cmd_argv[0];
-    if let Some(opt_argv0) = &st.opt_argv0 {
-        cmd_argv[0] = opt_argv0.as_ptr();
+    if let Some(argv0) = &argv0 {
+        cmd_argv[0] = argv0.as_ptr();
     }
 
     // SAFETY: `cmd_argv` is NULL-terminated and every pointer in it (plus
-    // `exec_path`) borrows a live CString in `cmd`/`st.opt_argv0`.
+    // `exec_path`) borrows a CString in `owned`/`argv0`, both live until the
+    // exec replaces this image.
     if unsafe { libc::execvp(exec_path, cmd_argv.as_ptr()) } == -1 {
         // Captured before the write below, which would clobber errno.
         let err = io::Error::last_os_error();
@@ -1359,7 +1376,7 @@ fn exec_sandbox_command(st: &mut State, cmd: &[CString], setup_finished_pipe: &[
     clippy::similar_names,
     reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
 )]
-pub fn run(argv: &[CString]) -> i32 {
+pub fn run(argv: &[OsString]) -> i32 {
     // Before anything can be reported. --level-prefix reaches the formatter
     // through the returned handle, which State carries to the option replay.
     let level_prefix = crate::log::init();
@@ -1372,7 +1389,7 @@ pub fn run(argv: &[CString]) -> i32 {
     acquire_privs_and_identity(st, argv);
 
     // Everything after argv[0] is what the option parser sees.
-    let args: &[CString] = argv.get(1..).unwrap_or_default();
+    let args: &[OsString] = argv.get(1..).unwrap_or_default();
 
     if args.is_empty() {
         usage(st, EXIT_FAILURE, false);

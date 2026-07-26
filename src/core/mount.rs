@@ -10,7 +10,7 @@ use utils::{
     path_append, path_bytes, path_child, readlink_malloc,
 };
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CStr, CString, OsStr};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -71,13 +71,15 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
         ));
     }
 
-    let mode: CString = if size != 0 {
-        CString::new(format!("mode={},size={size}", octal_hash(perms))).unwrap()
+    // Generated ASCII; label_mount turns the assembled string into the C string
+    // mount(2) wants.
+    let mode = if size != 0 {
+        format!("mode={},size={size}", octal_hash(perms))
     } else {
-        CString::new(format!("mode={}", octal_hash(perms))).unwrap()
+        format!("mode={}", octal_hash(perms))
     };
 
-    let opt_label = utils::label_mount(Some(&mode), opt_file_label_opt(st));
+    let opt_label = utils::label_mount(Some(OsStr::new(&mode)), opt_file_label_opt(st));
     if let Err(e) = mount(
         c"tmpfs",
         dest,
@@ -90,12 +92,12 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
 }
 
 // Helper: opt_file_label as Option<&CStr>.
-fn opt_file_label_opt(st: &State) -> Option<&CStr> {
+fn opt_file_label_opt(st: &State) -> Option<&OsStr> {
     st.opt_file_label.as_deref()
 }
 
-// Helper: opt_exec_label as Option<&CStr>.
-pub(super) fn opt_exec_label_opt(st: &State) -> Option<&CStr> {
+// Helper: opt_exec_label as Option<&OsStr>.
+pub(super) fn opt_exec_label_opt(st: &State) -> Option<&OsStr> {
     st.opt_exec_label.as_deref()
 }
 

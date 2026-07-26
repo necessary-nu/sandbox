@@ -2,7 +2,7 @@
 // `State`, the namespace table, and the owned forms of the C linked lists —
 // setup ops (with their type and flag words), lock files, and seccomp programs.
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 
@@ -24,7 +24,7 @@ pub(super) struct NsInfo {
 // struct that is threaded through the code by reference. Option flags are set
 // once during argument parsing and read widely; the setup-ops / lock-files /
 // seccomp-programs linked lists become owned `Vec`s. C's `char *` values are
-// owned `PathBuf`s where they name a path and owned `CString`s otherwise, with
+// owned `PathBuf`s where they name a path and owned `OsString`s otherwise, with
 // C's `NULL` spelled `None`.
 // Many of the fields below are independent on/off command-line options, so
 // they are the plain flags the C globals were rather than a set of enums or a
@@ -44,11 +44,11 @@ pub(super) struct State {
     // Our own handle on /proc, opened once before the clone and closed (by
     // dropping it) right before the exec. `None` until it is opened.
     pub(super) proc_fd: Option<OwnedFd>,
-    pub(super) opt_exec_label: Option<CString>,
-    pub(super) opt_file_label: Option<CString>,
+    pub(super) opt_exec_label: Option<OsString>,
+    pub(super) opt_file_label: Option<OsString>,
     pub(super) opt_as_pid_1: bool,
 
-    pub(super) opt_argv0: Option<CString>,
+    pub(super) opt_argv0: Option<OsString>,
     pub(super) opt_chdir_path: Option<PathBuf>,
     pub(super) opt_assert_userns_disabled: bool,
     pub(super) opt_disable_userns: bool,
@@ -74,7 +74,7 @@ pub(super) struct State {
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
     pub(super) opt_status_fd: RawFd,
-    pub(super) opt_sandbox_hostname: Option<CString>,
+    pub(super) opt_sandbox_hostname: Option<OsString>,
     // Owns the NUL-separated argument stream last read by `--args FD`; the
     // arguments themselves are copied out of it, so it only has to outlive the
     // read (C kept the buffer allocated for the process lifetime).

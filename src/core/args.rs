@@ -3,9 +3,9 @@
 // pre-pass and the in-order replay of matched options into `State`.
 
 use crate::utils;
-use utils::{cstr_to_path, die, die_with_error, load_file_data, warn};
+use utils::{die, die_with_error, load_file_data, warn};
 
-use std::ffi::{c_ulong, CStr, CString};
+use std::ffi::{c_ulong, OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -264,16 +264,19 @@ fn narrow_to_i32(v: i64) -> Option<i32> {
     i32::try_from(v).ok().filter(|&v| v >= 0)
 }
 
-fn strtol_full(s: &CStr, base: u32) -> (i64, bool) {
-    let bytes = s.to_bytes();
+// A numeric option value. Taken as bytes because that is what an argument is:
+// there is no reason to require valid UTF-8, and no reason to require a NUL
+// terminator either -- the parse simply fails on any byte that is not a digit.
+fn strtol_full(s: &OsStr, base: u32) -> (i64, bool) {
+    let bytes = s.as_bytes();
     let (v, consumed) = c_strtol(bytes, base);
     let valid = !bytes.is_empty() && consumed == bytes.len();
     (v, valid)
 }
 
 // As strtol_full(), for the unsigned parsers: (value, fully consumed, ERANGE).
-fn strtoul_full(s: &CStr, base: u32) -> (u64, bool, bool) {
-    let bytes = s.to_bytes();
+fn strtoul_full(s: &OsStr, base: u32) -> (u64, bool, bool) {
+    let bytes = s.as_bytes();
     let (v, consumed, overflow) = c_strtoul(bytes, base);
     let valid = !bytes.is_empty() && consumed == bytes.len();
     (v, valid, overflow)
@@ -413,8 +416,8 @@ const OPTS: &[OptSpec] = &[
 // The identifier clap uses for the trailing COMMAND [ARGS...] positional.
 const COMMAND_ID: &str = "__command__";
 
-fn opt_spec(name: &CStr) -> Option<&'static OptSpec> {
-    let bytes = name.to_bytes();
+fn opt_spec(name: &OsStr) -> Option<&'static OptSpec> {
+    let bytes = name.as_bytes();
     let stripped = bytes.strip_prefix(b"--")?;
     OPTS.iter()
         .find(|o| o.name.as_bytes() == option_stem(stripped))
@@ -451,7 +454,7 @@ fn build_command() -> clap::Command {
                 // The C parser consumes the next N tokens verbatim regardless of
                 // their spelling, so option-looking values must be accepted too.
                 .allow_hyphen_values(true)
-                .value_parser(clap::value_parser!(std::ffi::OsString))
+                .value_parser(clap::value_parser!(OsString))
         };
         cmd = cmd.arg(arg);
     }
@@ -460,13 +463,13 @@ fn build_command() -> clap::Command {
         clap::Arg::new(COMMAND_ID)
             .num_args(0..)
             .trailing_var_arg(true)
-            .value_parser(clap::value_parser!(std::ffi::OsString)),
+            .value_parser(clap::value_parser!(OsString)),
     )
 }
 
 // Parse an fd argument exactly like the C parser (base-10, fully consumed,
 // non-negative), dying with the same diagnostic otherwise.
-fn parse_fd_arg(c: &CStr) -> RawFd {
+fn parse_fd_arg(c: &OsStr) -> RawFd {
     let (v, ok) = strtol_full(c, 10);
     let fd = narrow_to_i32(v).unwrap_or(-1);
     if !ok || fd < 0 {
@@ -543,7 +546,7 @@ const RENAMED: &[(&str, &str)] = &[
 // obviously intended one. A typo in a sandbox's arguments is worth catching
 // early: the difference between --unshare and a misspelling of it is the
 // difference between a sandbox and no sandbox.
-fn unknown_option_message(given: &CStr) -> String {
+fn unknown_option_message(given: &OsStr) -> String {
     let given = given.to_string_lossy();
     let stem = given.trim_start_matches('-');
     // Compare against the stem, so --bind:nonsense is measured as "bind".
@@ -596,7 +599,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 // The script completes option names. It cannot complete a `:modifier` suffix,
 // since clap is only told the stem -- the suffixes are lifted out before it
 // sees them -- so `--bind:` completes as far as `--bind` and no further.
-fn print_completions_and_exit(shell: &CStr) -> ! {
+fn print_completions_and_exit(shell: &OsStr) -> ! {
     use clap_complete::Shell;
 
     let name = shell.to_string_lossy();
@@ -621,10 +624,10 @@ fn print_completions_and_exit(shell: &CStr) -> ! {
 )]
 fn expand_args(
     st: &mut State,
-    argv: &[CString],
+    argv: &[OsString],
     in_file: bool,
     total_parsed_argc: &mut usize,
-    out: &mut Vec<CString>,
+    out: &mut Vec<OsString>,
 ) {
     // I can't imagine a case where someone wants more than this.
     const MAX_ARGS: usize = 9000;
@@ -636,19 +639,19 @@ fn expand_args(
     let argc = argv.len();
     let mut i = 0usize;
     while i < argc {
-        let a = argv[i].as_c_str();
+        let a = argv[i].as_os_str();
         let remaining = argc - i;
 
-        if a == c"--help" || a == c"-h" {
+        if a == "--help" || a == "-h" {
             usage(st, EXIT_SUCCESS, true);
-        } else if a == c"--version" || a == c"-V" {
+        } else if a == "--version" || a == "-V" {
             print_version_and_exit();
-        } else if a == c"--completions" {
+        } else if a == "--completions" {
             if remaining < 2 {
                 die("--completions takes a shell name");
             }
             print_completions_and_exit(&argv[i + 1]);
-        } else if a == c"--args" {
+        } else if a == "--args" {
             if in_file {
                 die("--args not supported in arguments file");
             }
@@ -680,7 +683,7 @@ fn expand_args(
             // did: a token runs to the next NUL, and a final unterminated
             // token is still an argument (the added terminator ends it), but a
             // trailing NUL does not start an empty one.
-            let mut data_argv: Vec<CString> = Vec::new();
+            let mut data_argv: Vec<OsString> = Vec::new();
             let data = &st.opt_args_data[..data_len];
             let mut p = 0usize;
             while p < data_len {
@@ -692,14 +695,14 @@ fn expand_args(
                     .iter()
                     .position(|&b| b == 0)
                     .map_or(data_len, |k| p + k);
-                data_argv.push(CString::new(&data[p..end]).unwrap());
+                data_argv.push(OsStr::from_bytes(&data[p..end]).to_owned());
                 p = end + 1;
             }
 
             expand_args(st, &data_argv, true, total_parsed_argc, out);
 
             i += 2;
-        } else if a == c"--" {
+        } else if a == "--" {
             // End of options: everything after `--` is the command (clap
             // strips the leading `--`). An arguments file's remainder is
             // spliced in at the point --args appeared, like every other token
@@ -715,7 +718,7 @@ fn expand_args(
             }
             out.extend_from_slice(&argv[i..=i + spec.arity as usize]);
             i += 1 + spec.arity as usize;
-        } else if a.to_bytes().first() == Some(&b'-') {
+        } else if a.as_bytes().first() == Some(&b'-') {
             die(&unknown_option_message(a));
         } else {
             // A bare word: the command starts here, whether it came from the
@@ -730,7 +733,7 @@ fn expand_args(
 // exact ordering-sensitive diagnostics) of the corresponding branch of the C
 // parser. `vals` holds the option's values as owned CStrings; `pending` carries
 // the not-yet-consumed --overlay-src sources.
-fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) {
+fn process_option(st: &mut State, name: &str, vals: &[OsString], pending: &mut Vec<PathBuf>) {
     // Dispatch is split by category: each handler matches only the option names
     // it owns and reports whether it consumed the option. The categories are
     // disjoint, so the order of the probes below is immaterial.
@@ -768,17 +771,17 @@ fn process_option(st: &mut State, name: &str, vals: &[CString], pending: &mut Ve
 // form.
 const NAMESPACES: &[&str] = &["user", "ipc", "pid", "net", "uts", "cgroup"];
 
-fn try_unshare_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+fn try_unshare_opt(st: &mut State, name: &str, vals: &[OsString]) -> bool {
     if name != "unshare" {
         return false;
     }
 
     let best_effort = Mods(&vals[0]).has("try");
 
-    for entry in vals[1].to_bytes().split(|&b| b == b',') {
+    for entry in vals[1].as_bytes().split(|&b| b == b',') {
         // A leading ^ removes a namespace, so a broad selection can be narrowed
         // in one option: `--unshare all,^net` keeps the network namespace.
-        let (remove, ns) = match entry.strip_prefix(b"^") {
+        let (remove, ns) = match entry.strip_prefix(b"^".as_slice()) {
             Some(rest) => (true, rest),
             None => (false, entry),
         };
@@ -869,7 +872,7 @@ bitflags::bitflags! {
 }
 
 impl BindMods {
-    fn parse(val: &CStr) -> BindMods {
+    fn parse(val: &OsStr) -> BindMods {
         let mut mods = BindMods::empty();
         for m in Mods(val).entries() {
             mods |= match m {
@@ -897,11 +900,16 @@ impl BindMods {
     }
 }
 
-fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec<PathBuf>) -> bool {
+fn try_mount_opt(
+    st: &mut State,
+    name: &str,
+    vals: &[OsString],
+    pending: &mut Vec<PathBuf>,
+) -> bool {
     // An option value that names a path. The value was built by CString::new()
     // when the arguments were collected, so a path with an interior NUL has
     // already been rejected there, as in C.
-    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+    let path = |i: usize| -> PathBuf { PathBuf::from(&vals[i]) };
 
     match name {
         "remount-ro" => {
@@ -976,11 +984,11 @@ fn try_mount_opt(st: &mut State, name: &str, vals: &[CString], pending: &mut Vec
 // Options that populate the sandbox filesystem (mounted kernel filesystems,
 // created directories and files) plus the --perms/--size modifiers and --chmod
 // that go with them.
-fn try_fs_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> bool {
     // An option value that names a path. The value was built by CString::new()
     // when the arguments were collected, so a path with an interior NUL has
     // already been rejected there, as in C.
-    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+    let path = |i: usize| -> PathBuf { PathBuf::from(&vals[i]) };
 
     match name {
         "proc" => {
@@ -1056,12 +1064,12 @@ fn mods_size(mods: Mods<'_>) -> usize {
     let Some(val) = mods.value("size") else {
         return 0;
     };
-    let val = CString::new(val).expect("an argv element cannot contain a NUL");
+    let val = OsStr::from_bytes(val);
 
     // `overflow` stands in for the ERANGE the C code read out of errno.
-    let (size, ok, overflow) = strtoul_full(&val, 0);
+    let (size, ok, overflow) = strtoul_full(val, 0);
     // isdigit: also guards against negative numbers or preceding spaces.
-    if overflow || !val.to_bytes().first().is_some_and(u8::is_ascii_digit) || !ok || size == 0 {
+    if overflow || !val.as_bytes().first().is_some_and(u8::is_ascii_digit) || !ok || size == 0 {
         die("--tmpfs: size takes a non-zero number of bytes");
     }
     // The C held this in a size_t; a value too large for one is over the limit
@@ -1074,7 +1082,7 @@ fn mods_size(mods: Mods<'_>) -> usize {
 }
 
 // Options acting on the environment of the sandboxed process.
-fn try_env_opt(name: &str, vals: &[CString]) -> bool {
+fn try_env_opt(name: &str, vals: &[OsString]) -> bool {
     match name {
         "clearenv" => utils::xclearenv(),
         "setenv" => {
@@ -1089,7 +1097,7 @@ fn try_env_opt(name: &str, vals: &[CString]) -> bool {
 }
 
 // Options whose argument is a file descriptor.
-fn try_fd_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
+fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> bool {
     match name {
         "sync-fd" => {
             if st.opt_sync_fd != -1 {
@@ -1150,8 +1158,8 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
 
 // Options describing the identity the sandboxed process runs with: credentials,
 // capabilities, security labels, and the process' own name/cwd/hostname.
-fn try_id_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
-    let path = |i: usize| -> PathBuf { cstr_to_path(&vals[i]).to_owned() };
+fn try_id_opt(st: &mut State, name: &str, vals: &[OsString]) -> bool {
+    let path = |i: usize| -> PathBuf { PathBuf::from(&vals[i]) };
 
     match name {
         "argv0" => {
@@ -1201,7 +1209,7 @@ fn try_id_opt(st: &mut State, name: &str, vals: &[CString]) -> bool {
     true
 }
 
-fn set_sandbox_uid(st: &mut State, val: &CStr) {
+fn set_sandbox_uid(st: &mut State, val: &OsStr) {
     if st.opt_sandbox_uid != libc::uid_t::MAX {
         warn_only_last_option("--uid");
     }
@@ -1214,7 +1222,7 @@ fn set_sandbox_uid(st: &mut State, val: &CStr) {
     st.opt_sandbox_uid = the_uid.cast_unsigned();
 }
 
-fn set_sandbox_gid(st: &mut State, val: &CStr) {
+fn set_sandbox_gid(st: &mut State, val: &OsStr) {
     if st.opt_sandbox_gid != libc::gid_t::MAX {
         warn_only_last_option("--gid");
     }
@@ -1228,7 +1236,7 @@ fn set_sandbox_gid(st: &mut State, val: &CStr) {
 }
 
 // The capability number named by --cap-add/--cap-drop, or None for "ALL".
-fn cap_number(val: &CStr) -> Option<u32> {
+fn cap_number(val: &OsStr) -> Option<u32> {
     if cap_name_is_all(val) {
         return None;
     }
@@ -1238,7 +1246,7 @@ fn cap_number(val: &CStr) -> Option<u32> {
     }
 }
 
-fn apply_cap_add(st: &mut State, val: &CStr) {
+fn apply_cap_add(st: &mut State, val: &OsStr) {
     st.opt_cap_add_or_drop_used = true;
     match cap_number(val) {
         None => {
@@ -1250,7 +1258,7 @@ fn apply_cap_add(st: &mut State, val: &CStr) {
     }
 }
 
-fn apply_cap_drop(st: &mut State, val: &CStr) {
+fn apply_cap_drop(st: &mut State, val: &OsStr) {
     st.opt_cap_add_or_drop_used = true;
     match cap_number(val) {
         None => {
@@ -1267,13 +1275,13 @@ fn apply_cap_drop(st: &mut State, val: &CStr) {
 struct OptEvent {
     pub(super) idx: usize,
     pub(super) name: &'static str,
-    vals: Vec<CString>,
+    vals: Vec<OsString>,
 }
 
 // Walk the matched options in index order, rebuilding State.ops / flags exactly
 // as the C parser did (including the modifier/overlay-src adjacency checks that
 // ran after each option), and return the collected command as an owned vector.
-fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
+fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<OsString> {
     let mut events: Vec<OptEvent> = Vec::new();
 
     for o in OPTS {
@@ -1298,12 +1306,10 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
                 });
             }
         } else {
-            let Some(vals_iter) = m.get_many::<std::ffi::OsString>(o.name) else {
+            let Some(vals_iter) = m.get_many::<OsString>(o.name) else {
                 continue;
             };
-            let vals: Vec<CString> = vals_iter
-                .map(|v| CString::new(v.as_bytes()).unwrap())
-                .collect();
+            let vals: Vec<OsString> = vals_iter.cloned().collect();
             let idxs: Vec<usize> = m
                 .indices_of(o.name)
                 .map(std::iter::Iterator::collect)
@@ -1333,11 +1339,9 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Vec<CString> {
     }
 
     // Collect the trailing COMMAND [ARGS...].
-    let mut cmd: Vec<CString> = Vec::new();
-    if let Some(vals) = m.get_many::<std::ffi::OsString>(COMMAND_ID) {
-        for v in vals {
-            cmd.push(CString::new(v.as_bytes()).unwrap());
-        }
+    let mut cmd: Vec<OsString> = Vec::new();
+    if let Some(vals) = m.get_many::<OsString>(COMMAND_ID) {
+        cmd.extend(vals.cloned());
     }
     cmd
 }
@@ -1375,12 +1379,12 @@ fn die_from_clap_error(e: &clap::Error) -> ! {
 // The walk has to know each option's arity, because a *value* may look exactly
 // like an option: `--setenv X --bind:ro` sets X to the literal string
 // "--bind:ro", and rewriting it there would corrupt it.
-fn split_modifier_suffixes(flat: &[CString]) -> Vec<CString> {
-    let mut out: Vec<CString> = Vec::with_capacity(flat.len());
+fn split_modifier_suffixes(flat: &[OsString]) -> Vec<OsString> {
+    let mut out: Vec<OsString> = Vec::with_capacity(flat.len());
     let mut i = 0;
 
     while i < flat.len() {
-        let tok = flat[i].to_bytes();
+        let tok = flat[i].as_bytes();
 
         // `--` ends the options, and the first bare token is the command; from
         // either point on, every remaining token belongs to the child.
@@ -1409,8 +1413,8 @@ fn split_modifier_suffixes(flat: &[CString]) -> Vec<CString> {
         } else {
             let suffix = suffix.unwrap_or(b"");
             check_modifiers(spec, suffix);
-            out.push(CString::new(format!("--{}", spec.name)).expect("option names are NUL-free"));
-            out.push(CString::new(suffix).expect("an argv element cannot contain a NUL"));
+            out.push(OsString::from(format!("--{}", spec.name)));
+            out.push(OsStr::from_bytes(suffix).to_owned());
         }
 
         // Copy this option's values through untouched: they may be paths, and a
@@ -1467,14 +1471,14 @@ fn check_modifiers(spec: &OptSpec, suffix: &[u8]) {
 // A parsed `:modifier` list. The lists are a handful of entries at most, so
 // each lookup rescans rather than building a map.
 #[derive(Clone, Copy)]
-struct Mods<'a>(&'a CStr);
+struct Mods<'a>(&'a OsStr);
 
 impl<'a> Mods<'a> {
     // An empty entry is skipped, so a bare option -- whose injected list is the
     // empty string -- simply yields nothing.
     fn entries(self) -> impl Iterator<Item = &'a [u8]> {
         self.0
-            .to_bytes()
+            .as_bytes()
             .split(|&b| b == b',')
             .filter(|m| !m.is_empty())
     }
@@ -1498,8 +1502,7 @@ fn mods_perms(spec_name: &str, mods: Mods<'_>, default: u32) -> u32 {
     let Some(val) = mods.value("perms") else {
         return default;
     };
-    let val = CString::new(val).expect("an argv element cannot contain a NUL");
-    let (perms, ok, _) = strtoul_full(&val, 8);
+    let (perms, ok, _) = strtoul_full(OsStr::from_bytes(val), 8);
     if !ok || perms > 0o7777 {
         die(&format!(
             "--{spec_name}: perms takes an octal value <= 07777"
@@ -1508,11 +1511,11 @@ fn mods_perms(spec_name: &str, mods: Mods<'_>, default: u32) -> u32 {
     u32::try_from(perms).expect("bounded by 07777 above")
 }
 
-pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
+pub(super) fn parse_args(st: &mut State, args: &[OsString]) -> Vec<OsString> {
     // Pre-pass: splice in any --args FD streams (the one construct clap cannot
     // model) to obtain a single flat token stream.
     let mut total_parsed_argc = args.len();
-    let mut flat: Vec<CString> = Vec::new();
+    let mut flat: Vec<OsString> = Vec::new();
     expand_args(st, args, false, &mut total_parsed_argc, &mut flat);
 
     // Second pre-pass: lift `--name:opt,opt` suffixes into values. It runs
@@ -1522,12 +1525,7 @@ pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
 
     // Hand the flat stream to clap for option definitions, value grouping,
     // `--`/command handling, and validation.
-    let os_args: Vec<std::ffi::OsString> = flat
-        .iter()
-        .map(|c| std::ffi::OsStr::from_bytes(c.to_bytes()).to_owned())
-        .collect();
-
-    let matches = match build_command().try_get_matches_from(&os_args) {
+    let matches = match build_command().try_get_matches_from(&flat) {
         Ok(m) => m,
         Err(e) => die_from_clap_error(&e),
     };
@@ -1547,11 +1545,11 @@ pub(super) fn parse_args(st: &mut State, args: &[CString]) -> Vec<CString> {
 mod modifier_tests {
     use super::*;
 
-    fn toks(v: &[&str]) -> Vec<CString> {
-        v.iter().map(|s| CString::new(*s).unwrap()).collect()
+    fn toks(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
     }
 
-    fn strs(v: &[CString]) -> Vec<String> {
+    fn strs(v: &[OsString]) -> Vec<String> {
         v.iter().map(|c| c.to_string_lossy().into_owned()).collect()
     }
 
@@ -1633,7 +1631,7 @@ mod modifier_tests {
     /// options had no spelling for.
     #[test]
     fn every_combination_parses() {
-        let m = |s: &str| BindMods::parse(&CString::new(s).unwrap());
+        let m = |s: &str| BindMods::parse(OsStr::new(s));
 
         assert_eq!(m(""), BindMods::empty());
         assert_eq!(m("ro"), BindMods::RO);

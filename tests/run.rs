@@ -1181,6 +1181,79 @@ fn status_fd_reports_start_and_exit() {
     );
 }
 
+// Arguments are bytes, not text. A Linux path may contain any byte but NUL,
+// and so may an environment value or an argument passed through to the child;
+// none of them are required to be valid UTF-8. This is the property that
+// carrying arguments as OsString rather than CString or String exists to
+// preserve, so it is checked end to end rather than assumed.
+#[test]
+fn non_utf8_arguments_survive_end_to_end() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let odd = |s: &[u8]| OsString::from_vec(s.to_vec());
+
+    // A source directory whose name is not valid UTF-8, holding a known file.
+    let dir = scratch_dir("nonutf8");
+    let src = dir.join(odd(b"inv\xff\xfealid"));
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("f"), b"survived\n").unwrap();
+
+    let mut cmd = Command::new(sandbox_bin());
+    cmd.args(base())
+        // Non-UTF-8 in both the source and the destination of a bind.
+        .arg("--bind:ro")
+        .arg(&src)
+        .arg(odd(b"/mnt/de\xffst"))
+        // ...in an environment value.
+        .arg("--setenv")
+        .arg("V")
+        .arg(odd(b"va\xffl"))
+        .arg(tool("sh"))
+        .arg("-c")
+        .arg(odd(b"cat /mnt/de\xffst/f; printf '%s\\n' \"$V\""))
+        .stdin(Stdio::null());
+    let out = cmd.output().expect("spawn sandbox");
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    // Compared as bytes: the point is that the odd byte is still there.
+    assert_eq!(out.stdout, b"survived\nva\xffl\n".to_vec());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// argv0 and the child's own arguments are equally just bytes.
+#[test]
+fn non_utf8_argv0_and_child_args_survive() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let odd = |s: &[u8]| OsString::from_vec(s.to_vec());
+
+    let out = Command::new(sandbox_bin())
+        .args(base())
+        .arg("--argv0")
+        .arg(odd(b"ar\xffgv"))
+        .arg(tool("sh"))
+        .arg("-c")
+        .arg("printf '%s\\n' \"$0\"")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(out.stdout, b"ar\xffgv\n".to_vec());
+
+    let out = Command::new(sandbox_bin())
+        .args(base())
+        .arg("/bin/echo")
+        .arg(odd(b"ar\xffg"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(out.stdout, b"ar\xffg\n".to_vec());
+}
+
 // Ported from test-run.sh "Accepts --not-a-security-boundary".
 #[test]
 fn accepts_not_a_security_boundary() {

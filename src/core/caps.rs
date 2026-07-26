@@ -6,9 +6,10 @@
 use crate::utils;
 use utils::{die, die_with_error, write_file_at};
 
-use std::ffi::{c_int, c_ulong, CStr, CString};
+use std::ffi::{c_int, c_ulong, OsStr};
 use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{openat, Mode, OFlags};
@@ -111,8 +112,10 @@ const CAP_NAMES: [&str; 41] = [
 ///
 /// Matches libcap's `cap_from_name`: the `cap_` prefix is required and the
 /// comparison is case-insensitive.
-pub(super) fn cap_from_name(name: &CStr) -> Option<u32> {
-    let name = std::str::from_utf8(name.to_bytes()).ok()?;
+pub(super) fn cap_from_name(name: &OsStr) -> Option<u32> {
+    // A capability name is ASCII; anything that is not valid UTF-8 cannot match
+    // an entry in the table, so it simply names no capability.
+    let name = name.to_str()?;
     // A capability number is a bit position in the two-word capability set, so
     // it is unsigned here; the table has 41 entries, so the index always fits.
     CAP_NAMES
@@ -123,8 +126,8 @@ pub(super) fn cap_from_name(name: &CStr) -> Option<u32> {
 
 // Whether a --cap-add/--cap-drop argument is the special name "ALL". The C code
 // used strcasecmp(); this tool never calls setlocale(), so this is ASCII folding.
-pub(super) fn cap_name_is_all(name: &CStr) -> bool {
-    name.to_bytes().eq_ignore_ascii_case(b"ALL")
+pub(super) fn cap_name_is_all(name: &OsStr) -> bool {
+    name.as_bytes().eq_ignore_ascii_case(b"ALL")
 }
 
 pub(super) fn drop_all_caps(st: &State, keep_requested_caps: bool) {
@@ -348,29 +351,29 @@ pub(super) fn write_uid_gid_map(
     let overflow_uid = st.overflow_uid;
     let overflow_gid = st.overflow_gid;
 
-    let uid_map: CString = if map_root && parent_uid != 0 && sandbox_uid != 0 {
-        CString::new(format!(
-            "0 {overflow_uid} 1\n{sandbox_uid} {parent_uid} 1\n"
-        ))
-        .unwrap()
+    // Generated text, written to /proc as bytes: nothing here comes from an
+    // argument and nothing needs a terminator.
+    let uid_map = if map_root && parent_uid != 0 && sandbox_uid != 0 {
+        format!("0 {overflow_uid} 1\n{sandbox_uid} {parent_uid} 1\n")
     } else {
-        CString::new(format!("{sandbox_uid} {parent_uid} 1\n")).unwrap()
+        format!("{sandbox_uid} {parent_uid} 1\n")
     };
 
-    let gid_map: CString = if map_root && parent_gid != 0 && sandbox_gid != 0 {
-        CString::new(format!(
-            "0 {overflow_gid} 1\n{sandbox_gid} {parent_gid} 1\n"
-        ))
-        .unwrap()
+    let gid_map = if map_root && parent_gid != 0 && sandbox_gid != 0 {
+        format!("0 {overflow_gid} 1\n{sandbox_gid} {parent_gid} 1\n")
     } else {
-        CString::new(format!("{sandbox_gid} {parent_gid} 1\n")).unwrap()
+        format!("{sandbox_gid} {parent_gid} 1\n")
     };
 
-    write_file_at(dir_fd.as_fd(), Path::new("uid_map"), Some(&uid_map))
-        .unwrap_or_else(|e| die_with_error("setting up uid map", e));
+    write_file_at(
+        dir_fd.as_fd(),
+        Path::new("uid_map"),
+        Some(uid_map.as_bytes()),
+    )
+    .unwrap_or_else(|e| die_with_error("setting up uid map", e));
 
     if deny_groups {
-        if let Err(e) = write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(c"deny\n")) {
+        if let Err(e) = write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(b"deny\n")) {
             // If /proc/[pid]/setgroups does not exist, assume we are running a linux
             // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
             if e.raw_os_error() != Some(libc::ENOENT) {
@@ -379,16 +382,20 @@ pub(super) fn write_uid_gid_map(
         }
     }
 
-    write_file_at(dir_fd.as_fd(), Path::new("gid_map"), Some(&gid_map))
-        .unwrap_or_else(|e| die_with_error("setting up gid map", e));
+    write_file_at(
+        dir_fd.as_fd(),
+        Path::new("gid_map"),
+        Some(gid_map.as_bytes()),
+    )
+    .unwrap_or_else(|e| die_with_error("setting up gid map", e));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn cs(s: &str) -> CString {
-        CString::new(s).unwrap()
+    fn cs(s: &str) -> &OsStr {
+        OsStr::new(s)
     }
 
     /// The table is kernel ABI. A wrong number here would silently add or drop
@@ -396,15 +403,15 @@ mod tests {
     /// well-known values are pinned rather than trusted.
     #[test]
     fn cap_numbers_match_the_kernel() {
-        assert_eq!(cap_from_name(&cs("cap_chown")), Some(0));
-        assert_eq!(cap_from_name(&cs("cap_dac_override")), Some(1));
-        assert_eq!(cap_from_name(&cs("cap_setuid")), Some(7));
-        assert_eq!(cap_from_name(&cs("cap_setpcap")), Some(8));
-        assert_eq!(cap_from_name(&cs("cap_net_admin")), Some(12));
-        assert_eq!(cap_from_name(&cs("cap_sys_admin")), Some(21));
-        assert_eq!(cap_from_name(&cs("cap_setfcap")), Some(31));
-        assert_eq!(cap_from_name(&cs("cap_bpf")), Some(39));
-        assert_eq!(cap_from_name(&cs("cap_checkpoint_restore")), Some(40));
+        assert_eq!(cap_from_name(cs("cap_chown")), Some(0));
+        assert_eq!(cap_from_name(cs("cap_dac_override")), Some(1));
+        assert_eq!(cap_from_name(cs("cap_setuid")), Some(7));
+        assert_eq!(cap_from_name(cs("cap_setpcap")), Some(8));
+        assert_eq!(cap_from_name(cs("cap_net_admin")), Some(12));
+        assert_eq!(cap_from_name(cs("cap_sys_admin")), Some(21));
+        assert_eq!(cap_from_name(cs("cap_setfcap")), Some(31));
+        assert_eq!(cap_from_name(cs("cap_bpf")), Some(39));
+        assert_eq!(cap_from_name(cs("cap_checkpoint_restore")), Some(40));
         // The table names 0..=40 (CAP_CHECKPOINT_RESTORE was the last at time
         // of writing), and the bounding-set walk must reach past whatever the
         // table knows, so a capability the kernel gained since is still
@@ -416,17 +423,17 @@ mod tests {
     /// Matching libcap's `cap_from_name`: case-insensitive, `cap_` required.
     #[test]
     fn cap_name_matching() {
-        assert_eq!(cap_from_name(&cs("CAP_NET_ADMIN")), Some(12));
-        assert_eq!(cap_from_name(&cs("Cap_Net_Admin")), Some(12));
+        assert_eq!(cap_from_name(cs("CAP_NET_ADMIN")), Some(12));
+        assert_eq!(cap_from_name(cs("Cap_Net_Admin")), Some(12));
         // Without the prefix, libcap rejects it and so do we.
-        assert_eq!(cap_from_name(&cs("net_admin")), None);
-        assert_eq!(cap_from_name(&cs("bogus_cap")), None);
-        assert_eq!(cap_from_name(&cs("")), None);
+        assert_eq!(cap_from_name(cs("net_admin")), None);
+        assert_eq!(cap_from_name(cs("bogus_cap")), None);
+        assert_eq!(cap_from_name(cs("")), None);
         // "ALL" is handled by the caller, not the table.
-        assert_eq!(cap_from_name(&cs("all")), None);
-        assert!(cap_name_is_all(&cs("ALL")));
-        assert!(cap_name_is_all(&cs("all")));
-        assert!(!cap_name_is_all(&cs("cap_chown")));
+        assert_eq!(cap_from_name(cs("all")), None);
+        assert!(cap_name_is_all(cs("ALL")));
+        assert!(cap_name_is_all(cs("all")));
+        assert!(!cap_name_is_all(cs("cap_chown")));
     }
 
     /// Bit 21 (`cap_sys_admin`) belongs in word 0; bit 39 (`cap_bpf`) in word 1.
