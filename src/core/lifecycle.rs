@@ -73,6 +73,17 @@ fn block_sigchild() -> SetupResult<()> {
     // Reap any outstanding zombies that we may have inherited. `wait` is
     // waitpid(-1, ...), and the C loop ran while it reported a reaped child
     // (a 0 return, i.e. `Ok(None)` here, and an error both ended it).
+    //
+    // This is process-global and destructive: it consumes the exit status of
+    // *every* zombie the process has, not just ones this sandbox created. That
+    // is right for a binary, which owns its process and inherits zombies only
+    // from whatever it replaced -- but it is why the sandbox cannot be built
+    // inside a caller's process, where it would silently swallow the statuses
+    // of children that caller is still waiting on.
+    //
+    // It is not what makes the reported exit status correct. `monitor_child`
+    // matches the pid it is waiting for and ignores every other child, which is
+    // what handles foreign children arriving before, during or after the run.
     while matches!(wait(WaitOptions::NOHANG), Ok(Some(_))) {}
 
     Ok(())

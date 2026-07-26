@@ -1254,6 +1254,49 @@ fn non_utf8_argv0_and_child_args_survive() {
     assert_eq!(out.stdout, b"ar\xffg\n".to_vec());
 }
 
+// The monitor waits with waitpid(-1) and picks its own child out by pid. That
+// pid check is what makes the reported exit status correct when the sandbox
+// process has children it did not create, which happens whenever something
+// execs sandbox with jobs already running. Nothing covered it, and it is what
+// the whole monitor design rests on, so all three orderings are pinned here:
+// a foreign child dying before the clone, during the run, and after it.
+#[test]
+fn foreign_children_do_not_corrupt_the_exit_status() {
+    // `sh` backgrounds a child and then execs sandbox, so that child becomes
+    // the sandbox process's own -- the situation a plain `run()` cannot create.
+    let run_under_sh = |script: &str| -> std::process::ExitStatus {
+        let sandbox = format!("{} {}", sandbox_bin(), base().join(" "));
+        Command::new("sh")
+            .arg("-c")
+            .arg(script.replace("SANDBOX", &sandbox))
+            .stdin(Stdio::null())
+            .status()
+            .expect("spawn sh")
+    };
+
+    // Dies before the sandbox is even cloned: an inherited zombie.
+    let st = run_under_sh("(exit 9) & sleep 0.2; exec SANDBOX /bin/sh -c 'exit 4'");
+    assert_eq!(st.code(), Some(4), "an inherited zombie was reported");
+
+    // Dies while the sandbox is running, so its SIGCHLD reaches the monitor.
+    let st = run_under_sh("(sleep 0.2; exit 7) & exec SANDBOX /bin/sh -c 'sleep 0.5; exit 3'");
+    assert_eq!(
+        st.code(),
+        Some(3),
+        "a concurrent child's status was reported"
+    );
+
+    // Two more, one outliving the sandbox, so the monitor must not wait for it.
+    let st = run_under_sh(
+        "(sleep 0.1; exit 5) & (sleep 0.6; exit 6) & exec SANDBOX /bin/sh -c 'sleep 0.3; exit 2'",
+    );
+    assert_eq!(
+        st.code(),
+        Some(2),
+        "the monitor did not report its own child"
+    );
+}
+
 // Ported from test-run.sh "Accepts --not-a-security-boundary".
 #[test]
 fn accepts_not_a_security_boundary() {
