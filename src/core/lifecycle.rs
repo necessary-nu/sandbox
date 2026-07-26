@@ -2,6 +2,7 @@
 // the overflow/namespace id helpers, and the phases of `run` — from argument
 // parsing through the clone, the namespace setup, and the final exec.
 
+use crate::error::Result as SetupResult;
 use crate::{network, utils};
 use network::loopback_setup;
 use utils::{
@@ -1381,6 +1382,25 @@ pub fn run(argv: &[OsString]) -> i32 {
     // through the returned handle, which State carries to the option replay.
     let level_prefix = crate::log::init();
 
+    // The single place a setup failure is turned into a diagnostic and an exit
+    // status. Everything before the clone returns an error instead of ending
+    // the process, so a caller driving this in-process can be told what went
+    // wrong; everything after it runs in the sandboxed child, where stopping is
+    // the only correct answer and `die` still applies.
+    match run_sandbox(argv, level_prefix) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::error!("{e}");
+            1
+        }
+    }
+}
+
+#[allow(
+    clippy::similar_names,
+    reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
+)]
+fn run_sandbox(argv: &[OsString], level_prefix: crate::log::LevelPrefix) -> SetupResult<i32> {
     let mut state = State::new(level_prefix);
     let st = &mut state;
 
@@ -1396,7 +1416,7 @@ pub fn run(argv: &[OsString]) -> i32 {
     }
 
     // The command left over after the options, as C left it in *argvp/*argcp.
-    let cmd = parse_args(st, args);
+    let cmd = parse_args(st, args)?;
 
     // suck the args into a variable to control their lifecycle
     st.opt_args_data = Vec::new();
@@ -1432,14 +1452,14 @@ pub fn run(argv: &[OsString]) -> i32 {
     // via monitor_child) so the binding is deferred to the child branch.
     if pid != 0 {
         // Parent, outside sandbox, privileged (initially)
-        return run_monitor_parent(
+        return Ok(run_monitor_parent(
             st,
             pid,
             intermediate_pids_sockets,
             child_wait_fd,
             event_fd,
             setup_finished_pipe,
-        );
+        ));
     }
 
     join_pidns_and_fork(st, intermediate_pids_sockets);
@@ -1469,8 +1489,8 @@ pub fn run(argv: &[OsString]) -> i32 {
     restore_umask_and_enter_cwd(st, old_umask, old_cwd, &cmd);
 
     if let Some(rc) = maybe_fork_pid1(st, event_fd) {
-        return rc;
+        return Ok(rc);
     }
 
-    exec_sandbox_command(st, &cmd, &setup_finished_pipe)
+    Ok(exec_sandbox_command(st, &cmd, &setup_finished_pipe))
 }

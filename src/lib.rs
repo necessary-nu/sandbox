@@ -24,6 +24,8 @@ pub mod bind_mount;
 /// Argument parsing and the sandbox lifecycle: everything between the command
 /// line and the sandboxed process.
 pub mod core;
+/// The error type for setup steps that run before the sandbox is cloned.
+pub mod error;
 /// Diagnostics: the `tracing` subscriber that renders everything the sandbox
 /// writes to stderr.
 pub mod log;
