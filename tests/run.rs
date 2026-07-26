@@ -13,15 +13,12 @@
 //! `/etc` read-only plus the merged-`/usr` compatibility symlinks. This host is
 //! a merged-`/usr` system (`/bin -> usr/bin`, etc.), which the base reflects.
 
+mod common;
+
+use common::{sandbox_bin, scratch_dir, scratch_path, stderr, stdout, tool};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-
-fn sandbox_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_sandbox")
-}
 
 /// The base sandbox: an unprivileged user namespace with a working read-only
 /// `/usr` (+ merged-usr symlinks), read-only `/etc`, and a fresh `/proc`. The
@@ -157,61 +154,6 @@ fn run_with_fd(extra: &[&str], fd: i32, data: &[u8]) -> Output {
     drop(file);
     let _ = std::fs::remove_file(&path);
     out
-}
-
-static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// A unique path under the system temp dir (not created).
-fn scratch_path(tag: &str) -> PathBuf {
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("sandbox-test-{}-{}-{}", std::process::id(), tag, n))
-}
-
-/// A freshly-created unique scratch directory.
-fn scratch_dir(tag: &str) -> PathBuf {
-    let p = scratch_path(tag);
-    std::fs::create_dir_all(&p).unwrap();
-    p
-}
-
-/// Absolute path to a host tool, resolved through `PATH` at run time.
-///
-/// The sandbox in `base()` binds the host's `/usr` read-only and points the
-/// merged-usr compatibility symlinks at it, so a tool living under `/usr` is
-/// reachable inside the sandbox at the same path. Resolving instead of
-/// hardcoding keeps these tests working where coreutils lives somewhere other
-/// than `/usr/bin` (busybox systems, for instance).
-///
-/// Panics with an actionable message rather than failing obscurely inside the
-/// sandbox if the tool is missing or lives outside `/usr`, since the latter
-/// would not be bound into the sandbox at all.
-fn tool(name: &str) -> String {
-    let found = std::env::var_os("PATH")
-        .and_then(|paths| {
-            std::env::split_paths(&paths)
-                .map(|d| d.join(name))
-                .find(|c| c.is_file())
-        })
-        .unwrap_or_else(|| panic!("required test tool {name:?} not found on PATH"));
-    let resolved = std::fs::canonicalize(&found)
-        .unwrap_or_else(|e| panic!("canonicalize {}: {e}", found.display()));
-    assert!(
-        resolved.starts_with("/usr"),
-        "test tool {name:?} resolved to {} which is outside /usr, so it is not \
-         bound into the sandbox; these tests assume a merged-/usr host",
-        resolved.display()
-    );
-    resolved
-        .to_str()
-        .expect("tool path is not UTF-8")
-        .to_owned()
-}
-
-fn stdout(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stdout).into_owned()
-}
-fn stderr(o: &Output) -> String {
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 // ---------------------------------------------------------------------------

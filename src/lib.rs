@@ -21,10 +21,13 @@
 /// Bind mounts, and the `/proc/self/mountinfo` parsing needed to apply mount
 /// flags to a subtree.
 pub mod bind_mount;
+// config and error carry their own `//!` documentation. An outer `///` here
+// would be merged with it and then resolved in *this* module's scope, where the
+// types those docs link to are not in scope.
+pub mod config;
 /// Argument parsing and the sandbox lifecycle: everything between the command
 /// line and the sandboxed process.
 pub mod core;
-/// The error type for setup steps that run before the sandbox is cloned.
 pub mod error;
 /// Diagnostics: the `tracing` subscriber that renders everything the sandbox
 /// writes to stderr.
