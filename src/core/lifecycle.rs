@@ -2,7 +2,7 @@
 // the overflow/namespace id helpers, and the phases of `run` — from argument
 // parsing through the clone, the namespace setup, and the final exec.
 
-use crate::error::Result as SetupResult;
+use crate::error::{Error, Result as SetupResult};
 use crate::{network, utils};
 use network::loopback_setup;
 use utils::{
@@ -53,7 +53,7 @@ fn handle_die_with_parent(st: &State) {
     }
 }
 
-fn block_sigchild() {
+fn block_sigchild() -> SetupResult<()> {
     // SAFETY: all pointers below are to locals of the right type; the zeroed
     // sigset_t is immediately initialised by sigemptyset().
     unsafe {
@@ -63,7 +63,10 @@ fn block_sigchild() {
         libc::sigaddset(&raw mut mask, libc::SIGCHLD);
 
         if libc::sigprocmask(libc::SIG_BLOCK, &raw const mask, ptr::null_mut()) == -1 {
-            die_with_error("sigprocmask", io::Error::last_os_error());
+            return Err(Error::with_source(
+                "sigprocmask",
+                io::Error::last_os_error(),
+            ));
         }
     }
 
@@ -71,6 +74,8 @@ fn block_sigchild() {
     // waitpid(-1, ...), and the C loop ran while it reported a reaped child
     // (a 0 return, i.e. `Ok(None)` here, and an error both ended it).
     while matches!(wait(WaitOptions::NOHANG), Ok(Some(_))) {}
+
+    Ok(())
 }
 
 fn unblock_sigchild() {
@@ -488,20 +493,23 @@ fn early_init(argv: &[OsString]) {
 
 /// Take the (optional) privileges we need, pin `PR_SET_NO_NEW_PRIVS`, and record
 /// who we are: real uid/gid, the overflow ids, argv[0], and the host tty.
-fn acquire_privs_and_identity(st: &mut State, argv: &[OsString]) {
+fn acquire_privs_and_identity(st: &mut State, argv: &[OsString]) -> SetupResult<()> {
     st.real_uid = rustix::process::getuid().as_raw();
     st.real_gid = rustix::process::getgid().as_raw();
 
     // Get the (optional) privileges we need
     acquire_privs(st);
 
-    // Never gain any more privs during exec
+    // Never gain any more privs during exec. Deliberately here, before the
+    // clone, and not moved later to spare a caller's process: the window
+    // between holding privileges and being unable to gain more is zero, and
+    // widening it to make this friendlier to embed would be a poor trade.
     // SAFETY: PR_SET_NO_NEW_PRIVS takes no pointers.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } < 0 {
-        die_with_error(
+        return Err(Error::with_source(
             "prctl(PR_SET_NO_NEW_PRIVS) failed",
             io::Error::last_os_error(),
-        );
+        ));
     }
 
     // The initial code runs with high permissions, so take lots of care.
@@ -521,39 +529,47 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[OsString]) {
             st.host_tty_dev = Some(cstr_to_path(&tty).to_owned());
         }
     }
+
+    Ok(())
 }
 
 /// Reject the incompatible user-namespace option combinations, then DWIM
 /// `--unshare user` for a non-root caller.
-fn validate_userns_opts(st: &mut State) {
+fn validate_userns_opts(st: &mut State) -> SetupResult<()> {
     if st.opt_userns_block_fd != -1 && !st.opt_unshare_user {
-        die("--userns-block-fd requires --unshare user");
+        return Err(Error::new("--userns-block-fd requires --unshare user"));
     }
 
     if st.opt_userns_block_fd != -1 && st.opt_status_fd == -1 {
-        die("--userns-block-fd requires --status-fd");
+        return Err(Error::new("--userns-block-fd requires --status-fd"));
     }
 
     if st.opt_userns_fd != -1 && st.opt_unshare_user {
-        die("--userns is not compatible with --unshare user");
+        return Err(Error::new("--userns is not compatible with --unshare user"));
     }
 
     if st.opt_userns_fd != -1 && st.opt_unshare_user_try {
-        die("--userns is not compatible with --unshare:try user");
+        return Err(Error::new(
+            "--userns is not compatible with --unshare:try user",
+        ));
     }
 
     if st.opt_disable_userns && !st.opt_unshare_user {
-        die("--disable-userns requires --unshare user");
+        return Err(Error::new("--disable-userns requires --unshare user"));
     }
 
     if st.opt_disable_userns && st.opt_userns_block_fd != -1 {
-        die("--disable-userns is not compatible with --userns-block-fd");
+        return Err(Error::new(
+            "--disable-userns is not compatible with --userns-block-fd",
+        ));
     }
 
     // We have to do this if we're not root, so let's just DWIM
     if rustix::process::getuid().as_raw() != 0 && st.opt_userns_fd == -1 {
         st.opt_unshare_user = true;
     }
+
+    Ok(())
 }
 
 /// `--unshare:try user`: turn on `--unshare user` unless this kernel has user
@@ -600,7 +616,7 @@ fn probe_unshare_user_try(st: &mut State) {
 
 /// Default the sandbox uid/gid to the real ones and reject the remaining
 /// option combinations that need a namespace we are not creating.
-fn validate_opts_and_defaults(st: &mut State, cmd: &[OsString]) {
+fn validate_opts_and_defaults(st: &mut State, cmd: &[OsString]) -> SetupResult<()> {
     if cmd.is_empty() {
         usage(st, EXIT_FAILURE, false);
     }
@@ -613,33 +629,42 @@ fn validate_opts_and_defaults(st: &mut State, cmd: &[OsString]) {
     }
 
     if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_uid != st.real_uid {
-        die("Specifying --uid requires --unshare user or --userns");
+        return Err(Error::new(
+            "Specifying --uid requires --unshare user or --userns",
+        ));
     }
 
     if !st.opt_unshare_user && st.opt_userns_fd == -1 && st.opt_sandbox_gid != st.real_gid {
-        die("Specifying --gid requires --unshare user or --userns");
+        return Err(Error::new(
+            "Specifying --gid requires --unshare user or --userns",
+        ));
     }
 
     if !st.opt_unshare_uts && st.opt_sandbox_hostname.is_some() {
-        die("Specifying --hostname requires --unshare uts");
+        return Err(Error::new("Specifying --hostname requires --unshare uts"));
     }
 
     if st.opt_as_pid_1 && !st.opt_unshare_pid {
-        die("Specifying --as-pid-1 requires --unshare pid");
+        return Err(Error::new("Specifying --as-pid-1 requires --unshare pid"));
     }
 
     if st.opt_as_pid_1 && !st.lock_files.is_empty() {
-        die("Specifying --as-pid-1 and --lock-file is not permitted");
+        return Err(Error::new(
+            "Specifying --as-pid-1 and --lock-file is not permitted",
+        ));
     }
+
+    Ok(())
 }
 
-fn open_proc_fd(st: &mut State) {
+fn open_proc_fd(st: &mut State) -> SetupResult<()> {
     // Keep an fd to /proc open for the pivot_root dance, etc. `State` owns the
     // descriptor from here on; it is closed before the exec (or handed to the
     // mass close in the monitor / pid 1 processes, see release_owned_fds()).
     let proc_fd = retry_on_intr(|| open(c"/proc", OFlags::PATH, Mode::empty()))
-        .unwrap_or_else(|e| die_with_error("Can't open /proc", e));
+        .map_err(|e| Error::with_source("Can't open /proc", e))?;
     st.proc_fd = Some(proc_fd);
+    Ok(())
 }
 
 /// The eventfd used to hand the sandbox's exit status back from `do_init`;
@@ -650,21 +675,21 @@ fn open_proc_fd(st: &mut State) {
 /// `close_extra_fds()` exemption list, and no side ever closes it (the monitor
 /// exits with it open; in the sandbox it is closed by `O_CLOEXEC` at the exec).
 /// There is no single owner for a `Drop` to belong to.
-fn create_event_fd(st: &State) -> RawFd {
+fn create_event_fd(st: &State) -> SetupResult<RawFd> {
     let mut event_fd: RawFd = -1;
 
     if st.opt_unshare_pid && !st.opt_as_pid_1 {
         // Released to a bare number straight away: see the note above.
         event_fd = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
-            .unwrap_or_else(|e| die_with_error("eventfd()", e))
+            .map_err(|e| Error::with_source("eventfd()", e))?
             .into_raw_fd();
     }
 
-    event_fd
+    Ok(event_fd)
 }
 
 /// Build the clone(2) flag word for the sandbox process.
-fn build_clone_flags(st: &mut State) -> c_int {
+fn build_clone_flags(st: &mut State) -> SetupResult<c_int> {
     // The clone(2) flag word: it is built from the `libc::CLONE_*` constants and
     // handed straight to the kernel, so it keeps their `c_int` type.
     let mut clone_flags: c_int;
@@ -688,10 +713,11 @@ fn build_clone_flags(st: &mut State) -> c_int {
     if st.opt_unshare_cgroup {
         if let Err(e) = stat(Path::new("/proc/self/ns/cgroup")) {
             if e == Errno::NOENT {
-                die("Cannot create new cgroup namespace because the kernel does not support it");
-            } else {
-                die_with_error("stat on /proc/self/ns/cgroup failed", e);
+                return Err(Error::new(
+                    "Cannot create new cgroup namespace because the kernel does not support it",
+                ));
             }
+            return Err(Error::with_source("stat on /proc/self/ns/cgroup failed", e));
         }
         clone_flags |= libc::CLONE_NEWCGROUP;
     }
@@ -702,19 +728,19 @@ fn build_clone_flags(st: &mut State) -> c_int {
         }
     }
 
-    clone_flags
+    Ok(clone_flags)
 }
 
 /// The eventfd the sandbox child blocks on until the parent has written the
 /// uid/gid maps, plus the pipe that reports whether pre-exec setup finished
 /// (left as `[-1, -1]` without --json-status-fd).
-fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
+fn create_sync_fds(st: &State) -> SetupResult<(OwnedFd, [RawFd; 2])> {
     let mut setup_finished_pipe: [RawFd; 2] = [-1, -1];
 
     // Each side of the clone below owns its own copy of this descriptor and
     // closes it explicitly once the handshake is done, so it is owned here.
     let child_wait_fd =
-        eventfd(0, EventfdFlags::CLOEXEC).unwrap_or_else(|e| die_with_error("eventfd()", e));
+        eventfd(0, EventfdFlags::CLOEXEC).map_err(|e| Error::with_source("eventfd()", e))?;
 
     // Track whether pre-exec setup finished if we're reporting process exit.
     //
@@ -729,25 +755,30 @@ fn create_sync_fds(st: &State) -> (OwnedFd, [RawFd; 2]) {
                 setup_finished_pipe[0] = r.into_raw_fd();
                 setup_finished_pipe[1] = w.into_raw_fd();
             }
-            Err(e) => die_with_error("pipe2()", e),
+            Err(e) => return Err(Error::with_source("pipe2()", e)),
         }
     }
 
-    (child_wait_fd, setup_finished_pipe)
+    Ok((child_wait_fd, setup_finished_pipe))
 }
 
-fn join_userns_before_clone(st: &State) {
+fn join_userns_before_clone(st: &State) -> SetupResult<()> {
     // Switch to the custom user ns before the clone.
     if st.opt_userns_fd != -1 {
         // SAFETY: opt_userns_fd was handed to us by --userns and stays open.
         let userns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns_fd) };
         if let Err(e) = move_into_link_name_space(userns_fd, Some(LinkNameSpaceType::User)) {
             if e == Errno::INVAL {
-                die("Joining the specified user namespace failed, it might not be a descendant of the current user namespace.");
+                return Err(Error::new("Joining the specified user namespace failed, it might not be a descendant of the current user namespace."));
             }
-            die_with_error("Joining specified user namespace failed", e);
+            return Err(Error::with_source(
+                "Joining specified user namespace failed",
+                e,
+            ));
         }
     }
+
+    Ok(())
 }
 
 /// The socketpair used to pass the real pid down through the intermediate pids
@@ -769,7 +800,7 @@ fn prepare_intermediate_pids(st: &State) -> Option<(OwnedFd, OwnedFd)> {
 
 /// The clone(2) that creates the sandbox process. Returns in both processes:
 /// the child pid in the parent, 0 in the sandbox.
-fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
+fn clone_sandbox_process(st: &State, clone_flags: c_int) -> SetupResult<libc::pid_t> {
     // SAFETY: a clone() with a NULL child stack, i.e. a fork(): the child
     // returns from it on its own stack. Both branches are handled below.
     // The flag word is built from the CLONE_* constants, all of which are
@@ -784,20 +815,20 @@ fn clone_sandbox_process(st: &State, clone_flags: c_int) -> libc::pid_t {
         let err = io::Error::last_os_error();
         if st.opt_unshare_user {
             if err.raw_os_error() == Some(libc::EINVAL) {
-                die("Creating new namespace failed, likely because the kernel does not support user namespaces.");
+                return Err(Error::new("Creating new namespace failed, likely because the kernel does not support user namespaces."));
             } else if err.raw_os_error() == Some(libc::EPERM) {
-                die("No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'.");
+                return Err(Error::new("No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'."));
             }
         }
 
         if err.raw_os_error() == Some(libc::ENOSPC) {
-            die("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)");
+            return Err(Error::new("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)"));
         }
 
-        die_with_error("Creating new namespace failed", err);
+        return Err(Error::with_source("Creating new namespace failed", err));
     }
 
-    pid_raw
+    Ok(pid_raw)
 }
 
 /// The parent side of the clone: outside the sandbox, privileged (initially).
@@ -1406,7 +1437,7 @@ fn run_sandbox(argv: &[OsString], level_prefix: crate::log::LevelPrefix) -> Setu
 
     early_init(argv);
 
-    acquire_privs_and_identity(st, argv);
+    acquire_privs_and_identity(st, argv)?;
 
     // Everything after argv[0] is what the option parser sees.
     let args: &[OsString] = argv.get(1..).unwrap_or_default();
@@ -1421,31 +1452,34 @@ fn run_sandbox(argv: &[OsString], level_prefix: crate::log::LevelPrefix) -> Setu
     // suck the args into a variable to control their lifecycle
     st.opt_args_data = Vec::new();
 
-    validate_userns_opts(st);
+    validate_userns_opts(st)?;
 
     probe_unshare_user_try(st);
 
-    validate_opts_and_defaults(st, &cmd);
+    validate_opts_and_defaults(st, &cmd)?;
 
-    open_proc_fd(st);
+    open_proc_fd(st)?;
 
     // We need *some* mountpoint where we can mount the root tmpfs.
     let base_path: &Path = Path::new("/tmp");
 
-    let event_fd: RawFd = create_event_fd(st);
+    let event_fd: RawFd = create_event_fd(st)?;
 
     // We block sigchild here so that we can use signalfd in the monitor.
-    block_sigchild();
+    block_sigchild()?;
 
-    let clone_flags: c_int = build_clone_flags(st);
+    let clone_flags: c_int = build_clone_flags(st)?;
 
-    let (child_wait_fd, setup_finished_pipe) = create_sync_fds(st);
+    let (child_wait_fd, setup_finished_pipe) = create_sync_fds(st)?;
 
-    join_userns_before_clone(st);
+    join_userns_before_clone(st)?;
 
     let intermediate_pids_sockets = prepare_intermediate_pids(st);
 
-    let pid = clone_sandbox_process(st, clone_flags);
+    // The boundary. Everything above returns errors for the caller to handle;
+    // everything below runs in the sandboxed child, where a half-built sandbox
+    // must never reach execve, so failures there end the process.
+    let pid = clone_sandbox_process(st, clone_flags)?;
 
     // In C, ns_uid/ns_gid are assigned here and again in the child branch
     // below; the assignment here is dead in the parent branch (which returns
