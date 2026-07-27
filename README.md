@@ -74,6 +74,46 @@ of step with the options it accepts:
 `fish`, `elvish` and `powershell` work the same way. There is no automatic
 installation.
 
+From Rust
+---------
+
+The same sandbox can be described in code instead of on a command line. A
+`Config` serialises to exactly the arguments the parser reads, so the two ways
+of saying it cannot mean different things:
+
+```rust
+use sandbox::config::{Bind, Config, Namespaces, Tmpfs};
+
+let cfg = Config::new()
+    .unshare(Namespaces::all() - Namespaces::NET)
+    .bind_ro("/usr", "/usr")
+    .bind(Bind::path("/work", "/work").tolerate_missing())
+    .tmpfs(Tmpfs::new("/tmp").perms(0o700))
+    .command(["/bin/sh", "-c", "echo hello"]);
+
+let status = cfg.to_command("/usr/bin/sandbox").status()?;
+```
+
+`to_command` returns an ordinary `std::process::Command`, so streams, the
+environment and how you wait for it are yours to set as usual.
+
+Note that it runs the sandbox as a **separate process**, and that this is not
+an implementation detail to be optimised away. Building a sandbox takes over
+the process that does it: that process becomes the monitor and reaper for
+everything inside, blocks until the sandboxed program exits, reaps whatever
+zombies it finds, blocks `SIGCHLD`, and latches `PR_SET_NO_NEW_PRIVS`, which
+cannot be undone. Doing that to a caller would, among other things, silently
+consume the exit status of any other child it was waiting on. So the job goes
+to a process of its own.
+
+For the same reason `to_command` takes the path to the `sandbox` executable and
+has no default. `/proc/self/exe` is only right when the calling program *is*
+`sandbox`, which is the one case that does not need this at all.
+
+Ordering is preserved, because it is significant: filesystem operations apply
+in the order given, and so do environment operations, where `clear_env` after a
+`setenv` discards it and before one keeps it.
+
 Tests
 -----
 

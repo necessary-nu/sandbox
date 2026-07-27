@@ -14,8 +14,7 @@ use std::process::{Command, Output, Stdio};
 
 /// Run the sandbox described by `cfg`, with nothing added.
 fn run_config(cfg: &Config) -> Output {
-    Command::new(sandbox_bin())
-        .args(cfg.to_args())
+    cfg.to_command(sandbox_bin())
         .stdin(Stdio::null())
         .output()
         .expect("failed to spawn sandbox")
@@ -113,6 +112,78 @@ fn config_preserves_operation_order() {
     assert_eq!(stdout(&run_config(&cfg)).trim(), "BIND-VISIBLE");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Whether `PR_SET_NO_NEW_PRIVS` is set on this process. It is a one-way latch,
+/// so a library that set it on its caller could never give it back.
+fn no_new_privs() -> i32 {
+    // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointers and only reads a flag.
+    unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) }
+}
+
+/// Whether `SIGCHLD` is blocked for this process.
+fn sigchld_blocked() -> bool {
+    // SAFETY: both pointers are to locals of the right type; the zeroed
+    // sigset_t is filled in by the query itself.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut set);
+        libc::sigismember(&raw const set, libc::SIGCHLD) == 1
+    }
+}
+
+/// The reason `to_command` exists: building a sandbox takes over the process
+/// that does it, and none of that may happen to a caller.
+///
+/// Each assertion here corresponds to something the sandbox does to its own
+/// process during setup -- latching `PR_SET_NO_NEW_PRIVS`, blocking `SIGCHLD`,
+/// and reaping every zombie it can find. Running it as a separate process is
+/// what keeps all of it on that side of the fence, and this is the test that
+/// would fail if that ever stopped being true.
+#[test]
+fn the_callers_process_is_left_alone() {
+    let privs_before = no_new_privs();
+    let sigchld_before = sigchld_blocked();
+    assert_eq!(
+        privs_before, 0,
+        "test process started with no_new_privs set"
+    );
+    assert!(!sigchld_before, "test process started with SIGCHLD blocked");
+
+    // A child of *ours*, which the sandbox must not reap out from under us.
+    let mut ours = Command::new(tool("sh"))
+        .args(["-c", "exit 23"])
+        .spawn()
+        .expect("spawn our own child");
+
+    // Give it time to become a zombie, so it is exactly the kind of thing the
+    // sandbox's own startup reaping would consume.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "exit 5"]);
+    let status = run_config(&cfg).status;
+    assert_eq!(status.code(), Some(5), "the sandbox itself should have run");
+
+    // The latch is untouched, so the caller can still gain privileges on exec.
+    assert_eq!(
+        no_new_privs(),
+        0,
+        "the sandbox latched PR_SET_NO_NEW_PRIVS on the calling process"
+    );
+    // The signal mask is untouched.
+    assert!(
+        !sigchld_blocked(),
+        "the sandbox left SIGCHLD blocked in the calling process"
+    );
+    // And our child's exit status is still ours to collect.
+    let ours = ours
+        .wait()
+        .expect("our child's status was reaped by someone else");
+    assert_eq!(
+        ours.code(),
+        Some(23),
+        "our own child's exit status did not survive"
+    );
 }
 
 /// Environment operations are ordered too, and the sandbox applies them as it
