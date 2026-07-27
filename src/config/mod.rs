@@ -26,8 +26,10 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod spawn;
 mod spec;
 
+pub use spawn::Sandbox;
 pub use spec::{Bind, BindOpts, Namespaces, Overlay, Tmpfs};
 use spec::{Op, Source};
 
@@ -488,39 +490,28 @@ impl Config {
         out
     }
 
-    /// A [`Command`] that builds this sandbox, using the sandbox binary at
-    /// `program`.
+    /// A [`Command`] that runs this sandbox by invoking a separately installed
+    /// `sandbox` executable at `program`.
     ///
-    /// The sandbox runs in its own process, and has to. Building one takes over
-    /// the process that does it: that process becomes the monitor and reaper
-    /// for everything inside the sandbox, blocks until the sandboxed program
-    /// exits, reaps whatever zombies it finds along the way, blocks `SIGCHLD`,
-    /// and latches `PR_SET_NO_NEW_PRIVS`, which cannot be undone. None of that
-    /// is something a library may do to its caller, so this hands the job to a
-    /// separate process rather than borrowing yours.
+    /// This is for driving an installed binary, not for embedding. To build a
+    /// sandbox from inside your own program -- no executable, no command line,
+    /// no version coupling between the two -- use [`Config::spawn`].
     ///
-    /// `program` is the path to the `sandbox` executable. There is no default:
-    /// `/proc/self/exe` is only correct when the calling program *is* `sandbox`,
-    /// which is the one case that does not need this method, so guessing would
-    /// be wrong exactly where it matters.
+    /// `program` has no default. `/proc/self/exe` is only correct when the
+    /// calling program *is* `sandbox`, so guessing would be wrong exactly where
+    /// it matters.
     ///
     /// The returned `Command` is ordinary and unconfigured beyond its
     /// arguments. Redirect its streams, set its environment and run it with
-    /// [`spawn`], [`output`] or [`status`] as usual -- the sandbox inherits
-    /// whatever stdio the `Command` is given, and passes it on to the program
-    /// inside.
+    /// [`spawn`], [`output`] or [`status`] as usual.
     ///
-    /// Arguments are passed on the command line, so they are subject to
-    /// `ARG_MAX` and visible in `ps`. A caller wanting neither can write
-    /// [`to_args`] NUL-separated into a descriptor of its own and invoke
-    /// `--args` against that instead; this method deliberately does not do so
-    /// behind your back, since it would mean opening and owning a descriptor
-    /// you did not ask for.
+    /// Arguments go on the command line, so they are subject to `ARG_MAX` and
+    /// visible in `ps`. [`Config::spawn`] has neither problem, since it never
+    /// serialises anything to a command line at all.
     ///
     /// [`spawn`]: Command::spawn
     /// [`output`]: Command::output
     /// [`status`]: Command::status
-    /// [`to_args`]: Config::to_args
     #[must_use]
     pub fn to_command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut cmd = Command::new(program);

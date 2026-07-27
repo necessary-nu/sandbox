@@ -74,12 +74,13 @@ of step with the options it accepts:
 `fish`, `elvish` and `powershell` work the same way. There is no automatic
 installation.
 
-From Rust
----------
+As a library
+------------
 
-The same sandbox can be described in code instead of on a command line. A
-`Config` serialises to exactly the arguments the parser reads, so the two ways
-of saying it cannot mean different things:
+The crate is usable from Rust directly. No `sandbox` executable is involved:
+`spawn` forks, and the child does everything the binary does, using the same
+parser, so there is one implementation of what the options mean and nothing to
+keep in step between a library and a separate program.
 
 ```rust
 use sandbox::config::{Bind, Config, Namespaces, Tmpfs};
@@ -91,28 +92,34 @@ let cfg = Config::new()
     .tmpfs(Tmpfs::new("/tmp").perms(0o700))
     .command(["/bin/sh", "-c", "echo hello"]);
 
-let status = cfg.to_command("/usr/bin/sandbox").status()?;
+// SAFETY: this process is single-threaded; see below.
+let sandbox = unsafe { cfg.spawn() }?;
+let status = sandbox.wait()?;
 ```
 
-`to_command` returns an ordinary `std::process::Command`, so streams, the
-environment and how you wait for it are yours to set as usual.
+Nothing about your process changes. Building a sandbox takes over the process
+that does it — it becomes the monitor and reaper for everything inside, blocks
+until the sandboxed program exits, blocks `SIGCHLD`, reaps every zombie it can
+find, and latches `PR_SET_NO_NEW_PRIVS`, which cannot be undone. The fork is
+what keeps all of that off you, and it makes the reaping a non-issue for free:
+a freshly forked child has no children of its own, so there is nothing of yours
+for it to consume.
 
-Note that it runs the sandbox as a **separate process**, and that this is not
-an implementation detail to be optimised away. Building a sandbox takes over
-the process that does it: that process becomes the monitor and reaper for
-everything inside, blocks until the sandboxed program exits, reaps whatever
-zombies it finds, blocks `SIGCHLD`, and latches `PR_SET_NO_NEW_PRIVS`, which
-cannot be undone. Doing that to a caller would, among other things, silently
-consume the exit status of any other child it was waiting on. So the job goes
-to a process of its own.
-
-For the same reason `to_command` takes the path to the `sandbox` executable and
-has no default. `/proc/self/exe` is only right when the calling program *is*
-`sandbox`, which is the one case that does not need this at all.
+`spawn` is `unsafe` for one reason. Between the fork and the sandboxed
+program's `execve` the child allocates, which is only sound if the forking
+process is single-threaded — otherwise another thread may hold the allocator's
+lock at the moment of the fork. This is the same hazard as any `pre_exec`
+closure that does real work, and only the caller can know whether it applies.
 
 Ordering is preserved, because it is significant: filesystem operations apply
 in the order given, and so do environment operations, where `clear_env` after a
 `setenv` discards it and before one keeps it.
+
+There is also `Config::to_command(path)`, which returns a
+`std::process::Command` that invokes a separately installed `sandbox`
+executable. That is for driving an installed binary, not for embedding: it
+serialises to a command line, so it is subject to `ARG_MAX`, visible in `ps`,
+and coupled to that binary's option syntax. Prefer `spawn`.
 
 Tests
 -----

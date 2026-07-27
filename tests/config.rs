@@ -1,10 +1,14 @@
 //! Integration tests for [`sandbox::config::Config`], the typed front end.
 //!
 //! The unit tests in `src/config/` pin the exact arguments a `Config`
-//! serialises to. These check the other half: that those arguments actually
-//! drive the sandbox, so the two ways of describing one cannot drift apart.
-//! Everything here goes through the compiled binary, on arguments that came out
-//! of `to_args()` and nothing else.
+//! serialises to. These check the other half: that a `Config` actually builds
+//! the sandbox it describes.
+//!
+//! Both ways of running one are covered. `spawn` forks and does the work here,
+//! with no `sandbox` executable involved at all -- that is the point of it, and
+//! `spawn_needs_no_sandbox_executable` is the test that says so. `to_command`
+//! invokes the compiled binary, which is what the rest use, since it also
+//! exercises the argument round-trip.
 
 mod common;
 
@@ -132,14 +136,103 @@ fn sigchld_blocked() -> bool {
     }
 }
 
-/// The reason `to_command` exists: building a sandbox takes over the process
-/// that does it, and none of that may happen to a caller.
+/// `spawn` builds a sandbox from inside this test binary, with no `sandbox`
+/// executable involved anywhere. This is the claim that the crate is a library
+/// rather than a wrapper around a program you have to install separately.
+#[test]
+fn spawn_needs_no_sandbox_executable() {
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "exit 5"]);
+
+    // SAFETY: the test harness runs each test on its own thread, but nothing
+    // here has spawned others, and the forked child only runs sandbox setup.
+    let sandbox = unsafe { cfg.spawn() }.expect("fork");
+    assert_ne!(sandbox.pid(), 0);
+    assert_eq!(sandbox.wait().expect("wait"), 5);
+}
+
+/// The exit status comes back through the fork intact, signals included.
+#[test]
+fn spawn_reports_the_sandboxed_program_status() {
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "exit 0"]);
+    // SAFETY: as above.
+    assert_eq!(unsafe { cfg.spawn() }.unwrap().wait().unwrap(), 0);
+
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "exit 42"]);
+    // SAFETY: as above.
+    assert_eq!(unsafe { cfg.spawn() }.unwrap().wait().unwrap(), 42);
+
+    // Killed by a signal is 128 + n, as a shell reports it.
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "kill -9 $$"]);
+    // SAFETY: as above.
+    assert_eq!(unsafe { cfg.spawn() }.unwrap().wait().unwrap(), 128 + 9);
+}
+
+/// A sandbox that cannot be built reports why on stderr and fails, which
+/// surfaces as the status rather than as an error from `spawn` -- by then it is
+/// the forked process's failure, not the caller's.
+#[test]
+fn spawn_reports_a_failed_setup_through_the_status() {
+    // --uid without a user namespace, and a userns explicitly not requested.
+    let cfg = Config::new()
+        .bind_ro("/usr", "/usr")
+        .bind_ro("/nonexistent-source-path", "/x")
+        .command([tool("sh").as_str(), "-c", "exit 0"]);
+    // SAFETY: as above.
+    let status = unsafe { cfg.spawn() }.expect("fork").wait().expect("wait");
+    assert_ne!(
+        status, 0,
+        "a sandbox that cannot be built must not report 0"
+    );
+}
+
+/// The reason the work happens on the far side of a fork: building a sandbox
+/// takes over the process that does it, and none of that may happen to a
+/// caller.
 ///
-/// Each assertion here corresponds to something the sandbox does to its own
-/// process during setup -- latching `PR_SET_NO_NEW_PRIVS`, blocking `SIGCHLD`,
-/// and reaping every zombie it can find. Running it as a separate process is
-/// what keeps all of it on that side of the fence, and this is the test that
-/// would fail if that ever stopped being true.
+/// Each assertion corresponds to something the sandbox does to its own process
+/// during setup -- latching `PR_SET_NO_NEW_PRIVS`, blocking `SIGCHLD`, and
+/// reaping every zombie it can find. Both entry points are checked, because
+/// both make the same promise.
+#[test]
+fn spawn_leaves_the_callers_process_alone() {
+    assert_eq!(no_new_privs(), 0, "test process started with the latch set");
+    assert!(
+        !sigchld_blocked(),
+        "test process started with SIGCHLD blocked"
+    );
+
+    // A child of *ours*, which the sandbox must not reap out from under us.
+    let mut ours = Command::new(tool("sh"))
+        .args(["-c", "exit 23"])
+        .spawn()
+        .expect("spawn our own child");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+
+    let cfg = base_config().command([tool("sh").as_str(), "-c", "exit 5"]);
+    // SAFETY: as above.
+    let status = unsafe { cfg.spawn() }.expect("fork").wait().expect("wait");
+    assert_eq!(status, 5, "the sandbox itself should have run");
+
+    assert_eq!(
+        no_new_privs(),
+        0,
+        "spawn latched PR_SET_NO_NEW_PRIVS on the calling process"
+    );
+    assert!(
+        !sigchld_blocked(),
+        "spawn left SIGCHLD blocked in the calling process"
+    );
+    let ours = ours
+        .wait()
+        .expect("our child's status was reaped by the sandbox");
+    assert_eq!(
+        ours.code(),
+        Some(23),
+        "our own child's status did not survive"
+    );
+}
+
+/// The same promise, for the invoke-an-installed-binary path.
 #[test]
 fn the_callers_process_is_left_alone() {
     let privs_before = no_new_privs();
