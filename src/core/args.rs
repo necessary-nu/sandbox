@@ -60,13 +60,14 @@ const USAGE_BODY: &[&str] = &[
     "    --unsetenv VAR               Unset an environment variable",
     "    --lock-file DEST             Take a lock on DEST while sandbox is running",
     "    --sync-fd FD                 Keep this fd open while sandbox is running",
-    "    --bind[:OPTS] SRC DEST       Bind mount the host path SRC on DEST. OPTS is a comma-",
+    "    --bind SRC:DEST[:OPTS]       Bind mount the host path SRC on DEST. OPTS is a comma-",
     "                                 separated list of:",
     "                                   ro    mount read-only",
     "                                   dev   allow device access (cannot combine with ro)",
     "                                   try   ignore a non-existent SRC",
     "                                   fd    SRC is an open directory or path fd, not a path",
-    "                                 e.g. --bind:ro,try /etc /etc  or  --bind:fd 3 /data",
+    "                                 e.g. --bind /etc:/etc:ro,try  or  --bind 3:/data:fd",
+    "                                 A path containing ':' cannot be written here.",
     "    --remount-ro DEST            Remount DEST as readonly; does not recursively remount",
     "    --overlay-src SRC            Read files from SRC in the following overlay",
     "    --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and",
@@ -325,6 +326,71 @@ impl OptSpec {
 // file descriptor, or a tolerant one).
 const BIND_MODIFIERS: &[&str] = &["ro", "dev", "try", "fd"];
 
+// A `SRC:DEST[:OPTS]` specification, in the shape docker's -v popularised.
+//
+// The colon separates operands *inside one argument*, which means a path
+// containing a colon cannot be written here. That is a deliberate trade: the
+// syntax is the most widely recognised way to spell a mount, and paths with
+// colons in them are rare enough that requiring the fields to be unambiguous is
+// the better bargain. Most such paths produce the wrong number of fields and
+// are rejected below with a message that says why; a path whose colons happen
+// to land on field boundaries is genuinely ambiguous and would be read wrongly,
+// which is the residual cost.
+struct Spec<'a> {
+    /// The `:`-separated fields, in order.
+    fields: Vec<&'a [u8]>,
+    /// The option this came from, for diagnostics.
+    option: &'static str,
+    /// The shape to quote when the fields do not fit.
+    shape: &'static str,
+}
+
+impl<'a> Spec<'a> {
+    /// Split a value into fields, requiring between `min` and `max` of them.
+    fn split(
+        val: &'a OsStr,
+        option: &'static str,
+        shape: &'static str,
+        min: usize,
+        max: usize,
+    ) -> Result<Spec<'a>> {
+        let fields: Vec<&[u8]> = val.as_bytes().split(|&b| b == b':').collect();
+
+        if fields.len() < min || fields.len() > max {
+            return Err(Error::new(format!(
+                "--{option}: expected {shape}, got {} colon-separated field(s) in {:?}. \
+                 A path containing ':' cannot be written here.",
+                fields.len(),
+                val.to_string_lossy()
+            )));
+        }
+        Ok(Spec {
+            fields,
+            option,
+            shape,
+        })
+    }
+
+    /// A field that must name something, i.e. must not be empty.
+    fn required(&self, i: usize, what: &str) -> Result<&'a OsStr> {
+        let field = self.fields.get(i).copied().unwrap_or_default();
+        if field.is_empty() {
+            return Err(Error::new(format!(
+                "--{}: the {what} is empty; expected {}",
+                self.option, self.shape
+            )));
+        }
+        Ok(OsStr::from_bytes(field))
+    }
+
+    /// The trailing options field, empty when it was not given.
+    fn opts(&self, i: usize) -> Mods<'a> {
+        Mods(OsStr::from_bytes(
+            self.fields.get(i).copied().unwrap_or_default(),
+        ))
+    }
+}
+
 const OPTS: &[OptSpec] = &[
     // Flags (arity 0).
     OptSpec { name: "level-prefix", arity: 0, short_err: "", modifiers: &[] },
@@ -396,9 +462,9 @@ const OPTS: &[OptSpec] = &[
     // Two-value options.
     OptSpec {
         name: "bind",
-        arity: 2,
-        short_err: "--bind takes two arguments",
-        modifiers: BIND_MODIFIERS,
+        arity: 1,
+        short_err: "--bind takes a SRC:DEST[:OPTS] specification",
+        modifiers: &[],
     },
     OptSpec {
         name: "file",
@@ -485,7 +551,8 @@ fn parse_fd_arg(c: &OsStr) -> Result<RawFd> {
 }
 
 // Take over a descriptor named by number on the command line, so that it is
-// closed when the option that consumes it is done with it (--bind:fd, --file,
+// closed when the option that consumes it is done with it (a bind with `fd`,
+// --file,
 // --bind-data, --ro-bind-data, --add-seccomp-fd). The options whose fds have to
 // outlive us -- the ones the sandboxed process inherits across the exec, such
 // as --sync-fd, --info-fd or --block-fd -- keep their bare `RawFd` instead.
@@ -522,13 +589,13 @@ fn take_fd_arg(fd: RawFd) -> Result<OwnedFd> {
 // write instead. Nothing here is accepted -- this is a diagnostic, so that a
 // caller with an existing script is told the answer instead of guessing.
 const RENAMED: &[(&str, &str)] = &[
-    ("ro-bind", "--bind:ro"),
-    ("dev-bind", "--bind:dev"),
-    ("bind-try", "--bind:try"),
-    ("ro-bind-try", "--bind:ro,try"),
-    ("dev-bind-try", "--bind:dev,try"),
-    ("bind-fd", "--bind:fd"),
-    ("ro-bind-fd", "--bind:ro,fd"),
+    ("ro-bind", "--bind SRC:DEST:ro"),
+    ("dev-bind", "--bind SRC:DEST:dev"),
+    ("bind-try", "--bind SRC:DEST:try"),
+    ("ro-bind-try", "--bind SRC:DEST:ro,try"),
+    ("dev-bind-try", "--bind SRC:DEST:dev,try"),
+    ("bind-fd", "--bind FD:DEST:fd"),
+    ("ro-bind-fd", "--bind FD:DEST:ro,fd"),
     ("ro-bind-data", "--bind-data:ro"),
     ("perms", "the perms= modifier, e.g. --tmpfs:perms=0700"),
     ("size", "the size= modifier, e.g. --tmpfs:size=10485760"),
@@ -555,7 +622,7 @@ const RENAMED: &[(&str, &str)] = &[
 fn unknown_option_message(given: &OsStr) -> String {
     let given = given.to_string_lossy();
     let stem = given.trim_start_matches('-');
-    // Compare against the stem, so --bind:nonsense is measured as "bind".
+    // Compare against the stem, so --unshare:nonsense is measured as "unshare".
     let stem = stem.split(':').next().unwrap_or(stem);
 
     // An option that used to exist gets the actual answer rather than a guess:
@@ -604,7 +671,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 //
 // The script completes option names. It cannot complete a `:modifier` suffix,
 // since clap is only told the stem -- the suffixes are lifted out before it
-// sees them -- so `--bind:` completes as far as `--bind` and no further.
+// sees them -- so `--unshare:` completes as far as `--unshare` and no further.
 fn print_completions_and_exit(shell: &OsStr) -> Result<()> {
     use clap_complete::Shell;
 
@@ -891,7 +958,7 @@ fn try_flag_opt(st: &mut State, name: &str) -> bool {
 
 // Options that queue a bind, overlay or link setup op.
 bitflags::bitflags! {
-    // The modifiers on a --bind, as parsed from `--bind:ro,dev,try,fd`.
+    // The options of a bind spec, as parsed from the `ro,dev,try,fd` field.
     //
     // The vocabulary is validated during the pre-pass, so anything reaching
     // here is a name this option defines.
@@ -909,18 +976,27 @@ bitflags::bitflags! {
 }
 
 impl BindMods {
-    fn parse(val: &OsStr) -> BindMods {
-        let mut mods = BindMods::empty();
-        for m in Mods(val).entries() {
-            mods |= match m {
+    /// The options field of a bind spec. Validated here rather than by the
+    /// name-suffix machinery, because these arrive inside a value now and
+    /// nothing has looked at them before this point.
+    fn parse(mods: Mods<'_>, vocab: &[&str], option: &str) -> Result<BindMods> {
+        let mut out = BindMods::empty();
+        for m in mods.entries() {
+            out |= match m {
                 b"ro" => BindMods::RO,
                 b"dev" => BindMods::DEV,
                 b"try" => BindMods::TRY,
                 b"fd" => BindMods::FD,
-                other => unreachable!("unvalidated bind modifier {other:?}"),
+                other => {
+                    return Err(Error::new(format!(
+                        "--{option}: unknown option {:?}; valid options are {}",
+                        String::from_utf8_lossy(other),
+                        vocab.join(", ")
+                    )))
+                }
             };
         }
-        mods
+        Ok(out)
     }
 
     // `dev` and `ro` name different mount types rather than composing, because
@@ -954,21 +1030,23 @@ fn try_mount_opt(
             st.ops[op].dest = Some(path(0));
         }
         "bind" => {
-            // vals[0] is the modifier list; the two paths follow it.
-            let mods = BindMods::parse(&vals[0]);
+            let spec = Spec::split(&vals[0], "bind", "SRC:DEST[:OPTS]", 2, 3)?;
+            let source = spec.required(0, "source")?;
+            let dest = spec.required(1, "destination")?;
+            let mods = BindMods::parse(spec.opts(2), BIND_MODIFIERS, "bind")?;
 
             let op = setup_op_new(st, mods.op_type()?);
             if mods.contains(BindMods::FD) {
-                let src_fd = parse_fd_arg(&vals[1])?;
+                let src_fd = parse_fd_arg(source)?;
                 // The op's source path names the descriptor by number, so the
                 // fd has to stay open until the bind is done; the op owns it
                 // until then.
                 st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
                 st.ops[op].fd = Some(take_fd_arg(src_fd)?);
             } else {
-                st.ops[op].source = Some(path(1));
+                st.ops[op].source = Some(PathBuf::from(source));
             }
-            st.ops[op].dest = Some(path(2));
+            st.ops[op].dest = Some(PathBuf::from(dest));
             if mods.contains(BindMods::TRY) {
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
@@ -1442,8 +1520,8 @@ fn clap_error_to_error(e: &clap::Error) -> Error {
 // clap group the values that follow.
 //
 // The walk has to know each option's arity, because a *value* may look exactly
-// like an option: `--setenv X --bind:ro` sets X to the literal string
-// "--bind:ro", and rewriting it there would corrupt it.
+// like an option: `--setenv X --unshare:try` sets X to the literal string
+// "--unshare:try", and rewriting it there would corrupt it.
 fn split_modifier_suffixes(flat: &[OsString]) -> Result<Vec<OsString>> {
     let mut out: Vec<OsString> = Vec::with_capacity(flat.len());
     let mut i = 0;
@@ -1626,15 +1704,19 @@ mod modifier_tests {
 
     /// A suffix becomes a leading value, and a bare occurrence gets an empty
     /// one, so every occurrence of the option is the same width.
+    ///
+    /// `--unshare` is the example because the name-suffix mechanism is now for
+    /// options whose modifier picks a *variant* rather than describing paths;
+    /// the ones that take a path spec carry their options inside the value.
     #[test]
     fn suffix_becomes_a_leading_value() {
         assert_eq!(
-            strs(&split_modifier_suffixes(&toks(&["--bind:ro,try", "/a", "/b"])).unwrap()),
-            ["--bind", "ro,try", "/a", "/b"]
+            strs(&split_modifier_suffixes(&toks(&["--unshare:try", "user"])).unwrap()),
+            ["--unshare", "try", "user"]
         );
         assert_eq!(
-            strs(&split_modifier_suffixes(&toks(&["--bind", "/a", "/b"])).unwrap()),
-            ["--bind", "", "/a", "/b"]
+            strs(&split_modifier_suffixes(&toks(&["--unshare", "user"])).unwrap()),
+            ["--unshare", "", "user"]
         );
     }
 
@@ -1649,20 +1731,20 @@ mod modifier_tests {
                 &split_modifier_suffixes(&toks(&[
                     "--setenv",
                     "X",
-                    "--bind:ro",
-                    "--bind",
-                    "/a",
-                    "/b"
+                    "--unshare:try",
+                    "--unshare",
+                    "user"
                 ]))
                 .unwrap()
             ),
-            ["--setenv", "X", "--bind:ro", "--bind", "", "/a", "/b"]
+            ["--setenv", "X", "--unshare:try", "--unshare", "", "user"]
         );
 
-        // A path that is literally an option name, as a bind source.
+        // A bind spec is one value, so nothing inside it is touched however it
+        // is spelt -- including a source that looks like an option.
         assert_eq!(
-            strs(&split_modifier_suffixes(&toks(&["--bind:ro", "--bind:dev", "/b"])).unwrap()),
-            ["--bind", "ro", "--bind:dev", "/b"]
+            strs(&split_modifier_suffixes(&toks(&["--bind", "--unshare:try:/b"])).unwrap()),
+            ["--bind", "--unshare:try:/b"]
         );
     }
 
@@ -1673,23 +1755,27 @@ mod modifier_tests {
         assert_eq!(
             strs(
                 &split_modifier_suffixes(&toks(&[
-                    "--bind:ro",
-                    "/a",
-                    "/b",
+                    "--unshare:try",
+                    "user",
                     "--",
                     "prog",
-                    "--bind:dev"
+                    "--unshare:try"
                 ]))
                 .unwrap()
             ),
-            ["--bind", "ro", "/a", "/b", "--", "prog", "--bind:dev"]
+            ["--unshare", "try", "user", "--", "prog", "--unshare:try"]
         );
         assert_eq!(
             strs(
-                &split_modifier_suffixes(&toks(&["--bind:ro", "/a", "/b", "prog", "--bind:dev"]))
-                    .unwrap()
+                &split_modifier_suffixes(&toks(&[
+                    "--unshare:try",
+                    "user",
+                    "prog",
+                    "--unshare:try"
+                ]))
+                .unwrap()
             ),
-            ["--bind", "ro", "/a", "/b", "prog", "--bind:dev"]
+            ["--unshare", "try", "user", "prog", "--unshare:try"]
         );
     }
 
@@ -1697,7 +1783,7 @@ mod modifier_tests {
     /// options had no spelling for.
     #[test]
     fn every_combination_parses() {
-        let m = |s: &str| BindMods::parse(OsStr::new(s));
+        let m = |s: &str| BindMods::parse(Mods(OsStr::new(s)), BIND_MODIFIERS, "bind").unwrap();
 
         assert_eq!(m(""), BindMods::empty());
         assert_eq!(m("ro"), BindMods::RO);

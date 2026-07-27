@@ -30,8 +30,8 @@ mod spawn;
 mod spec;
 
 pub use spawn::Sandbox;
+use spec::Op;
 pub use spec::{Bind, BindOpts, Namespaces, Overlay, Tmpfs};
-use spec::{Op, Source};
 
 /// A sandbox, described.
 ///
@@ -596,12 +596,8 @@ impl Config {
         for op in &self.ops {
             match op {
                 Op::Bind(bind) => {
-                    out.push(OsString::from(format!("--bind{}", bind.suffix())));
-                    match &bind.source {
-                        Source::Path(p) => out.push(p.clone().into_os_string()),
-                        Source::Fd(fd) => out.push(OsString::from(fd.to_string())),
-                    }
-                    out.push(bind.dest.clone().into_os_string());
+                    out.push(OsString::from("--bind"));
+                    out.push(bind.to_spec());
                 }
                 Op::RemountRo(dest) => push_val(out, "--remount-ro", dest),
                 Op::Tmpfs(tmpfs) => {
@@ -733,24 +729,26 @@ mod tests {
         assert_eq!(args(&Config::new()), ["--"]);
     }
 
+    /// A bind is one `SRC:DEST[:OPTS]` argument, in the shape docker's -v
+    /// popularised.
     #[test]
-    fn bind_modifiers_become_a_suffix() {
+    fn a_bind_is_one_spec() {
         assert_eq!(
             args(&Config::new().bind_rw("/a", "/b")),
-            ["--bind", "/a", "/b", "--"]
+            ["--bind", "/a:/b", "--"]
         );
         assert_eq!(
             args(&Config::new().bind_ro("/a", "/b")),
-            ["--bind:ro", "/a", "/b", "--"]
+            ["--bind", "/a:/b:ro", "--"]
         );
         assert_eq!(
             args(&Config::new().bind(Bind::path("/a", "/b").devices().tolerate_missing())),
-            ["--bind:dev,try", "/a", "/b", "--"]
+            ["--bind", "/a:/b:dev,try", "--"]
         );
-        // A descriptor source adds `fd` and emits the number in place of a path.
+        // A descriptor source adds `fd` and takes the number in place of a path.
         assert_eq!(
             args(&Config::new().bind(Bind::fd(3, "/data").read_only())),
-            ["--bind:ro,fd", "3", "/data", "--"]
+            ["--bind", "3:/data:ro,fd", "--"]
         );
     }
 
@@ -823,11 +821,11 @@ mod tests {
     fn filesystem_operations_keep_their_order() {
         assert_eq!(
             args(&Config::new().bind_ro("/a", "/x").tmpfs(Tmpfs::new("/x"))),
-            ["--bind:ro", "/a", "/x", "--tmpfs", "/x", "--"]
+            ["--bind", "/a:/x:ro", "--tmpfs", "/x", "--"]
         );
         assert_eq!(
             args(&Config::new().tmpfs(Tmpfs::new("/x")).bind_ro("/a", "/x")),
-            ["--tmpfs", "/x", "--bind:ro", "/a", "/x", "--"]
+            ["--tmpfs", "/x", "--bind", "/a:/x:ro", "--"]
         );
     }
 
@@ -863,15 +861,7 @@ mod tests {
             .command(["/bin/sh", "-c", "echo hi"]);
         assert_eq!(
             args(&cfg),
-            [
-                "--bind:ro",
-                "/usr",
-                "/usr",
-                "--",
-                "/bin/sh",
-                "-c",
-                "echo hi"
-            ]
+            ["--bind", "/usr:/usr:ro", "--", "/bin/sh", "-c", "echo hi"]
         );
     }
 
@@ -892,8 +882,9 @@ mod tests {
         let odd = PathBuf::from(OsString::from_vec(b"/inv\xffalid".to_vec()));
         let cfg = Config::new().bind_ro(&odd, &odd);
         let out = cfg.to_args();
-        assert_eq!(out[1].as_bytes(), b"/inv\xffalid");
-        assert_eq!(out[2].as_bytes(), b"/inv\xffalid");
+        // The spec is bytes joined on a byte, so both odd paths survive inside
+        // the one argument.
+        assert_eq!(out[1].as_bytes(), b"/inv\xffalid:/inv\xffalid:ro");
     }
 
     #[test]

@@ -159,7 +159,7 @@ fn setup_op_bind(
     // Taken out of the op here, so that it is closed by dropping it at the end
     // of this block -- where the C code closed it -- and cleared either way.
     if let Some(op_fd) = st.ops[i].fd.take() {
-        // Detect a TOCTOU race for --bind:fd via fstat/lstat compare.
+        // Detect a TOCTOU race for a descriptor-sourced bind via fstat/lstat compare.
         let fd_st = fstat(op_fd.as_fd())
             .unwrap_or_else(|e| die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()), e));
         let mount_st = lstat(dest).unwrap_or_else(|e| {

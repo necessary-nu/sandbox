@@ -9,6 +9,7 @@
 
 use std::ffi::OsString;
 use std::os::fd::RawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 bitflags::bitflags! {
@@ -135,8 +136,11 @@ impl Bind {
         self
     }
 
-    /// The `:modifier` suffix this bind needs, if any.
-    pub(super) fn suffix(&self) -> String {
+    /// The `SRC:DEST[:OPTS]` specification this bind spells.
+    ///
+    /// Assembled as bytes rather than through `format!`, because both paths may
+    /// be any sequence of bytes but NUL and neither is required to be UTF-8.
+    pub(super) fn to_spec(&self) -> OsString {
         let mut parts: Vec<&str> = Vec::new();
         if self.opts.contains(BindOpts::READ_ONLY) {
             parts.push("ro");
@@ -150,11 +154,18 @@ impl Bind {
         if matches!(self.source, Source::Fd(_)) {
             parts.push("fd");
         }
-        if parts.is_empty() {
-            String::new()
-        } else {
-            format!(":{}", parts.join(","))
+
+        let mut spec: Vec<u8> = match &self.source {
+            Source::Path(p) => p.as_os_str().as_bytes().to_vec(),
+            Source::Fd(fd) => fd.to_string().into_bytes(),
+        };
+        spec.push(b':');
+        spec.extend_from_slice(self.dest.as_os_str().as_bytes());
+        if !parts.is_empty() {
+            spec.push(b':');
+            spec.extend_from_slice(parts.join(",").as_bytes());
         }
+        OsString::from_vec(spec)
     }
 }
 

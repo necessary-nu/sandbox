@@ -59,7 +59,8 @@ Print a shell completion script for SHELL on standard output and exit. SHELL
 is one of `bash`, `zsh`, `fish`, `elvish` or `powershell`.
 
 The script completes option names. It does not complete a `:modifier` suffix,
-so `--bind` completes but `--bind:ro` must be typed out.
+so `--unshare` completes but `--unshare:try` must be typed out. The
+fields of a value, such as a `--bind` specification, are not completed either.
 
 **`--args FD`**
 
@@ -260,11 +261,12 @@ option. A modifier belongs to the single occurrence it is written on, so
 `--tmpfs /a --tmpfs:perms=0700 /b` mounts `/a` with the default mode and `/b`
 with 0700, whatever order they appear in.
 
-**`--bind[:OPTS] SRC DEST`**
+**`--bind SRC:DEST[:OPTS]`**
 
-Bind mount the host path SRC on DEST.
+Bind mount the host path SRC on DEST, given as one colon-separated
+specification in the shape docker's `-v` popularised.
 
-OPTS is a comma-separated list of modifiers, in any order. They may be freely
+OPTS is a comma-separated list of options, in any order. They may be freely
 combined, with the one exception noted below:
 
 `ro`
@@ -283,18 +285,20 @@ combined, with the one exception noted below:
   given as a number, rather than a path. The descriptor is taken over by this
   option and closed once the bind mount has been set up.
 
-The modifiers ride on the option name rather than on a value, so no path is
-ever inspected for separators. Any byte but NUL is legal in a Linux path,
-including `:` and `,`, and paths passed to `--bind` need no quoting or escaping
-of any kind.
-
 Examples:
 
-    --bind /home /home                  writable
-    --bind:ro /usr /usr                 read-only
-    --bind:dev /dev /dev                device nodes usable
-    --bind:ro,try /etc/hosts /etc/hosts read-only, skipped if absent
-    --bind:fd 3 /data                   from a descriptor
+    --bind /home:/home                   writable
+    --bind /usr:/usr:ro                  read-only
+    --bind /dev:/dev:dev                 device nodes usable
+    --bind /etc/hosts:/etc/hosts:ro,try  read-only, skipped if absent
+    --bind 3:/data:fd                    from a descriptor
+
+**A path containing `:` cannot be written here.** The colon separates the
+fields of the specification, so there is no way to tell such a path from a
+field boundary. Most of the time the wrong number of fields results and the
+option is rejected with a message saying so; a path whose colons happen to fall
+on boundaries would be read wrongly instead. This is the same trade docker
+makes, and the syntax is worth it.
 
 **`--remount-ro DEST`**
 

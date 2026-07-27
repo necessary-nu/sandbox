@@ -28,12 +28,10 @@ fn base() -> Vec<&'static str> {
     vec![
         "--unshare",
         "user",
-        "--bind:ro",
-        "/usr",
-        "/usr",
-        "--bind:ro",
-        "/etc",
-        "/etc",
+        "--bind",
+        "/usr:/usr:ro",
+        "--bind",
+        "/etc:/etc:ro",
         "--symlink",
         "usr/bin",
         "/bin",
@@ -92,7 +90,7 @@ fn run_stdin(extra: &[&str], data: &[u8]) -> Output {
 }
 
 /// Run sandbox (base + extra) with `dir` open as a directory descriptor on the
-/// given `fd` number inside the child. `--bind:fd` binds a directory, so it
+/// given `fd` number inside the child. A `fd` bind takes a directory, so it
 /// needs a directory fd rather than the file one `run_with_fd` provides.
 fn run_with_dir_fd(extra: &[&str], fd: i32, dir: &str) -> Output {
     let d = std::fs::File::open(dir).unwrap();
@@ -197,12 +195,12 @@ fn ro_bind_runs_command() {
 // command, and option-looking argv0s are defanged.
 #[test]
 fn double_dash_defangs_options() {
-    // `--bind:dev` after `--` must be treated as a (nonexistent) command name,
+    // `--bind` after `--` must be treated as a (nonexistent) command name,
     // not an option, so exec fails rather than mounting anything.
-    let out = run(&["--", "--bind:dev", "/dev", "/dev"]);
+    let out = run(&["--", "--bind", "/dev:/dev:dev"]);
     assert!(
         !out.status.success(),
-        "`--bind:dev` after -- should not have been interpreted as an option"
+        "`--bind` after -- should not have been interpreted as an option"
     );
     // And a normal command after -- runs fine.
     let out = run(&["--", &tool("echo"), "hi"]);
@@ -264,8 +262,7 @@ fn bind_writable() {
     let mount = format!("{}", dir.display());
     let out = run(&[
         "--bind",
-        &mount,
-        "/w",
+        &format!("{mount}:/w"),
         &tool("sh"),
         "-c",
         "cat /w/hostfile && echo written > /w/newfile && cat /w/newfile",
@@ -284,7 +281,7 @@ fn bind_writable() {
 // fails with a `sandbox:`-prefixed "Can't find source path" diagnostic.
 #[test]
 fn bind_nonexistent_source_errors() {
-    let out = run(&["--bind", "/source-enoent", "/dest", "true"]);
+    let out = run(&["--bind", "/source-enoent:/dest", "true"]);
     assert!(!out.status.success());
     let e = stderr(&out);
     assert!(
@@ -295,13 +292,12 @@ fn bind_nonexistent_source_errors() {
     );
 }
 
-// --bind:dev can bind real device nodes into the sandbox.
+// The `dev` option can bind real device nodes into the sandbox.
 #[test]
 fn dev_bind_devices() {
     let out = run(&[
-        "--bind:dev",
-        "/dev",
-        "/dev",
+        "--bind",
+        "/dev:/dev:dev",
         &tool("sh"),
         "-c",
         "test -c /dev/null && test -c /dev/urandom && echo devok",
@@ -390,7 +386,7 @@ fn perms_dir_mode() {
 }
 
 // Ported from test-run.sh read-only enforcement (the /etc/shadow cases): a
-// path mounted with `--bind:ro` cannot be written to from inside.
+// path mounted read-only cannot be written to from inside.
 #[test]
 fn ro_bind_is_read_only() {
     // /etc is bound read-only by base(); attempting to create a file fails.
@@ -401,7 +397,7 @@ fn ro_bind_is_read_only() {
     ]);
     assert!(
         !out.status.success(),
-        "write to --bind:ro path unexpectedly succeeded"
+        "write to a read-only bind unexpectedly succeeded"
     );
     assert!(
         stderr(&out).contains("Read-only file system"),
@@ -839,7 +835,7 @@ fn quiet_accumulates() {
     assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
 
     // An error still shows at one step down.
-    let out = run(&["-q", "--bind", "/nonexistent", "/x", "true"]);
+    let out = run(&["-q", "--bind", "/nonexistent:/x", "true"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("Can't find source path"),
@@ -849,7 +845,7 @@ fn quiet_accumulates() {
 
     // Two steps silences it -- but the exit status still reports the failure,
     // which is the part that must not be quietable.
-    let out = run(&["-q", "-q", "--bind", "/nonexistent", "/x", "true"]);
+    let out = run(&["-q", "-q", "--bind", "/nonexistent:/x", "true"]);
     assert!(!out.status.success(), "quiet must not mask the exit status");
     assert!(
         stderr(&out).is_empty(),
@@ -859,7 +855,7 @@ fn quiet_accumulates() {
 
     // The long form is the same option, and a third step does not wrap around.
     let out = run(&[
-        "--quiet", "--quiet", "--quiet", "--bind", "/nope", "/x", "true",
+        "--quiet", "--quiet", "--quiet", "--bind", "/nope:/x", "true",
     ]);
     assert!(!out.status.success());
     assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
@@ -872,9 +868,8 @@ fn bind_modifiers_reach_every_combination() {
     // dev + fd: device access through a descriptor.
     let out = run_with_dir_fd(
         &[
-            "--bind:dev,fd",
-            "3",
-            "/d",
+            "--bind",
+            "3:/d:dev,fd",
             "/bin/sh",
             "-c",
             "head -c1 /d/zero && echo DEV-FD-OK",
@@ -893,11 +888,11 @@ fn bind_modifiers_reach_every_combination() {
 // `try` tolerates a missing source; without it the same bind is fatal.
 #[test]
 fn bind_try_tolerates_a_missing_source() {
-    let out = run(&["--bind:try", "/nonexistent", "/x", "/bin/echo", "TRY-OK"]);
+    let out = run(&["--bind", "/nonexistent:/x:try", "/bin/echo", "TRY-OK"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(stdout(&out).contains("TRY-OK"));
 
-    let out = run(&["--bind", "/nonexistent", "/x", "/bin/true"]);
+    let out = run(&["--bind", "/nonexistent:/x", "/bin/true"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("Can't find source path /nonexistent"),
@@ -910,7 +905,7 @@ fn bind_try_tolerates_a_missing_source() {
 // both is refused rather than silently resolved one way.
 #[test]
 fn bind_ro_and_dev_are_refused_together() {
-    let out = run(&["--bind:ro,dev", "/tmp", "/w", "/bin/true"]);
+    let out = run(&["--bind", "/tmp:/w:ro,dev", "/bin/true"]);
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("ro and dev cannot be combined"),
@@ -922,11 +917,28 @@ fn bind_ro_and_dev_are_refused_together() {
 // An unknown modifier names itself and lists the valid ones.
 #[test]
 fn unknown_bind_modifier_is_reported() {
-    let out = run(&["--bind:rw", "/tmp", "/w", "/bin/true"]);
+    let out = run(&["--bind", "/tmp:/w:rw", "/bin/true"]);
     assert!(!out.status.success());
     let e = stderr(&out);
-    assert!(e.contains("unknown modifier"), "stderr: {e}");
+    assert!(e.contains("unknown option"), "stderr: {e}");
     assert!(e.contains("ro, dev, try, fd"), "stderr: {e}");
+
+    // A spec with too many fields says so, and says why -- which is the error a
+    // path containing ':' produces.
+    let out = run(&["--bind", "/a:/b:/c:ro", "/bin/true"]);
+    assert!(!out.status.success());
+    let e = stderr(&out);
+    assert!(e.contains("expected SRC:DEST[:OPTS]"), "stderr: {e}");
+    assert!(e.contains("A path containing ':'"), "stderr: {e}");
+
+    // So does one with too few.
+    let out = run(&["--bind", "/a", "/bin/true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("expected SRC:DEST[:OPTS]"),
+        "stderr: {}",
+        stderr(&out)
+    );
 
     // An option that takes no modifiers says so rather than silently ignoring.
     let out = run(&["--chdir:ro", "/", "/bin/true"]);
@@ -945,8 +957,8 @@ fn unknown_bind_modifier_is_reported() {
 // reporting anything.
 #[test]
 fn a_closed_fd_is_reported_not_fatal() {
-    for opts in ["--bind:fd", "--bind:fd,try"] {
-        let out = run(&[opts, "99", "/d", "/bin/true"]);
+    for opts in ["fd", "fd,try"] {
+        let out = run(&["--bind", &format!("99:/d:{opts}"), "/bin/true"]);
         assert!(!out.status.success(), "{opts} should fail");
         let e = stderr(&out);
         assert!(e.contains("Invalid fd: 99"), "{opts} stderr: {e}");
@@ -999,7 +1011,7 @@ fn unshare_try_is_refused_where_it_means_nothing() {
 #[test]
 fn removed_options_name_their_replacement() {
     for (old, hint) in [
-        ("--ro-bind", "--bind:ro"),
+        ("--ro-bind", "--bind SRC:DEST:ro"),
         ("--unshare-net", "--unshare net"),
         ("--share-net", "--unshare all,^net"),
         ("--perms", "perms="),
@@ -1195,12 +1207,16 @@ fn non_utf8_arguments_survive_end_to_end() {
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("f"), b"survived\n").unwrap();
 
+    // Non-UTF-8 in both the source and the destination of one bind spec. The
+    // spec is assembled as bytes, because that is what it is: the fields are
+    // split on a byte, not on a character.
+    let mut spec = src.clone().into_os_string().into_vec();
+    spec.extend_from_slice(b":/mnt/de\xffst:ro");
+
     let mut cmd = Command::new(sandbox_bin());
     cmd.args(base())
-        // Non-UTF-8 in both the source and the destination of a bind.
-        .arg("--bind:ro")
-        .arg(&src)
-        .arg(odd(b"/mnt/de\xffst"))
+        .arg("--bind")
+        .arg(OsString::from_vec(spec))
         // ...in an environment value.
         .arg("--setenv")
         .arg("V")

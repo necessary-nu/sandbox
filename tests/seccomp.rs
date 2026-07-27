@@ -182,7 +182,7 @@ fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], syscall: &str) -> i32 {
         .collect();
 
     let mut cmd = Command::new(sandbox);
-    cmd.arg("--bind:ro").arg("/").arg("/");
+    cmd.arg("--bind").arg("/:/:ro");
 
     // --seccomp is repeatable; each occurrence loads one more program.
     for p in &pipes {
@@ -218,7 +218,7 @@ const ECONNREFUSED_I: i32 = libc::ECONNREFUSED;
 /// the environment supports running sandbox.
 fn sandbox_usable() -> bool {
     Command::new(env!("CARGO_BIN_EXE_sandbox"))
-        .args(["--bind:ro", "/", "/", "true"])
+        .args(["--bind", "/:/:ro", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -239,7 +239,7 @@ fn no_seccomp_baseline() {
 
     let code = |syscall: &str| -> i32 {
         Command::new(sandbox)
-            .args(["--bind:ro", "/", "/", try_syscall, syscall])
+            .args(["--bind", "/:/:ro", try_syscall, syscall])
             .stdin(std::process::Stdio::null())
             .status()
             .expect("spawn sandbox")
@@ -331,7 +331,7 @@ fn seccomp_invalid_args() {
 
     // Negative fd.
     let out = Command::new(sandbox)
-        .args(["--bind:ro", "/", "/", "--seccomp", "-1", "true"])
+        .args(["--bind", "/:/:ro", "--seccomp", "-1", "true"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
@@ -344,7 +344,7 @@ fn seccomp_invalid_args() {
 
     // Non-numeric fd.
     let out = Command::new(sandbox)
-        .args(["--bind:ro", "/", "/", "--seccomp", "0a", "true"])
+        .args(["--bind", "/:/:ro", "--seccomp", "0a", "true"])
         .stdin(std::process::Stdio::null())
         .output()
         .expect("spawn sandbox");
@@ -363,9 +363,8 @@ fn seccomp_invalid_args() {
     let p_two = SeccompPipe::new(&program_bytes(&empty));
     let out = Command::new(sandbox)
         .args([
-            "--bind:ro",
-            "/",
-            "/",
+            "--bind",
+            "/:/:ro",
             "--seccomp",
             &p_one.read_fd.to_string(),
             "--seccomp",

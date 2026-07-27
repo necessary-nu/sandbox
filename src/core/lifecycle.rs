@@ -227,7 +227,7 @@ unsafe fn monitor_child(
     }
     assert!(j < dont_close.len());
     // The walk closes descriptors *by number*, including ones `State` still
-    // owns here (the /proc handle, any --bind:fd / --file fds). Hand their
+    // owns here (the /proc handle, any bind-from-fd / --file fds). Hand their
     // numbers over to it first, so that dropping `State` later cannot close
     // them a second time.
     let proc_fd = st.release_owned_fds();

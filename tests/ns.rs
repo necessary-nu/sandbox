@@ -67,7 +67,7 @@ impl Holder {
         let info_w_raw = info_w.as_raw_fd();
 
         let mut cmd = Command::new(SANDBOX);
-        cmd.args(["--bind", "/", "/", "--status-fd", "42"])
+        cmd.args(["--bind", "/:/", "--status-fd", "42"])
             .args(extra_args)
             .args(["cat"])
             // The sandbox's stdin is the read end of the release pipe; `cat`
@@ -185,7 +185,7 @@ fn read_child_pid(info_r: OwnedFd) -> String {
 /// readlink output (the joined namespace identity).
 fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &str) -> String {
     // Assign the ns fds to fixed numbers 11, 12, ... and build the args.
-    let mut args: Vec<String> = vec!["--bind".into(), "/".into(), "/".into()];
+    let mut args: Vec<String> = vec!["--bind".into(), "/:/".into()];
     for e in extra_args {
         args.push((*e).into());
     }
@@ -233,8 +233,7 @@ fn fresh_user_namespace() {
     let out = Command::new(SANDBOX)
         .args([
             "--bind",
-            "/",
-            "/",
+            "/:/",
             "--unshare",
             "user",
             "--uid",
@@ -276,8 +275,7 @@ fn fresh_user_namespace_custom_ids() {
     let out = Command::new(SANDBOX)
         .args([
             "--bind",
-            "/",
-            "/",
+            "/:/",
             "--unshare",
             "user",
             "--uid",
@@ -307,8 +305,7 @@ fn fresh_pid_namespace() {
     let out = Command::new(SANDBOX)
         .args([
             "--bind",
-            "/",
-            "/",
+            "/:/",
             "--proc",
             "/proc",
             "--unshare",
