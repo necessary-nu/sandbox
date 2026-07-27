@@ -1006,26 +1006,25 @@ fn unshare_try_is_refused_where_it_means_nothing() {
     );
 }
 
-// An option removed by the command-line reorganisation names its replacement,
-// so a script written against the old spelling gets the answer.
+// An option that no longer exists is rejected, with no attempt to say what
+// replaced it. There is nothing to migrate from: the tool is pre-release, the
+// command line has been reorganised more than once, and a table of former
+// spellings is a maintenance tax paid on behalf of scripts that do not exist.
 #[test]
-fn removed_options_name_their_replacement() {
-    for (old, hint) in [
-        ("--ro-bind", "--bind SRC:DEST:ro"),
-        ("--unshare-net", "--unshare net"),
-        ("--share-net", "--unshare all,^net"),
-        ("--perms", "perms="),
-        ("--size", "size="),
-        ("--info-fd", "--status-fd"),
-        ("--json-status-fd", "--status-fd"),
-        ("--add-seccomp-fd", "--seccomp"),
-        ("--userns2", "--userns:after-setup"),
+fn removed_options_are_simply_unknown() {
+    for old in [
+        "--ro-bind",
+        "--unshare-net",
+        "--share-net",
+        "--perms",
+        "--info-fd",
+        "--userns2",
     ] {
         let out = run(&[old, "x", "/bin/true"]);
         assert!(!out.status.success(), "{old} should be rejected");
         let e = stderr(&out);
+        assert!(e.contains("Unknown option"), "{old}: stderr: {e}");
         assert!(e.contains(old), "{old}: stderr: {e}");
-        assert!(e.contains(hint), "{old} should suggest {hint}: {e}");
     }
 }
 

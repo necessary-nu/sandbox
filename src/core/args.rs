@@ -584,36 +584,6 @@ fn take_fd_arg(fd: RawFd) -> Result<OwnedFd> {
 // are honoured here (in order), unknown options and too-few-values are rejected
 // here with the C parser's exact diagnostics, and the command boundary (`--` or
 // the first bare word) is where the remaining tokens are copied verbatim.
-//
-// Options that existed before the command line was reorganised, and what to
-// write instead. Nothing here is accepted -- this is a diagnostic, so that a
-// caller with an existing script is told the answer instead of guessing.
-const RENAMED: &[(&str, &str)] = &[
-    ("ro-bind", "--bind SRC:DEST:ro"),
-    ("dev-bind", "--bind SRC:DEST:dev"),
-    ("bind-try", "--bind SRC:DEST:try"),
-    ("ro-bind-try", "--bind SRC:DEST:ro,try"),
-    ("dev-bind-try", "--bind SRC:DEST:dev,try"),
-    ("bind-fd", "--bind FD:DEST:fd"),
-    ("ro-bind-fd", "--bind FD:DEST:ro,fd"),
-    ("ro-bind-data", "--bind-data:ro"),
-    ("perms", "the perms= modifier, e.g. --tmpfs:perms=0700"),
-    ("size", "the size= modifier, e.g. --tmpfs:size=10485760"),
-    ("unshare-all", "--unshare all"),
-    ("unshare-user", "--unshare user"),
-    ("unshare-user-try", "--unshare:try user"),
-    ("unshare-ipc", "--unshare ipc"),
-    ("unshare-pid", "--unshare pid"),
-    ("unshare-net", "--unshare net"),
-    ("unshare-uts", "--unshare uts"),
-    ("unshare-cgroup", "--unshare cgroup"),
-    ("unshare-cgroup-try", "--unshare:try cgroup"),
-    ("share-net", "--unshare all,^net"),
-    ("add-seccomp-fd", "--seccomp (now repeatable)"),
-    ("info-fd", "--status-fd"),
-    ("json-status-fd", "--status-fd"),
-    ("userns2", "--userns:after-setup"),
-];
 
 // "Unknown option --foo", plus the closest real option name when there is an
 // obviously intended one. A typo in a sandbox's arguments is worth catching
@@ -624,14 +594,6 @@ fn unknown_option_message(given: &OsStr) -> String {
     let stem = given.trim_start_matches('-');
     // Compare against the stem, so --unshare:nonsense is measured as "unshare".
     let stem = stem.split(':').next().unwrap_or(stem);
-
-    // An option that used to exist gets the actual answer rather than a guess:
-    // these are the spellings a script written against the old command line
-    // will use, and edit distance is a poor guide for them (--unshare-net is
-    // four edits from --unshare, which reads as unrelated).
-    if let Some((_, replacement)) = RENAMED.iter().find(|(old, _)| *old == stem) {
-        return format!("Unknown option {given}; use {replacement} instead");
-    }
 
     let best = OPTS
         .iter()
