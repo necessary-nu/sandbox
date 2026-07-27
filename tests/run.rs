@@ -1373,6 +1373,121 @@ fn foreign_children_do_not_corrupt_the_exit_status() {
     );
 }
 
+// --overlay speaks overlayfs's own option syntax, so what it does should match
+// what someone who knows `mount -t overlay` expects. Nothing covered overlays
+// at all before this.
+#[test]
+fn overlay_layers_stack_in_the_kernels_order() {
+    let dir = scratch_dir("overlay");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("only-a"), b"a\n").unwrap();
+    std::fs::write(b.join("only-b"), b"b\n").unwrap();
+    // Present in both: whichever layer is listed first should win.
+    std::fs::write(a.join("shared"), b"from-a\n").unwrap();
+    std::fs::write(b.join("shared"), b"from-b\n").unwrap();
+
+    let lowers = |first: &std::path::Path, second: &std::path::Path| {
+        format!("lowerdir={}:{}", first.display(), second.display())
+    };
+
+    // Both layers are visible.
+    let out = run(&[
+        "--overlay",
+        &lowers(&a, &b),
+        "/m",
+        &tool("sh"),
+        "-c",
+        "cat /m/only-a /m/only-b",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "a\nb\n");
+
+    // First listed is topmost, as it is for the kernel's own lowerdir.
+    let out = run(&[
+        "--overlay",
+        &lowers(&a, &b),
+        "/m",
+        &tool("cat"),
+        "/m/shared",
+    ]);
+    assert_eq!(stdout(&out).trim(), "from-a");
+    let out = run(&[
+        "--overlay",
+        &lowers(&b, &a),
+        "/m",
+        &tool("cat"),
+        "/m/shared",
+    ]);
+    assert_eq!(stdout(&out).trim(), "from-b");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Without upperdir= or tmpdir= there is no writable layer, which is what
+// read-only means to the kernel too; tmpdir= makes one that is discarded.
+#[test]
+fn overlay_writability_follows_the_upper_layer() {
+    let dir = scratch_dir("overlay-w");
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+
+    let two = format!("lowerdir={}:{}", a.display(), b.display());
+    let out = run(&[
+        "--overlay",
+        &two,
+        "/m",
+        &tool("sh"),
+        "-c",
+        "touch /m/x 2>/dev/null && echo WRITABLE || echo RO-OK",
+    ]);
+    assert_eq!(stdout(&out).trim(), "RO-OK");
+
+    // tmpdir= takes writes and throws them away, so a single layer is enough.
+    let one = format!("lowerdir={},tmpdir=", a.display());
+    let out = run(&[
+        "--overlay",
+        &one,
+        "/m",
+        &tool("sh"),
+        "-c",
+        "echo written > /m/x && cat /m/x",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "written");
+    assert!(
+        !a.join("x").exists(),
+        "a throwaway overlay wrote through to the host"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Each refusal names what is wrong, rather than failing at mount time.
+#[test]
+fn overlay_options_are_validated() {
+    for (opts, wanted) in [
+        ("upperdir=/u,workdir=/w", "lowerdir= is required"),
+        ("lowerdir=/a", "at least two lowerdir layers"),
+        ("lowerdir=/a,upperdir=/u", "upperdir= needs workdir="),
+        (
+            "lowerdir=/a,tmpdir=,upperdir=/u,workdir=/w",
+            "cannot be combined",
+        ),
+        ("lowerdir=/a,mode=0700", "unknown option"),
+    ] {
+        let out = run(&["--overlay", opts, "/m", "/bin/true"]);
+        assert!(!out.status.success(), "{opts} should be refused");
+        assert!(
+            stderr(&out).contains(wanted),
+            "{opts}: wanted {wanted:?}, got {}",
+            stderr(&out)
+        );
+    }
+}
+
 // Ported from test-run.sh "Accepts --not-a-security-boundary".
 #[test]
 fn accepts_not_a_security_boundary() {

@@ -8,7 +8,7 @@ use utils::{load_file_data, warn};
 
 use std::ffi::{c_ulong, OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::process;
 
@@ -69,11 +69,16 @@ const USAGE_BODY: &[&str] = &[
     "                                 e.g. --bind /etc:/etc:ro,try  or  --bind 3:/data:fd",
     "                                 A path containing ':' cannot be written here.",
     "    --remount-ro DEST            Remount DEST as readonly; does not recursively remount",
-    "    --overlay-src SRC            Read files from SRC in the following overlay",
-    "    --overlay RWSRC WORKDIR DEST Mount overlayfs on DEST, with RWSRC as the host path for writes and",
-    "                                 WORKDIR an empty directory on the same filesystem as RWSRC",
-    "    --tmp-overlay DEST           Mount overlayfs on DEST, with writes going to an invisible tmpfs",
-    "    --ro-overlay DEST            Mount overlayfs read-only on DEST",
+    "    --overlay OPTIONS DEST       Mount an overlayfs on DEST, as `mount -t overlay -o`",
+    "                                 takes it. OPTIONS is a comma-separated list of:",
+    "                                   lowerdir=A:B    the read-only layers, first is topmost",
+    "                                   upperdir=DIR    where writes go (needs workdir=)",
+    "                                   workdir=DIR     empty scratch dir, same filesystem",
+    "                                   tmpdir=         writes go to a dir the sandbox makes",
+    "                                                   itself, and are discarded on exit",
+    "                                 With no upperdir= or tmpdir= the mount is read-only,",
+    "                                 which the kernel requires two lowerdir layers for.",
+    "                                 e.g. --overlay lowerdir=/a:/b /merged",
     "    --exec-label LABEL           Exec label for the sandbox (requires SELinux)",
     "    --file-label LABEL           File label for temporary sandbox content (requires SELinux)",
     "    --proc DEST                  Mount new procfs on DEST",
@@ -128,18 +133,6 @@ pub(super) fn print_version_and_exit() -> ! {
 
 fn warn_only_last_option(name: &str) {
     warn(&format!("Only the last {name} option will take effect"));
-}
-
-fn make_setup_overlay_src_ops(st: &mut State, pending: &mut Vec<PathBuf>) {
-    // OverlaySrc ops hold data for OverlayMount/TmpOverlayMount/RoOverlayMount
-    // ops. The C code read the preceding --overlay-src values by walking argv
-    // backwards (nearest first); here they were pushed to `pending` in the order
-    // they appeared, so popping reproduces that nearest-first (reverse) order.
-    while let Some(src) = pending.pop() {
-        let op = setup_op_new(st, OverlaySrc);
-        st.ops[op].source = Some(src);
-    }
-    st.next_overlay_src_count = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -400,72 +393,217 @@ impl<'a> Spec<'a> {
 
 const OPTS: &[OptSpec] = &[
     // Flags (arity 0).
-    OptSpec { name: "level-prefix", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "verbose", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "quiet", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec {
+        name: "level-prefix",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "verbose",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "quiet",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
     OptSpec {
         name: "unshare",
         arity: 1,
         short_err: "--unshare takes a namespace list",
         modifiers: &["try"],
     },
-    OptSpec { name: "disable-userns", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "assert-userns-disabled", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "clearenv", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "new-session", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "die-with-parent", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "as-pid-1", arity: 0, short_err: "", modifiers: &[] },
-    OptSpec { name: "not-a-security-boundary", arity: 0, short_err: "", modifiers: &[] },
-    // Single-value options.
-    OptSpec { name: "argv0", arity: 1, short_err: "--argv0 takes one argument", modifiers: &[] },
-    OptSpec { name: "chdir", arity: 1, short_err: "--chdir takes one argument", modifiers: &[] },
-    OptSpec { name: "remount-ro", arity: 1, short_err: "--remount-ro takes one argument", modifiers: &[] },
     OptSpec {
-        name: "overlay-src",
-        arity: 1,
-        // No value at all means the trailing --overlay-src cannot be followed by
-        // a mount; the C parser reported this via its end-of-parse check.
-        short_err: "--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay",
+        name: "disable-userns",
+        arity: 0,
+        short_err: "",
         modifiers: &[],
     },
-    OptSpec { name: "tmp-overlay", arity: 1, short_err: "--tmp-overlay takes an argument", modifiers: &[] },
-    OptSpec { name: "ro-overlay", arity: 1, short_err: "--ro-overlay takes an argument", modifiers: &[] },
-    OptSpec { name: "proc", arity: 1, short_err: "--proc takes an argument", modifiers: &[] },
-    OptSpec { name: "exec-label", arity: 1, short_err: "--exec-label takes an argument", modifiers: &[] },
-    OptSpec { name: "file-label", arity: 1, short_err: "--file-label takes an argument", modifiers: &[] },
-    OptSpec { name: "dev", arity: 1, short_err: "--dev takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "assert-userns-disabled",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "clearenv",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "new-session",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "die-with-parent",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "as-pid-1",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "not-a-security-boundary",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    // Single-value options.
+    OptSpec {
+        name: "argv0",
+        arity: 1,
+        short_err: "--argv0 takes one argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "chdir",
+        arity: 1,
+        short_err: "--chdir takes one argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "remount-ro",
+        arity: 1,
+        short_err: "--remount-ro takes one argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "proc",
+        arity: 1,
+        short_err: "--proc takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "exec-label",
+        arity: 1,
+        short_err: "--exec-label takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "file-label",
+        arity: 1,
+        short_err: "--file-label takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "dev",
+        arity: 1,
+        short_err: "--dev takes an argument",
+        modifiers: &[],
+    },
     OptSpec {
         name: "tmpfs",
         arity: 1,
         short_err: "--tmpfs takes a DEST[:OPTS] specification",
         modifiers: &[],
     },
-    OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "mqueue",
+        arity: 1,
+        short_err: "--mqueue takes an argument",
+        modifiers: &[],
+    },
     OptSpec {
         name: "dir",
         arity: 1,
         short_err: "--dir takes a DEST[:OPTS] specification",
         modifiers: &[],
     },
-    OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument", modifiers: &[] },
-    OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "block-fd", arity: 1, short_err: "--block-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "userns-block-fd", arity: 1, short_err: "--userns-block-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "status-fd", arity: 1, short_err: "--status-fd takes an argument", modifiers: &[] },
-    OptSpec { name: "seccomp", arity: 1, short_err: "--seccomp takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "lock-file",
+        arity: 1,
+        short_err: "--lock-file takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "sync-fd",
+        arity: 1,
+        short_err: "--sync-fd takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "block-fd",
+        arity: 1,
+        short_err: "--block-fd takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "userns-block-fd",
+        arity: 1,
+        short_err: "--userns-block-fd takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "status-fd",
+        arity: 1,
+        short_err: "--status-fd takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "seccomp",
+        arity: 1,
+        short_err: "--seccomp takes an argument",
+        modifiers: &[],
+    },
     OptSpec {
         name: "userns",
         arity: 1,
         short_err: "--userns takes an argument",
         modifiers: &["after-setup"],
     },
-    OptSpec { name: "pidns", arity: 1, short_err: "--pidns takes an argument", modifiers: &[] },
-    OptSpec { name: "unsetenv", arity: 1, short_err: "--unsetenv takes an argument", modifiers: &[] },
-    OptSpec { name: "uid", arity: 1, short_err: "--uid takes an argument", modifiers: &[] },
-    OptSpec { name: "gid", arity: 1, short_err: "--gid takes an argument", modifiers: &[] },
-    OptSpec { name: "hostname", arity: 1, short_err: "--hostname takes an argument", modifiers: &[] },
-    OptSpec { name: "cap-add", arity: 1, short_err: "--cap-add takes an argument", modifiers: &[] },
-    OptSpec { name: "cap-drop", arity: 1, short_err: "--cap-drop takes an argument", modifiers: &[] },
+    OptSpec {
+        name: "pidns",
+        arity: 1,
+        short_err: "--pidns takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "unsetenv",
+        arity: 1,
+        short_err: "--unsetenv takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "uid",
+        arity: 1,
+        short_err: "--uid takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "gid",
+        arity: 1,
+        short_err: "--gid takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "hostname",
+        arity: 1,
+        short_err: "--hostname takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "cap-add",
+        arity: 1,
+        short_err: "--cap-add takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "cap-drop",
+        arity: 1,
+        short_err: "--cap-drop takes an argument",
+        modifiers: &[],
+    },
     // Two-value options.
     OptSpec {
         name: "bind",
@@ -485,11 +623,31 @@ const OPTS: &[OptSpec] = &[
         short_err: "--bind-data takes an FD:DEST[:OPTS] specification",
         modifiers: &[],
     },
-    OptSpec { name: "symlink", arity: 1, short_err: "--symlink takes a TARGET:LINK specification", modifiers: &[] },
-    OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments", modifiers: &[] },
-    OptSpec { name: "chmod", arity: 1, short_err: "--chmod takes a MODE:PATH specification", modifiers: &[] },
+    OptSpec {
+        name: "symlink",
+        arity: 1,
+        short_err: "--symlink takes a TARGET:LINK specification",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "setenv",
+        arity: 2,
+        short_err: "--setenv takes two arguments",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "chmod",
+        arity: 1,
+        short_err: "--chmod takes a MODE:PATH specification",
+        modifiers: &[],
+    },
     // Three-value options.
-    OptSpec { name: "overlay", arity: 3, short_err: "--overlay takes three arguments", modifiers: &[] },
+    OptSpec {
+        name: "overlay",
+        arity: 2,
+        short_err: "--overlay takes OPTIONS and a destination",
+        modifiers: &[],
+    },
 ];
 
 // The identifier clap uses for the trailing COMMAND [ARGS...] positional.
@@ -790,14 +948,8 @@ fn expand_args(
 
 // Apply one matched option occurrence, reproducing the side effects (and the
 // exact ordering-sensitive diagnostics) of the corresponding branch of the C
-// parser. `vals` holds the option's values as owned `OsString`s; `pending` carries
-// the not-yet-consumed --overlay-src sources.
-fn process_option(
-    st: &mut State,
-    name: &str,
-    vals: &[OsString],
-    pending: &mut Vec<PathBuf>,
-) -> Result<()> {
+// parser. `vals` holds the option's values as owned `OsString`s.
+fn process_option(st: &mut State, name: &str, vals: &[OsString]) -> Result<()> {
     // Dispatch is split by category: each handler matches only the option names
     // it owns and reports whether it consumed the option. The categories are
     // disjoint, so the order of the probes below is immaterial.
@@ -807,7 +959,7 @@ fn process_option(
     if try_unshare_opt(st, name, vals)? {
         return Ok(());
     }
-    if try_mount_opt(st, name, vals, pending)? {
+    if try_mount_opt(st, name, vals)? {
         return Ok(());
     }
     if try_fs_opt(st, name, vals)? {
@@ -977,12 +1129,7 @@ impl BindMods {
     }
 }
 
-fn try_mount_opt(
-    st: &mut State,
-    name: &str,
-    vals: &[OsString],
-    pending: &mut Vec<PathBuf>,
-) -> Result<bool> {
+fn try_mount_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
     // An option value that names a path. The value was built by CString::new()
     // when the arguments were collected, so a path with an interior NUL has
     // already been rejected there, as in C.
@@ -1015,41 +1162,38 @@ fn try_mount_opt(
                 st.ops[op].flags = SetupOpFlags::ALLOW_NOTEXIST;
             }
         }
-        "overlay-src" => {
-            st.next_overlay_src_count += 1;
-            pending.push(path(0));
-        }
         "overlay" => {
-            if st.next_overlay_src_count < 1 {
-                return Err(Error::new("--overlay requires at least one --overlay-src"));
+            let spec = parse_overlay_options(&vals[0])?;
+
+            let kind = if spec.upperdir.is_some() {
+                OverlayMount
+            } else if spec.throwaway {
+                TmpOverlayMount
+            } else {
+                RoOverlayMount
+            };
+            let op = setup_op_new(st, kind);
+            st.ops[op].dest = Some(PathBuf::from(&vals[1]));
+
+            // A writable overlay carries its upper layer on the mount op and
+            // its workdir on the first OverlaySrc that follows; the lower
+            // layers are the OverlaySrc ops after that. setup_newroot reads
+            // them back in exactly that order.
+            if let Some(upperdir) = spec.upperdir {
+                st.ops[op].source = Some(upperdir);
+                let workdir_op = setup_op_new(st, OverlaySrc);
+                st.ops[workdir_op].source = spec.workdir;
             }
-            let op = setup_op_new(st, OverlayMount);
-            st.ops[op].source = Some(path(0));
-            let workdir_op = setup_op_new(st, OverlaySrc);
-            st.ops[workdir_op].source = Some(path(1));
-            st.ops[op].dest = Some(path(2));
-            make_setup_overlay_src_ops(st, pending);
-        }
-        "tmp-overlay" => {
-            if st.next_overlay_src_count < 1 {
-                return Err(Error::new(
-                    "--tmp-overlay requires at least one --overlay-src",
-                ));
+            if kind == TmpOverlayMount {
+                st.opt_tmp_overlay_count += 1;
             }
-            let op = setup_op_new(st, TmpOverlayMount);
-            st.ops[op].dest = Some(path(0));
-            make_setup_overlay_src_ops(st, pending);
-            st.opt_tmp_overlay_count += 1;
-        }
-        "ro-overlay" => {
-            if st.next_overlay_src_count < 2 {
-                return Err(Error::new(
-                    "--ro-overlay requires at least two --overlay-src",
-                ));
+
+            // In the order given, which is the order the kernel takes them:
+            // the first layer is the topmost.
+            for lower in spec.lowerdirs {
+                let src_op = setup_op_new(st, OverlaySrc);
+                st.ops[src_op].source = Some(lower);
             }
-            let op = setup_op_new(st, RoOverlayMount);
-            st.ops[op].dest = Some(path(0));
-            make_setup_overlay_src_ops(st, pending);
         }
         "symlink" => {
             let spec = Spec::split(&vals[0], "symlink", "TARGET:LINK", 2, 2)?;
@@ -1152,6 +1296,162 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
 }
 
 // --size: the tmpfs size modifier, with the C parser's validation.
+// The overlay described by an option string, in overlayfs's own vocabulary.
+//
+// `--overlay OPTIONS DEST` mirrors `mount -t overlay -o OPTIONS DEST`, so the
+// names are the kernel's: `lowerdir`, `upperdir`, `workdir`. That includes the
+// variable-length layer list, which the kernel already spells with colons --
+// `lowerdir=/a:/b:/c` -- so nothing had to be invented for it.
+#[derive(Debug)]
+struct OverlaySpec {
+    /// The read-only layers, in the order the kernel takes them: first is the
+    /// topmost.
+    lowerdirs: Vec<PathBuf>,
+    /// The writable layer, when one was named.
+    upperdir: Option<PathBuf>,
+    /// overlayfs's scratch directory, which must accompany `upperdir`.
+    workdir: Option<PathBuf>,
+    /// `tmpdir=` with nothing after it: writes go to a directory the sandbox
+    /// makes on its own root, so they are discarded when it exits and nothing
+    /// on the host is touched.
+    throwaway: bool,
+}
+
+// Split on a separator the kernel treats as one, honouring `\` escapes.
+//
+// The kernel's option parser lets `\` escape the next byte, which is how a path
+// containing `,` or `:` is written. Splitting has to respect that or such a
+// path would be torn in half.
+//
+// Escapes are *preserved*, not resolved: the option string is split twice, on
+// `,` and then on `:`, and a `\:` must still be an escape when the second split
+// runs. Resolving it in the first pass would leave a bare `:` for the second to
+// split on -- silently turning one layer into two, which is a wrong mount
+// rather than an error. `unescape` is applied once, to each leaf value.
+fn split_escaped(bytes: &[u8], sep: u8) -> Vec<Vec<u8>> {
+    let mut out = vec![Vec::new()];
+    let mut escaped = false;
+    for &b in bytes {
+        let part = out.last_mut().expect("always one part");
+        if escaped {
+            part.push(b);
+            escaped = false;
+        } else if b == b'\\' {
+            part.push(b);
+            escaped = true;
+        } else if b == sep {
+            out.push(Vec::new());
+        } else {
+            part.push(b);
+        }
+    }
+    out
+}
+
+// Resolve `\X` to `X`, once the splitting is done.
+//
+// Returns an `OsString` because every caller is turning a leaf of the option
+// string back into a path, and a path is bytes.
+fn unescape(bytes: &[u8]) -> OsString {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut escaped = false;
+    for &b in bytes {
+        if !escaped && b == b'\\' {
+            escaped = true;
+        } else {
+            out.push(b);
+            escaped = false;
+        }
+    }
+    OsString::from_vec(out)
+}
+
+// Parse `lowerdir=...,upperdir=...,workdir=...` into the overlay it describes.
+fn parse_overlay_options(val: &OsStr) -> Result<OverlaySpec> {
+    let mut spec = OverlaySpec {
+        lowerdirs: Vec::new(),
+        upperdir: None,
+        workdir: None,
+        throwaway: false,
+    };
+    let mut seen_lowerdir = false;
+
+    for part in split_escaped(val.as_bytes(), b',') {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(eq) = part.iter().position(|&b| b == b'=') else {
+            return Err(Error::new(format!(
+                "--overlay: {:?} is not a KEY=VALUE option; expected lowerdir=, upperdir=, workdir= or tmpdir=",
+                String::from_utf8_lossy(&part)
+            )));
+        };
+        let (key, value) = (&part[..eq], &part[eq + 1..]);
+        let path = || PathBuf::from(unescape(value));
+
+        match key {
+            b"lowerdir" => {
+                seen_lowerdir = true;
+                for lower in split_escaped(value, b':') {
+                    if lower.is_empty() {
+                        return Err(Error::new(
+                            "--overlay: lowerdir has an empty layer; layers are separated by ':'",
+                        ));
+                    }
+                    spec.lowerdirs.push(PathBuf::from(unescape(&lower)));
+                }
+            }
+            b"upperdir" => spec.upperdir = Some(path()),
+            b"workdir" => spec.workdir = Some(path()),
+            b"tmpdir" if value.is_empty() => spec.throwaway = true,
+            b"tmpdir" => {
+                return Err(Error::new(
+                    "--overlay: tmpdir=DIR is not implemented yet; use tmpdir= for a throwaway \
+                     overlay, or upperdir= with workdir=",
+                ))
+            }
+            other => {
+                return Err(Error::new(format!(
+                    "--overlay: unknown option {:?}; valid options are lowerdir=, upperdir=, workdir=, tmpdir=",
+                    String::from_utf8_lossy(other)
+                )))
+            }
+        }
+    }
+
+    if !seen_lowerdir || spec.lowerdirs.is_empty() {
+        return Err(Error::new("--overlay: lowerdir= is required"));
+    }
+    if spec.throwaway && (spec.upperdir.is_some() || spec.workdir.is_some()) {
+        return Err(Error::new(
+            "--overlay: tmpdir= makes its own writable layer, so it cannot be combined with \
+             upperdir= or workdir=",
+        ));
+    }
+    match (spec.upperdir.is_some(), spec.workdir.is_some()) {
+        (true, false) => {
+            return Err(Error::new(
+                "--overlay: upperdir= needs workdir=, an empty directory on the same filesystem",
+            ))
+        }
+        (false, true) => {
+            return Err(Error::new(
+                "--overlay: workdir= is only used with upperdir=",
+            ))
+        }
+        _ => {}
+    }
+    // A read-only overlay has no writable layer, and the kernel requires two
+    // lower layers before it will make one.
+    if !spec.throwaway && spec.upperdir.is_none() && spec.lowerdirs.len() < 2 {
+        return Err(Error::new(
+            "--overlay: a read-only overlay needs at least two lowerdir layers; add upperdir= or \
+             tmpdir= to make it writable",
+        ));
+    }
+    Ok(spec)
+}
+
 // A tmpfs size from a `size=` modifier. Zero means none was given, which
 // leaves the kernel default in place.
 fn mods_size(mods: Mods<'_>) -> Result<usize> {
@@ -1445,15 +1745,8 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Result<Vec<OsString>> 
 
     events.sort_by_key(|e| e.idx);
 
-    let mut pending_overlay_src: Vec<PathBuf> = Vec::new();
-
     for ev in &events {
-        process_option(st, ev.name, &ev.vals, &mut pending_overlay_src)?;
-
-        // Similarly for --overlay-src.
-        if ev.name != "overlay-src" && st.next_overlay_src_count > 0 {
-            return Err(Error::new("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay"));
-        }
+        process_option(st, ev.name, &ev.vals)?;
     }
 
     // Collect the trailing COMMAND [ARGS...].
@@ -1665,11 +1958,93 @@ pub(super) fn parse_args(st: &mut State, args: &[OsString]) -> Result<Vec<OsStri
     // ran once parsing finished.
     let cmd = apply_matches(st, &matches)?;
 
-    if st.next_overlay_src_count > 0 {
-        return Err(Error::new("--overlay-src must be followed by another --overlay-src or one of --overlay, --tmp-overlay, or --ro-overlay"));
+    Ok(cmd)
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    fn parse(opts: &str) -> Result<OverlaySpec> {
+        parse_overlay_options(OsStr::new(opts))
     }
 
-    Ok(cmd)
+    fn lowers(opts: &str) -> Vec<String> {
+        parse(opts)
+            .unwrap()
+            .lowerdirs
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect()
+    }
+
+    /// The kernel's own spelling: a colon-separated layer list, in the order it
+    /// takes them.
+    #[test]
+    fn layers_keep_the_order_they_were_written() {
+        assert_eq!(lowers("lowerdir=/a:/b:/c"), ["/a", "/b", "/c"]);
+        assert_eq!(lowers("lowerdir=/a,tmpdir="), ["/a"]);
+    }
+
+    /// The option string is split twice, on `,` and then on `:`. An escape has
+    /// to survive the first split to still be an escape for the second --
+    /// otherwise one layer silently becomes two, which is a wrong mount rather
+    /// than an error. This failed exactly that way before the split was made to
+    /// preserve escapes.
+    #[test]
+    fn an_escaped_separator_survives_both_splits() {
+        // `tmpdir=` appears where a single layer would otherwise fail the
+        // read-only two-layer rule; what is checked here is the layer list.
+        assert_eq!(lowers(r"lowerdir=/a\:b,tmpdir="), ["/a:b"]);
+        assert_eq!(lowers(r"lowerdir=/a\:b:/c"), ["/a:b", "/c"]);
+        assert_eq!(lowers(r"lowerdir=/x\,y,tmpdir="), ["/x,y"]);
+        // A backslash of its own is written doubled, as the kernel expects.
+        assert_eq!(lowers(r"lowerdir=/a\\b,tmpdir="), [r"/a\b"]);
+        // Unescaped, the same bytes are separators.
+        assert_eq!(lowers("lowerdir=/a:b"), ["/a", "b"]);
+    }
+
+    #[test]
+    fn the_writable_layer_decides_the_kind() {
+        let ro = parse("lowerdir=/a:/b").unwrap();
+        assert!(ro.upperdir.is_none() && !ro.throwaway);
+
+        let tmp = parse("lowerdir=/a,tmpdir=").unwrap();
+        assert!(tmp.throwaway && tmp.upperdir.is_none());
+
+        let rw = parse("lowerdir=/a,upperdir=/u,workdir=/w").unwrap();
+        assert_eq!(rw.upperdir.unwrap().display().to_string(), "/u");
+        assert_eq!(rw.workdir.unwrap().display().to_string(), "/w");
+    }
+
+    /// Each of these is a combination the kernel or the sandbox cannot honour,
+    /// and each says which.
+    #[test]
+    fn contradictory_or_incomplete_options_are_refused() {
+        for (opts, wanted) in [
+            ("upperdir=/u,workdir=/w", "lowerdir= is required"),
+            ("lowerdir=/a", "at least two lowerdir layers"),
+            ("lowerdir=/a,upperdir=/u", "upperdir= needs workdir="),
+            (
+                "lowerdir=/a,workdir=/w",
+                "workdir= is only used with upperdir=",
+            ),
+            (
+                "lowerdir=/a,tmpdir=,upperdir=/u,workdir=/w",
+                "cannot be combined",
+            ),
+            ("lowerdir=/a,mode=0700", "unknown option"),
+            ("lowerdir=/a,nonsense", "not a KEY=VALUE option"),
+            ("lowerdir=/a::/b", "empty layer"),
+        ] {
+            let e = parse(opts).expect_err(&format!("{opts} should be refused"));
+            let msg = e.to_string();
+            assert!(
+                msg.contains(wanted),
+                "{opts}: wanted {wanted:?}, got {msg:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

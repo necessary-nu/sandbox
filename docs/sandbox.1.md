@@ -305,47 +305,54 @@ makes, and the syntax is worth it.
 Remount the path DEST as readonly. It works only on the specified mount
 point, without changing any other mount point under the specified path.
 
-**`--overlay-src SRC`**
+**`--overlay OPTIONS DEST`**
 
-This option does nothing on its own, and must be followed by one of the other
-`overlay` options. It specifies a host path from which files should be read
-if they aren't present in a higher layer.
+Mount an overlayfs on DEST, in the shape `mount -t overlay -o OPTIONS DEST`
+takes it. OPTIONS is a comma-separated list using overlayfs's own option
+names, so anything you already know about mounting an overlay applies here.
 
-This option can be used multiple times to provide multiple sources. The
-sources are overlaid in the order given, with the first source on the command
-line at the bottom of the stack: if a given path to be read exists in more
-than one source, the file is read from the last such source specified. (For
-readers familiar with overlayfs, note that this is the reverse of the order
-used by the kernel's `lowerdir` mount option.)
+`lowerdir=DIR[:DIR...]`
+: The read-only layers, colon-separated. Required. The layers are stacked in
+  the order given, with the **first** at the top: where a path exists in more
+  than one layer, it is read from the earliest one listed. This is the
+  kernel's own ordering.
 
-**`--overlay RWSRC WORKDIR DEST`**
+`upperdir=DIR`
+: The writable layer. All writes go here, and reads come preferentially from
+  here before any lower layer. Requires `workdir=`.
 
-Use overlayfs to mount the host paths specified by RWSRC and all immediately
-preceding `--overlay-src` on DEST. DEST will contain the union of all the
-files in all the layers. All writes will go to RWSRC. Reads will come
-preferentially from RWSRC, and then from any `--overlay-src` paths. WORKDIR
-must be an empty directory on the same filesystem as RWSRC, and is used
-internally by the kernel.
+`workdir=DIR`
+: An empty directory on the same filesystem as `upperdir`, used internally by
+  the kernel. Required with `upperdir=`, and meaningless without it.
 
-**`--tmp-overlay DEST`**
+`tmpdir=`
+: Writes go to a directory the sandbox creates on the tmpfs hosting its own
+  root, reachable from neither the host nor the sandboxed process, and
+  discarded when the sandbox exits. This one is not a kernel option: overlayfs
+  has no notion of a throwaway upper layer, so the empty value is what asks
+  for one.
 
-As `--overlay`, but all writes will go to the tmpfs that hosts the sandbox
-root, in a location not accessible from either the host or the child process.
-Writes will therefore not be persisted across multiple runs.
+With neither `upperdir=` nor `tmpdir=`, the mount is read-only -- which is
+what an overlay with no upper layer means to the kernel too. The kernel
+requires at least two `lowerdir` layers in that case.
 
-**`--ro-overlay DEST`**
+Examples:
 
-As `--overlay`, but the filesystem will be mounted read-only. This option
-requires at least two `--overlay-src` to precede it.
+    --overlay lowerdir=/a:/b                     /merged   read-only
+    --overlay lowerdir=/a,tmpdir=                /merged   writes discarded
+    --overlay lowerdir=/a,upperdir=/u,workdir=/w /merged   writes to /u
 
-Using `--ro-overlay`, or providing more than one `--overlay-src`, requires a
-Linux kernel version of 4.0 or later.
+A path containing `,` or `:` is written with a `\` before it, as the kernel's
+option parser expects; `\` itself is doubled. The options and the destination
+are separate arguments, so the destination needs no escaping.
 
-Due to limitations of overlayfs, no host directory given via `--overlay-src`
-or `--overlay` may be an ancestor of another, after resolving symlinks.
-Depending on version, the Linux kernel may or may not enforce this, but if
-not then overlayfs's behaviour is undefined. For more information see the
-Overlay Filesystem documentation in the Linux kernel at
+Read-only overlays, and more than one lower layer, require Linux 4.0 or later.
+
+Due to limitations of overlayfs, no host directory given here may be an
+ancestor of another, after resolving symlinks. Depending on version, the Linux
+kernel may or may not enforce this, but if not then overlayfs's behaviour is
+undefined. For more information see the Overlay Filesystem documentation in
+the Linux kernel at
 <https://www.kernel.org/doc/Documentation/filesystems/overlayfs.txt>.
 
 **`--proc DEST`**

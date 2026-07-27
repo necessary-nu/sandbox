@@ -209,7 +209,8 @@ pub enum Overlay {
     Writable,
     /// Writes go to an invisible tmpfs and are discarded.
     Tmp,
-    /// Read-only; needs at least two sources.
+    /// Read-only: no writable layer at all, which the kernel requires at
+    /// least two lower layers for.
     ReadOnly,
 }
 

@@ -211,8 +211,13 @@ impl Config {
 
     /// Mount an overlay of `srcs` on `dest`.
     ///
+    /// `srcs` are the read-only layers, in the kernel's order: the first is
+    /// the topmost, so a path present in more than one is read from the
+    /// earliest listed.
+    ///
     /// [`Overlay::Writable`] needs `rwsrc` and `workdir`; the other kinds
-    /// ignore them. [`Overlay::ReadOnly`] needs at least two sources.
+    /// ignore them. [`Overlay::ReadOnly`] needs at least two sources, which is
+    /// the kernel's requirement for an overlay with no writable layer.
     #[must_use]
     pub fn overlay(
         mut self,
@@ -662,26 +667,14 @@ impl Config {
                     workdir,
                     dest,
                 } => {
-                    // The sources have to immediately precede the mount that
-                    // consumes them, which is what makes overlays an ordered op
-                    // rather than a set of fields.
-                    for src in srcs {
-                        push_val(out, "--overlay-src", src);
-                    }
-                    match kind {
-                        Overlay::Writable => {
-                            out.push(OsString::from("--overlay"));
-                            if let Some(rwsrc) = rwsrc {
-                                out.push(rwsrc.clone().into_os_string());
-                            }
-                            if let Some(workdir) = workdir {
-                                out.push(workdir.clone().into_os_string());
-                            }
-                            out.push(dest.clone().into_os_string());
-                        }
-                        Overlay::Tmp => push_val(out, "--tmp-overlay", dest),
-                        Overlay::ReadOnly => push_val(out, "--ro-overlay", dest),
-                    }
+                    out.push(OsString::from("--overlay"));
+                    out.push(overlay_options(
+                        *kind,
+                        srcs,
+                        rwsrc.as_ref(),
+                        workdir.as_ref(),
+                    ));
+                    out.push(dest.clone().into_os_string());
                 }
                 Op::SetEnv { name, value } => {
                     out.push(OsString::from("--setenv"));
@@ -699,6 +692,58 @@ impl Config {
 fn push_val(out: &mut Vec<OsString>, name: &str, value: impl AsRef<OsStr>) {
     out.push(OsString::from(name));
     out.push(value.as_ref().to_owned());
+}
+
+/// overlayfs's own option string, as `mount -t overlay -o` takes it.
+///
+/// The layer list lives inside `lowerdir=`, which is where the kernel already
+/// put it -- nothing here had to invent a way to write a variable-length list.
+fn overlay_options(
+    kind: Overlay,
+    srcs: &[PathBuf],
+    rwsrc: Option<&PathBuf>,
+    workdir: Option<&PathBuf>,
+) -> OsString {
+    let mut opts: Vec<u8> = b"lowerdir=".to_vec();
+    for (i, src) in srcs.iter().enumerate() {
+        if i > 0 {
+            opts.push(b':');
+        }
+        escape_mount_option(&mut opts, src.as_os_str().as_bytes());
+    }
+    match kind {
+        Overlay::Writable => {
+            if let Some(rwsrc) = rwsrc {
+                opts.extend_from_slice(b",upperdir=");
+                escape_mount_option(&mut opts, rwsrc.as_os_str().as_bytes());
+            }
+            if let Some(workdir) = workdir {
+                opts.extend_from_slice(b",workdir=");
+                escape_mount_option(&mut opts, workdir.as_os_str().as_bytes());
+            }
+        }
+        // Writes go to a directory the sandbox makes on its own root, so they
+        // are discarded when it exits.
+        Overlay::Tmp => opts.extend_from_slice(b",tmpdir="),
+        // No writable layer at all is what read-only means to the kernel too.
+        Overlay::ReadOnly => {}
+    }
+    OsString::from_vec(opts)
+}
+
+/// Append a path to an overlayfs option string, escaping the bytes the kernel's
+/// option parser treats as structure.
+///
+/// `,` separates options and `:` separates `lowerdir` layers, so a path
+/// containing either would be read as more options than were meant. `\` has to
+/// be escaped for the escape itself to be unambiguous.
+fn escape_mount_option(out: &mut Vec<u8>, path: &[u8]) {
+    for &b in path {
+        if matches!(b, b'\\' | b',' | b':') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
 }
 
 /// A `FIELD:FIELD[:OPTS]` specification.
@@ -862,11 +907,11 @@ mod tests {
         );
     }
 
-    /// An overlay's sources must immediately precede the mount that consumes
-    /// them, which is why they travel with it.
+    /// An overlay is one option string in the kernel's own vocabulary, with the
+    /// layer list inside `lowerdir=` where the kernel already put it.
     #[test]
-    fn overlay_sources_precede_their_mount() {
-        let cfg = Config::new().overlay(
+    fn an_overlay_speaks_the_kernels_option_syntax() {
+        let ro = Config::new().overlay(
             Overlay::ReadOnly,
             [PathBuf::from("/lower"), PathBuf::from("/upper")],
             None,
@@ -874,13 +919,59 @@ mod tests {
             "/merged",
         );
         assert_eq!(
-            args(&cfg),
+            args(&ro),
+            ["--overlay", "lowerdir=/lower:/upper", "/merged", "--"]
+        );
+
+        // A writable overlay names its upper and work directories, as
+        // `mount -o upperdir=,workdir=` does.
+        let rw = Config::new().overlay(
+            Overlay::Writable,
+            [PathBuf::from("/lower")],
+            Some(PathBuf::from("/rw")),
+            Some(PathBuf::from("/work")),
+            "/merged",
+        );
+        assert_eq!(
+            args(&rw),
             [
-                "--overlay-src",
-                "/lower",
-                "--overlay-src",
-                "/upper",
-                "--ro-overlay",
+                "--overlay",
+                "lowerdir=/lower,upperdir=/rw,workdir=/work",
+                "/merged",
+                "--"
+            ]
+        );
+
+        // A throwaway upper has no kernel spelling, so it has ours.
+        let tmp = Config::new().overlay(
+            Overlay::Tmp,
+            [PathBuf::from("/lower")],
+            None,
+            None,
+            "/merged",
+        );
+        assert_eq!(
+            args(&tmp),
+            ["--overlay", "lowerdir=/lower,tmpdir=", "/merged", "--"]
+        );
+    }
+
+    /// A path containing an option separator is escaped on the way out, so the
+    /// kernel reads one layer rather than two.
+    #[test]
+    fn overlay_paths_are_escaped() {
+        let odd = Config::new().overlay(
+            Overlay::Tmp,
+            [PathBuf::from("/co:lon"), PathBuf::from("/com,ma")],
+            None,
+            None,
+            "/merged",
+        );
+        assert_eq!(
+            args(&odd),
+            [
+                "--overlay",
+                r"lowerdir=/co\:lon:/com\,ma,tmpdir=",
                 "/merged",
                 "--"
             ]

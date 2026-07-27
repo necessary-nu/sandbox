@@ -83,9 +83,6 @@ pub(super) struct State {
     pub(super) opt_userns_after_setup_fd: RawFd,
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
-    // The pending `--perms` modifier: `None` until one is given, cleared again
-    // by the option that consumes it (C used a -1 sentinel).
-    pub(super) next_overlay_src_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
 
     // Set if --cap-add or --cap-drop were used
@@ -146,7 +143,6 @@ impl State {
             opt_userns_after_setup_fd: -1,
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
-            next_overlay_src_count: 0,
             opt_not_a_security_boundary: false,
 
             opt_cap_add_or_drop_used: false,
