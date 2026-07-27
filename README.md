@@ -46,9 +46,9 @@ session:
 ```sh
 sandbox \
     --bind /usr:/usr:ro \
-    --symlink usr/lib /lib \
-    --symlink usr/lib64 /lib64 \
-    --symlink usr/bin /bin \
+    --symlink usr/lib:/lib \
+    --symlink usr/lib64:/lib64 \
+    --symlink usr/bin:/bin \
     --proc /proc \
     --dev /dev \
     --unshare all \

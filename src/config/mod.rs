@@ -23,6 +23,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::RawFd;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -601,26 +602,28 @@ impl Config {
                 }
                 Op::RemountRo(dest) => push_val(out, "--remount-ro", dest),
                 Op::Tmpfs(tmpfs) => {
-                    let mut mods: Vec<String> = Vec::new();
+                    let mut opts: Vec<String> = Vec::new();
                     if let Some(mode) = tmpfs.perms {
-                        mods.push(format!("perms={}", octal(mode)));
+                        opts.push(format!("perms={}", octal(mode)));
                     }
                     if let Some(size) = tmpfs.size {
-                        mods.push(format!("size={size}"));
+                        opts.push(format!("size={size}"));
                     }
-                    out.push(OsString::from(format!("--tmpfs{}", suffix(&mods))));
-                    out.push(tmpfs.dest.clone().into_os_string());
+                    out.push(OsString::from("--tmpfs"));
+                    out.push(spec(&[tmpfs.dest.as_os_str()], &opts));
                 }
                 Op::Dir { dest, perms } => {
-                    let mods = perms.map_or_else(Vec::new, |m| vec![format!("perms={}", octal(m))]);
-                    out.push(OsString::from(format!("--dir{}", suffix(&mods))));
-                    out.push(dest.clone().into_os_string());
+                    let opts = perms.map_or_else(Vec::new, |m| vec![format!("perms={}", octal(m))]);
+                    out.push(OsString::from("--dir"));
+                    out.push(spec(&[dest.as_os_str()], &opts));
                 }
                 Op::File { fd, dest, perms } => {
-                    let mods = perms.map_or_else(Vec::new, |m| vec![format!("perms={}", octal(m))]);
-                    out.push(OsString::from(format!("--file{}", suffix(&mods))));
-                    out.push(OsString::from(fd.to_string()));
-                    out.push(dest.clone().into_os_string());
+                    let opts = perms.map_or_else(Vec::new, |m| vec![format!("perms={}", octal(m))]);
+                    out.push(OsString::from("--file"));
+                    out.push(spec(
+                        &[OsStr::new(&fd.to_string()), dest.as_os_str()],
+                        &opts,
+                    ));
                 }
                 Op::BindData {
                     fd,
@@ -628,29 +631,29 @@ impl Config {
                     read_only,
                     perms,
                 } => {
-                    let mut mods: Vec<String> = Vec::new();
+                    let mut opts: Vec<String> = Vec::new();
                     if *read_only {
-                        mods.push("ro".to_string());
+                        opts.push("ro".to_string());
                     }
                     if let Some(mode) = perms {
-                        mods.push(format!("perms={}", octal(*mode)));
+                        opts.push(format!("perms={}", octal(*mode)));
                     }
-                    out.push(OsString::from(format!("--bind-data{}", suffix(&mods))));
-                    out.push(OsString::from(fd.to_string()));
-                    out.push(dest.clone().into_os_string());
+                    out.push(OsString::from("--bind-data"));
+                    out.push(spec(
+                        &[OsStr::new(&fd.to_string()), dest.as_os_str()],
+                        &opts,
+                    ));
                 }
                 Op::Symlink { target, dest } => {
                     out.push(OsString::from("--symlink"));
-                    out.push(target.clone().into_os_string());
-                    out.push(dest.clone().into_os_string());
+                    out.push(spec(&[target.as_os_str(), dest.as_os_str()], &[]));
                 }
                 Op::Proc(dest) => push_val(out, "--proc", dest),
                 Op::Dev(dest) => push_val(out, "--dev", dest),
                 Op::Mqueue(dest) => push_val(out, "--mqueue", dest),
                 Op::Chmod { mode, path } => {
                     out.push(OsString::from("--chmod"));
-                    out.push(OsString::from(octal(*mode)));
-                    out.push(path.clone().into_os_string());
+                    out.push(spec(&[OsStr::new(&octal(*mode)), path.as_os_str()], &[]));
                 }
                 Op::Overlay {
                     kind,
@@ -698,13 +701,24 @@ fn push_val(out: &mut Vec<OsString>, name: &str, value: impl AsRef<OsStr>) {
     out.push(value.as_ref().to_owned());
 }
 
-/// A `:a,b` suffix, or nothing when there are no modifiers.
-fn suffix(mods: &[String]) -> String {
-    if mods.is_empty() {
-        String::new()
-    } else {
-        format!(":{}", mods.join(","))
+/// A `FIELD:FIELD[:OPTS]` specification.
+///
+/// Joined as bytes, because the fields are paths: any sequence of bytes but
+/// NUL, and not required to be UTF-8. The options field is omitted when empty
+/// rather than left as a trailing colon.
+fn spec(fields: &[&OsStr], opts: &[String]) -> OsString {
+    let mut out: Vec<u8> = Vec::new();
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(b':');
+        }
+        out.extend_from_slice(field.as_bytes());
     }
+    if !opts.is_empty() {
+        out.push(b':');
+        out.extend_from_slice(opts.join(",").as_bytes());
+    }
+    OsString::from_vec(out)
 }
 
 /// A mode as the parser reads it: octal, with a leading zero for the common
@@ -752,19 +766,38 @@ mod tests {
         );
     }
 
+    /// Every operand-bearing option takes one colon-separated specification,
+    /// with the options as a trailing field. Omitted entirely when empty, so
+    /// there is no dangling colon.
     #[test]
-    fn tmpfs_and_dir_modifiers_are_key_values() {
+    fn operands_are_one_specification() {
         assert_eq!(
             args(&Config::new().tmpfs(Tmpfs::new("/t"))),
             ["--tmpfs", "/t", "--"]
         );
         assert_eq!(
             args(&Config::new().tmpfs(Tmpfs::new("/t").perms(0o700).size(131_072))),
-            ["--tmpfs:perms=0700,size=131072", "/t", "--"]
+            ["--tmpfs", "/t:perms=0700,size=131072", "--"]
         );
         assert_eq!(
             args(&Config::new().dir_with_perms("/d", 0o750)),
-            ["--dir:perms=0750", "/d", "--"]
+            ["--dir", "/d:perms=0750", "--"]
+        );
+        assert_eq!(
+            args(&Config::new().file(3, "/f", Some(0o600))),
+            ["--file", "3:/f:perms=0600", "--"]
+        );
+        assert_eq!(
+            args(&Config::new().bind_data(4, "/d", true, None)),
+            ["--bind-data", "4:/d:ro", "--"]
+        );
+        assert_eq!(
+            args(&Config::new().symlink("usr/bin", "/bin")),
+            ["--symlink", "usr/bin:/bin", "--"]
+        );
+        assert_eq!(
+            args(&Config::new().chmod(0o700, "/p")),
+            ["--chmod", "0700:/p", "--"]
         );
     }
 

@@ -29,11 +29,10 @@ else:
 
     args = ["sandbox",
             "sandbox",
-            "--unshare-all",
-            "--unshare-user",
+            "--unshare", "all",
             "--userns-block-fd", "%i" % userns_block[0],
-            "--info-fd", "%i" % pipe_info[1],
-            "--bind", "/", "/",
+            "--status-fd", "%i" % pipe_info[1],
+            "--bind", "/:/",
             "cat", "/proc/self/uid_map"]
 
     os.execlp(*args)

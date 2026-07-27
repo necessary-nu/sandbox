@@ -33,17 +33,13 @@ fn base() -> Vec<&'static str> {
         "--bind",
         "/etc:/etc:ro",
         "--symlink",
-        "usr/bin",
-        "/bin",
+        "usr/bin:/bin",
         "--symlink",
-        "usr/lib",
-        "/lib",
+        "usr/lib:/lib",
         "--symlink",
-        "usr/lib64",
-        "/lib64",
+        "usr/lib64:/lib64",
         "--symlink",
-        "usr/sbin",
-        "/sbin",
+        "usr/sbin:/sbin",
         "--proc",
         "/proc",
     ]
@@ -319,8 +315,7 @@ fn proc_mount() {
 fn symlink_creates_link() {
     let out = run(&[
         "--symlink",
-        "/dev/null",
-        "/mylink",
+        "/dev/null:/mylink",
         &tool("readlink"),
         "/mylink",
     ]);
@@ -334,11 +329,9 @@ fn symlink_creates_link() {
 fn symlink_conflict_errors() {
     let out = run(&[
         "--symlink",
-        "/dev/null",
-        "/s",
+        "/dev/null:/s",
         "--symlink",
-        "/dev/full",
-        "/s",
+        "/dev/full:/s",
         "true",
     ]);
     assert!(!out.status.success());
@@ -365,8 +358,7 @@ fn chmod_sets_mode() {
         "--dir",
         "/cd",
         "--chmod",
-        "1755",
-        "/cd",
+        "1755:/cd",
         &tool("stat"),
         "-c",
         "%a",
@@ -380,7 +372,7 @@ fn chmod_sets_mode() {
 // comes from its own perms modifier.
 #[test]
 fn perms_dir_mode() {
-    let out = run(&["--dir:perms=1741", "/pd", &tool("stat"), "-c", "%a", "/pd"]);
+    let out = run(&["--dir", "/pd:perms=1741", &tool("stat"), "-c", "%a", "/pd"]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1741");
 }
@@ -417,8 +409,7 @@ fn file_from_fd_default_perms() {
     let out = run_stdin(
         &[
             "--file",
-            "0",
-            "/myfile",
+            "0:/myfile",
             &tool("sh"),
             "-c",
             "cat /myfile; echo; stat -c %a /myfile",
@@ -435,9 +426,8 @@ fn file_from_fd_default_perms() {
 fn file_from_fd_custom_perms() {
     let out = run_stdin(
         &[
-            "--file:perms=0640",
-            "0",
-            "/myfile",
+            "--file",
+            "0:/myfile:perms=0640",
             &tool("stat"),
             "-c",
             "%a",
@@ -456,8 +446,7 @@ fn bind_data_default_perms() {
     let out = run_stdin(
         &[
             "--bind-data",
-            "0",
-            "/mydata",
+            "0:/mydata",
             &tool("sh"),
             "-c",
             "cat /mydata; echo; stat -c %a /mydata",
@@ -1071,6 +1060,82 @@ fn completions_are_emitted_per_shell() {
     );
 }
 
+// Every option named in the shipped demos must still exist.
+//
+// The demos are documentation that claims to run. They had been broken since
+// the command line was reorganised -- still calling --ro-bind, --unshare-all,
+// --share-net and --info-fd, none of which exist -- and nothing noticed,
+// because nothing looked. This looks.
+//
+// It checks names only. Whether a demo's arguments are *well-formed* is not
+// something a grep can answer, and running them needs a flatpak install, an X
+// server, or an interactive shell.
+#[test]
+fn the_demos_only_use_options_that_exist() {
+    let known: std::collections::BTreeSet<String> = option_names_from_help();
+
+    let demos = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demos");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&demos).expect("read demos/") {
+        let path = entry.expect("demo entry").path();
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        checked += 1;
+
+        // Comments are skipped: both demo languages use `#`, and the headers
+        // document unrelated commands (`flatpak --user install ...`) whose
+        // options are not this tool's.
+        let code: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for token in code.split_whitespace() {
+            // Long options only, and stripped of any trailing punctuation the
+            // surrounding shell or Python contributed.
+            let Some(name) = token.strip_prefix("--") else {
+                continue;
+            };
+            let name: String = name
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            assert!(
+                known.contains(&name),
+                "{} uses --{name}, which is not an option",
+                path.display()
+            );
+        }
+    }
+    assert!(
+        checked >= 3,
+        "expected to check several demos, saw {checked}"
+    );
+}
+
+/// The long option names `--help` lists.
+fn option_names_from_help() -> std::collections::BTreeSet<String> {
+    let out = Command::new(sandbox_bin())
+        .arg("--help")
+        .output()
+        .expect("spawn sandbox");
+    stdout(&out)
+        .lines()
+        .filter_map(|l| l.strip_prefix("    --"))
+        .map(|l| {
+            l.chars()
+                .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+                .collect()
+        })
+        .filter(|n: &String| !n.is_empty())
+        .collect()
+}
+
 // --help and the manual page must describe the same set of options. This is
 // the check that would have caught the manual page keeping an entry for an
 // option that no longer exists, or gaining two entries for one option, both of
@@ -1324,7 +1389,14 @@ fn accepts_not_a_security_boundary() {
 fn tmpfs_permissions() {
     let dir = scratch_dir("tmpfs");
     let m = format!("{}", dir.display());
-    let out = run(&["--tmpfs:perms=01777", &m, &tool("stat"), "-c", "%a", &m]);
+    let out = run(&[
+        "--tmpfs",
+        &format!("{m}:perms=01777"),
+        &tool("stat"),
+        "-c",
+        "%a",
+        &m,
+    ]);
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "1777");
     let _ = std::fs::remove_dir_all(&dir);

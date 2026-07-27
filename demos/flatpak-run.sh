@@ -9,34 +9,34 @@ mkdir -p ~/.var/app/org.gnome.Weather/cache ~/.var/app/org.gnome.Weather/config 
 
 (
     exec sandbox \
-    --ro-bind ~/.local/share/flatpak/runtime/org.gnome.Platform/x86_64/master/active/files /usr \
+    --bind ~/.local/share/flatpak/runtime/org.gnome.Platform/x86_64/master/active/files:/usr:ro \
     --lock-file /usr/.ref \
-    --ro-bind ~/.local/share/flatpak/app/org.gnome.Weather/x86_64/master/active/files/ /app \
+    --bind ~/.local/share/flatpak/app/org.gnome.Weather/x86_64/master/active/files/:/app:ro \
     --lock-file /app/.ref \
     --dev /dev \
     --proc /proc \
     --dir /tmp \
-    --symlink /tmp /var/tmp \
-    --symlink /run /var/run \
-    --symlink usr/lib /lib \
-    --symlink usr/lib64 /lib64 \
-    --symlink usr/bin /bin \
-    --symlink usr/sbin /sbin \
-    --symlink usr/etc /etc \
+    --symlink /tmp:/var/tmp \
+    --symlink /run:/var/run \
+    --symlink usr/lib:/lib \
+    --symlink usr/lib64:/lib64 \
+    --symlink usr/bin:/bin \
+    --symlink usr/sbin:/sbin \
+    --symlink usr/etc:/etc \
     --dir /run/user/`id -u` \
-    --ro-bind /etc/machine-id /usr/etc/machine-id \
-    --ro-bind /etc/resolv.conf /run/host/monitor/resolv.conf \
-    --ro-bind /sys/block /sys/block \
-    --ro-bind /sys/bus /sys/bus \
-    --ro-bind /sys/class /sys/class \
-    --ro-bind /sys/dev /sys/dev \
-    --ro-bind /sys/devices /sys/devices \
-    --dev-bind /dev/dri /dev/dri \
-    --bind /tmp/.X11-unix/X0 /tmp/.X11-unix/X99 \
-    --bind ~/.var/app/org.gnome.Weather ~/.var/app/org.gnome.Weather \
-    --bind ~/.config/dconf ~/.config/dconf \
-    --bind /run/user/`id -u`/dconf /run/user/`id -u`/dconf  \
-    --unshare-pid \
+    --bind /etc/machine-id:/usr/etc/machine-id:ro \
+    --bind /etc/resolv.conf:/run/host/monitor/resolv.conf:ro \
+    --bind /sys/block:/sys/block:ro \
+    --bind /sys/bus:/sys/bus:ro \
+    --bind /sys/class:/sys/class:ro \
+    --bind /sys/dev:/sys/dev:ro \
+    --bind /sys/devices:/sys/devices:ro \
+    --bind /dev/dri:/dev/dri:dev \
+    --bind /tmp/.X11-unix/X0:/tmp/.X11-unix/X99 \
+    --bind ~/.var/app/org.gnome.Weather:~/.var/app/org.gnome.Weather \
+    --bind ~/.config/dconf:~/.config/dconf \
+    --bind /run/user/`id -u`/dconf:/run/user/`id -u`/dconf \
+    --unshare pid \
     --setenv XDG_RUNTIME_DIR "/run/user/`id -u`" \
     --setenv DISPLAY :99 \
     --setenv GI_TYPELIB_PATH /app/lib/girepository-1.0 \
@@ -50,9 +50,9 @@ mkdir -p ~/.var/app/org.gnome.Weather/cache ~/.var/app/org.gnome.Weather/config 
     --setenv XDG_CACHE_HOME ~/.var/app/org.gnome.Weather/cache \
     --setenv XDG_CONFIG_HOME ~/.var/app/org.gnome.Weather/config \
     --setenv XDG_DATA_HOME ~/.var/app/org.gnome.Weather/data \
-    --file 10 /run/user/`id -u`/flatpak-info \
-    --bind-data 11 /usr/etc/passwd \
-    --bind-data 12 /usr/etc/group \
+    --file 10:/run/user/`id -u`/flatpak-info \
+    --bind-data 11:/usr/etc/passwd \
+    --bind-data 12:/usr/etc/group \
     --seccomp 13 \
     /bin/sh) \
     11< <(getent passwd $UID 65534 ) \

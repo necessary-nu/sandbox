@@ -78,13 +78,13 @@ const USAGE_BODY: &[&str] = &[
     "    --file-label LABEL           File label for temporary sandbox content (requires SELinux)",
     "    --proc DEST                  Mount new procfs on DEST",
     "    --dev DEST                   Mount new dev on DEST",
-    "    --tmpfs[:OPTS] DEST          Mount new tmpfs on DEST; OPTS may set perms=OCTAL, size=BYTES",
+    "    --tmpfs DEST[:OPTS]          Mount new tmpfs on DEST; OPTS may set perms=OCTAL, size=BYTES",
     "    --mqueue DEST                Mount new mqueue on DEST",
-    "    --dir[:OPTS] DEST            Create dir at DEST; OPTS may set perms=OCTAL",
-    "    --file[:OPTS] FD DEST        Copy from FD to destination DEST; OPTS may set perms=OCTAL",
-    "    --bind-data[:OPTS] FD DEST   Copy from FD to a file bind-mounted on DEST; OPTS may",
+    "    --dir DEST[:OPTS]            Create dir at DEST; OPTS may set perms=OCTAL",
+    "    --file FD:DEST[:OPTS]        Copy from FD to destination DEST; OPTS may set perms=OCTAL",
+    "    --bind-data FD:DEST[:OPTS]   Copy from FD to a file bind-mounted on DEST; OPTS may",
     "                                 include ro and perms=OCTAL",
-    "    --symlink SRC DEST           Create symlink at DEST with target SRC",
+    "    --symlink TARGET:LINK        Create a symlink at LINK pointing at TARGET",
     "    --seccomp FD                 Load and use seccomp rules from FD (repeatable)",
     "    --block-fd FD                Block on FD until some data to read is available",
     "    --userns-block-fd FD         Block on FD until the user namespace is ready",
@@ -95,7 +95,7 @@ const USAGE_BODY: &[&str] = &[
     "    --as-pid-1                   Do not install a reaper process with PID=1",
     "    --cap-add CAP                Add cap CAP when running as privileged user",
     "    --cap-drop CAP               Drop cap CAP when running as privileged user",
-    "    --chmod OCTAL PATH           Change permissions of PATH (must already exist)",
+    "    --chmod MODE:PATH            Change permissions of PATH (must already exist)",
     "    --not-a-security-boundary    Do not fail hard when some sandbox setup steps fail;",
     "                                 use only when the sandbox is not a security boundary",
 ];
@@ -326,6 +326,12 @@ impl OptSpec {
 // file descriptor, or a tolerant one).
 const BIND_MODIFIERS: &[&str] = &["ro", "dev", "try", "fd"];
 
+// The options field of the other specifications. A name ending in `=` takes a
+// value.
+const TMPFS_OPTIONS: &[&str] = &["perms=", "size="];
+const PERMS_ONLY: &[&str] = &["perms="];
+const BIND_DATA_OPTIONS: &[&str] = &["ro", "perms="];
+
 // A `SRC:DEST[:OPTS]` specification, in the shape docker's -v popularised.
 //
 // The colon separates operands *inside one argument*, which means a path
@@ -383,11 +389,12 @@ impl<'a> Spec<'a> {
         Ok(OsStr::from_bytes(field))
     }
 
-    /// The trailing options field, empty when it was not given.
-    fn opts(&self, i: usize) -> Mods<'a> {
-        Mods(OsStr::from_bytes(
-            self.fields.get(i).copied().unwrap_or_default(),
-        ))
+    /// The trailing options field, checked against the names this option
+    /// accepts. Empty when it was not given.
+    fn opts(&self, i: usize, vocab: &[&str]) -> Result<Mods<'a>> {
+        let field = self.fields.get(i).copied().unwrap_or_default();
+        check_vocab(field, vocab, self.option, "option")?;
+        Ok(Mods(OsStr::from_bytes(field)))
     }
 }
 
@@ -430,15 +437,15 @@ const OPTS: &[OptSpec] = &[
     OptSpec {
         name: "tmpfs",
         arity: 1,
-        short_err: "--tmpfs takes an argument",
-        modifiers: &["perms=", "size="],
+        short_err: "--tmpfs takes a DEST[:OPTS] specification",
+        modifiers: &[],
     },
     OptSpec { name: "mqueue", arity: 1, short_err: "--mqueue takes an argument", modifiers: &[] },
     OptSpec {
         name: "dir",
         arity: 1,
-        short_err: "--dir takes an argument",
-        modifiers: &["perms="],
+        short_err: "--dir takes a DEST[:OPTS] specification",
+        modifiers: &[],
     },
     OptSpec { name: "lock-file", arity: 1, short_err: "--lock-file takes an argument", modifiers: &[] },
     OptSpec { name: "sync-fd", arity: 1, short_err: "--sync-fd takes an argument", modifiers: &[] },
@@ -468,19 +475,19 @@ const OPTS: &[OptSpec] = &[
     },
     OptSpec {
         name: "file",
-        arity: 2,
-        short_err: "--file takes two arguments",
-        modifiers: &["perms="],
+        arity: 1,
+        short_err: "--file takes an FD:DEST[:OPTS] specification",
+        modifiers: &[],
     },
     OptSpec {
         name: "bind-data",
-        arity: 2,
-        short_err: "--bind-data takes two arguments",
-        modifiers: &["ro", "perms="],
+        arity: 1,
+        short_err: "--bind-data takes an FD:DEST[:OPTS] specification",
+        modifiers: &[],
     },
-    OptSpec { name: "symlink", arity: 2, short_err: "--symlink takes two arguments", modifiers: &[] },
+    OptSpec { name: "symlink", arity: 1, short_err: "--symlink takes a TARGET:LINK specification", modifiers: &[] },
     OptSpec { name: "setenv", arity: 2, short_err: "--setenv takes two arguments", modifiers: &[] },
-    OptSpec { name: "chmod", arity: 2, short_err: "--chmod takes two arguments", modifiers: &[] },
+    OptSpec { name: "chmod", arity: 1, short_err: "--chmod takes a MODE:PATH specification", modifiers: &[] },
     // Three-value options.
     OptSpec { name: "overlay", arity: 3, short_err: "--overlay takes three arguments", modifiers: &[] },
 ];
@@ -938,10 +945,11 @@ bitflags::bitflags! {
 }
 
 impl BindMods {
-    /// The options field of a bind spec. Validated here rather than by the
-    /// name-suffix machinery, because these arrive inside a value now and
-    /// nothing has looked at them before this point.
-    fn parse(mods: Mods<'_>, vocab: &[&str], option: &str) -> Result<BindMods> {
+    /// The options field of a bind spec.
+    ///
+    /// `Spec::opts` has already checked the field against `BIND_MODIFIERS`, so
+    /// anything arriving here is a name this option defines.
+    fn parse(mods: Mods<'_>) -> BindMods {
         let mut out = BindMods::empty();
         for m in mods.entries() {
             out |= match m {
@@ -949,16 +957,10 @@ impl BindMods {
                 b"dev" => BindMods::DEV,
                 b"try" => BindMods::TRY,
                 b"fd" => BindMods::FD,
-                other => {
-                    return Err(Error::new(format!(
-                        "--{option}: unknown option {:?}; valid options are {}",
-                        String::from_utf8_lossy(other),
-                        vocab.join(", ")
-                    )))
-                }
+                other => unreachable!("unvalidated bind option {other:?}"),
             };
         }
-        Ok(out)
+        out
     }
 
     // `dev` and `ro` name different mount types rather than composing, because
@@ -995,7 +997,7 @@ fn try_mount_opt(
             let spec = Spec::split(&vals[0], "bind", "SRC:DEST[:OPTS]", 2, 3)?;
             let source = spec.required(0, "source")?;
             let dest = spec.required(1, "destination")?;
-            let mods = BindMods::parse(spec.opts(2), BIND_MODIFIERS, "bind")?;
+            let mods = BindMods::parse(spec.opts(2, BIND_MODIFIERS)?);
 
             let op = setup_op_new(st, mods.op_type()?);
             if mods.contains(BindMods::FD) {
@@ -1050,9 +1052,10 @@ fn try_mount_opt(
             make_setup_overlay_src_ops(st, pending);
         }
         "symlink" => {
+            let spec = Spec::split(&vals[0], "symlink", "TARGET:LINK", 2, 2)?;
             let op = setup_op_new(st, MakeSymlink);
-            st.ops[op].source = Some(path(0));
-            st.ops[op].dest = Some(path(1));
+            st.ops[op].source = Some(PathBuf::from(spec.required(0, "target")?));
+            st.ops[op].dest = Some(PathBuf::from(spec.required(1, "link")?));
         }
         "lock-file" => {
             lock_file_new(st, path(0));
@@ -1082,9 +1085,11 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             st.opt_needs_devpts = true;
         }
         "tmpfs" => {
-            let mods = Mods(&vals[0]);
+            let spec = Spec::split(&vals[0], "tmpfs", "DEST[:OPTS]", 1, 2)?;
+            let mods = spec.opts(1, TMPFS_OPTIONS)?;
+
             let op = setup_op_new(st, MountTmpfs);
-            st.ops[op].dest = Some(path(1));
+            st.ops[op].dest = Some(PathBuf::from(spec.required(0, "destination")?));
             // 0755 is the mode a tmpfs has had here since before it was
             // configurable.
             st.ops[op].perms = mods_perms("tmpfs", mods, 0o755)?;
@@ -1096,21 +1101,28 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             st.ops[op].dest = Some(path(0));
         }
         "dir" => {
+            let spec = Spec::split(&vals[0], "dir", "DEST[:OPTS]", 1, 2)?;
+            let mods = spec.opts(1, PERMS_ONLY)?;
+
             let op = setup_op_new(st, MakeDir);
-            st.ops[op].dest = Some(path(1));
-            st.ops[op].perms = mods_perms("dir", Mods(&vals[0]), 0o755)?;
+            st.ops[op].dest = Some(PathBuf::from(spec.required(0, "destination")?));
+            st.ops[op].perms = mods_perms("dir", mods, 0o755)?;
         }
         "file" => {
-            let mods = Mods(&vals[0]);
-            let file_fd = parse_fd_arg(&vals[1])?;
+            let spec = Spec::split(&vals[0], "file", "FD:DEST[:OPTS]", 2, 3)?;
+            let mods = spec.opts(2, PERMS_ONLY)?;
+            let file_fd = parse_fd_arg(spec.required(0, "descriptor")?)?;
+
             let op = setup_op_new(st, MakeFile);
             st.ops[op].fd = Some(take_fd_arg(file_fd)?);
-            st.ops[op].dest = Some(path(2));
+            st.ops[op].dest = Some(PathBuf::from(spec.required(1, "destination")?));
             st.ops[op].perms = mods_perms("file", mods, 0o666)?;
         }
         "bind-data" => {
-            let mods = Mods(&vals[0]);
-            let file_fd = parse_fd_arg(&vals[1])?;
+            let spec = Spec::split(&vals[0], "bind-data", "FD:DEST[:OPTS]", 2, 3)?;
+            let mods = spec.opts(2, BIND_DATA_OPTIONS)?;
+            let file_fd = parse_fd_arg(spec.required(0, "descriptor")?)?;
+
             // ro selects a different op, as it does for --bind.
             let kind = if mods.has("ro") {
                 MakeRoBindFile
@@ -1119,19 +1131,20 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             };
             let op = setup_op_new(st, kind);
             st.ops[op].fd = Some(take_fd_arg(file_fd)?);
-            st.ops[op].dest = Some(path(2));
+            st.ops[op].dest = Some(PathBuf::from(spec.required(1, "destination")?));
             // mkstemp() gives 0600, which is what this has always created.
             st.ops[op].perms = mods_perms("bind-data", mods, 0o600)?;
         }
         "chmod" => {
-            let (perms, ok, _) = strtoul_full(&vals[0], 8);
+            let spec = Spec::split(&vals[0], "chmod", "MODE:PATH", 2, 2)?;
+            let (perms, ok, _) = strtoul_full(spec.required(0, "mode")?, 8);
             if !ok || perms > 0o7777 {
-                return Err(Error::new("--chmod takes an octal argument <= 07777"));
+                return Err(Error::new("--chmod: MODE is octal and at most 07777"));
             }
             let op = setup_op_new(st, Chmod);
             st.ops[op].flags = SetupOpFlags::NO_CREATE_DEST;
             st.ops[op].perms = u32::try_from(perms).expect("bounded by 07777 above");
-            st.ops[op].dest = Some(path(1));
+            st.ops[op].dest = Some(PathBuf::from(spec.required(1, "path")?));
         }
         _ => return Ok(false),
     }
@@ -1543,37 +1556,44 @@ fn split_modifier_suffixes(flat: &[OsString]) -> Result<Vec<OsString>> {
 // stands alone (`ro`). Spelling either as the other is rejected, so a missing
 // value is caught here rather than becoming a confusing failure later.
 fn check_modifiers(spec: &OptSpec, suffix: &[u8]) -> Result<()> {
-    if suffix.is_empty() {
+    check_vocab(suffix, spec.modifiers, spec.name, "modifier")
+}
+
+// Check a comma-separated list against the names it may contain.
+//
+// Shared by the two places a list appears: as a `:suffix` on an option name,
+// and as the trailing options field of a value specification. A name ending in
+// `=` takes a value, one without stands alone, and spelling either as the other
+// is reported rather than ignored -- so a missing value is caught here instead
+// of becoming a confusing failure further on.
+fn check_vocab(list: &[u8], vocab: &[&str], option: &str, what: &str) -> Result<()> {
+    if list.is_empty() {
         return Ok(());
     }
-    for m in suffix.split(|&b| b == b',') {
+    for m in list.split(|&b| b == b',') {
         let (key, has_value) = match m.iter().position(|&b| b == b'=') {
             Some(k) => (&m[..k], true),
             None => (m, false),
         };
         let key = String::from_utf8_lossy(key);
 
-        let takes_value = spec.modifiers.contains(&format!("{key}=").as_str());
-        let stands_alone = spec.modifiers.contains(&key.as_ref());
+        let takes_value = vocab.contains(&format!("{key}=").as_str());
+        let stands_alone = vocab.contains(&key.as_ref());
 
         if !takes_value && !stands_alone {
             return Err(Error::new(format!(
-                "--{}: unknown modifier {:?}; valid modifiers are {}",
-                spec.name,
-                key,
-                spec.modifiers.join(", ")
+                "--{option}: unknown {what} {key:?}; valid {what}s are {}",
+                vocab.join(", ")
             )));
         }
         if takes_value && !has_value {
             return Err(Error::new(format!(
-                "--{}: modifier {key} takes a value, as {key}=VALUE",
-                spec.name
+                "--{option}: {what} {key} takes a value, as {key}=VALUE"
             )));
         }
         if stands_alone && has_value {
             return Err(Error::new(format!(
-                "--{}: modifier {key} takes no value",
-                spec.name
+                "--{option}: {what} {key} takes no value"
             )));
         }
     }
@@ -1745,7 +1765,7 @@ mod modifier_tests {
     /// options had no spelling for.
     #[test]
     fn every_combination_parses() {
-        let m = |s: &str| BindMods::parse(Mods(OsStr::new(s)), BIND_MODIFIERS, "bind").unwrap();
+        let m = |s: &str| BindMods::parse(Mods(OsStr::new(s)));
 
         assert_eq!(m(""), BindMods::empty());
         assert_eq!(m("ro"), BindMods::RO);

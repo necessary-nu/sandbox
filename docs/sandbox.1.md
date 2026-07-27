@@ -258,7 +258,7 @@ have the corresponding permission zeroed too.
 
 Several of these options take a `:OPTS` modifier list, described with each
 option. A modifier belongs to the single occurrence it is written on, so
-`--tmpfs /a --tmpfs:perms=0700 /b` mounts `/a` with the default mode and `/b`
+`--tmpfs /a --tmpfs /b:perms=0700` mounts `/a` with the default mode and `/b`
 with 0700, whatever order they appear in.
 
 **`--bind SRC:DEST[:OPTS]`**
@@ -356,7 +356,7 @@ Mount procfs on DEST.
 
 Mount new devtmpfs on DEST.
 
-**`--tmpfs[:OPTS] DEST`**
+**`--tmpfs DEST[:OPTS]`**
 
 Mount new tmpfs on DEST. OPTS may include:
 
@@ -366,13 +366,13 @@ Mount new tmpfs on DEST. OPTS may include:
 `size=BYTES`
 : The size of the tmpfs in bytes. Defaults to the kernel's own default.
 
-For example, `--tmpfs:perms=0700,size=10485760 /s` applies both.
+For example, `--tmpfs /s:perms=0700,size=10485760` applies both.
 
 **`--mqueue DEST`**
 
 Mount new mqueue on DEST.
 
-**`--dir[:OPTS] DEST`**
+**`--dir DEST[:OPTS]`**
 
 Create a directory at DEST. If the directory already exists, its permissions
 are unmodified, ignoring `perms=` (use `--chmod` if the permissions of an
@@ -381,7 +381,7 @@ existing directory need to be changed).
 `perms=OCTAL`
 : The mode of a newly-created directory. Defaults to 0755.
 
-**`--file[:OPTS] FD DEST`**
+**`--file FD:DEST[:OPTS]`**
 
 Copy from the file descriptor FD to DEST.
 
@@ -389,7 +389,7 @@ Copy from the file descriptor FD to DEST.
 : The mode of the new file. Defaults to 0666 (note that this is not the same
   default as `--bind-data`).
 
-**`--bind-data[:OPTS] FD DEST`**
+**`--bind-data FD:DEST[:OPTS]`**
 
 Copy from the file descriptor FD to a file which is bind-mounted on DEST.
 
@@ -400,14 +400,15 @@ Copy from the file descriptor FD to a file which is bind-mounted on DEST.
 : The mode of the new file. Defaults to 0600 (note that this is not the same
   default as `--file`).
 
-**`--symlink SRC DEST`**
+**`--symlink TARGET:LINK`**
 
-Create a symlink at DEST with target SRC. It is not considered to be an error
-if DEST already exists as a symbolic link and its target is exactly SRC.
+Create a symlink at LINK pointing at TARGET. It is not considered to be an
+error if LINK already exists as a symbolic link and its target is exactly
+TARGET.
 
-**`--chmod OCTAL PATH`**
+**`--chmod MODE:PATH`**
 
-Set the permissions of PATH, which must already exist, to OCTAL.
+Set the permissions of PATH, which must already exist, to the octal MODE.
 
 ### Lockdown options
 
