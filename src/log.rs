@@ -14,12 +14,15 @@
 //! severity; when stderr is redirected it is not, so a captured log is plain
 //! text.
 //!
-//! Verbosity is `RUST_LOG`, which defaults to `warn` -- the warnings and errors
-//! this crate emits today, and nothing else.
+//! Verbosity defaults to `warn`, and is set by `--verbose`/`--quiet` or by the
+//! `SANDBOX_LOG` environment variable. Deliberately not `RUST_LOG`: this is a
+//! tool other programs invoke, and picking up an ambient setting meant for
+//! something else would change what it reports for reasons nothing to do with
+//! it.
 
 use std::fmt;
 use std::io::IsTerminal;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tracing::{Event, Level, Subscriber};
@@ -53,6 +56,71 @@ impl LevelPrefix {
 impl Default for LevelPrefix {
     fn default() -> Self {
         LevelPrefix(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+/// The environment variable that sets verbosity when no flag does.
+pub const ENV_VAR: &str = "SANDBOX_LOG";
+
+/// The verbosity ladder, quietest first. `--quiet` steps down it and
+/// `--verbose` steps up.
+const LADDER: [&str; 6] = ["off", "error", "warn", "info", "debug", "trace"];
+
+/// Where the ladder starts: warnings and errors, and nothing else.
+const DEFAULT_VERBOSITY: u8 = 2;
+
+/// How much the sandbox reports.
+///
+/// A handle onto the installed filter. `--verbose` and `--quiet` move along a
+/// fixed ladder from `warn`, so they compose (`-vv` is two steps up) and each
+/// occurrence takes effect from the next message onwards.
+///
+/// A flag overrides [`ENV_VAR`] entirely rather than combining with it: an
+/// explicit argument beating the environment is the ordinary expectation, and
+/// stepping a `SANDBOX_LOG` of `sandbox::core=debug` "one louder" has no
+/// meaning to work out.
+#[derive(Clone)]
+pub struct Verbosity {
+    level: Arc<AtomicU8>,
+    reload: Arc<ReloadHandle>,
+}
+
+/// The handle that swaps the live filter, named once so the type does not have
+/// to be spelled out at every use.
+type ReloadHandle = tracing_subscriber::reload::Handle<EnvFilter, tracing_subscriber::Registry>;
+
+impl fmt::Debug for Verbosity {
+    /// The reload handle is not `Debug`, and the level is the only part worth
+    /// showing anyway.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Verbosity")
+            .field(&LADDER[self.step() as usize])
+            .finish()
+    }
+}
+
+impl Verbosity {
+    /// Report one level more.
+    pub fn louder(&self) {
+        self.step_by(1);
+    }
+
+    /// Report one level less.
+    pub fn quieter(&self) {
+        self.step_by(-1);
+    }
+
+    fn step(&self) -> u8 {
+        self.level.load(Ordering::Relaxed)
+    }
+
+    /// Move along the ladder, stopping at either end rather than wrapping: a
+    /// stray extra `-q` should silence, not turn the noise back on.
+    fn step_by(&self, delta: i8) {
+        let last = u8::try_from(LADDER.len() - 1).expect("the ladder is six long");
+        let step = self.step().saturating_add_signed(delta).min(last);
+        self.level.store(step, Ordering::Relaxed);
+        let _ = self.reload.reload(EnvFilter::new(LADDER[step as usize]));
     }
 }
 
@@ -124,18 +192,35 @@ where
     }
 }
 
-/// Install the diagnostics subscriber, returning the handle to the one
-/// formatting choice the command line can still change.
+/// The parts of the installed subscriber the command line can still change.
+///
+/// Both are handles onto the live subscriber rather than settings applied at
+/// startup, because the options that change them are read *after* the
+/// subscriber is installed -- and may arrive over an `--args` descriptor, so
+/// there is no earlier moment at which they are all known.
+#[derive(Clone, Debug)]
+pub struct Diagnostics {
+    /// Whether messages carry a `<N>` syslog severity.
+    pub level_prefix: LevelPrefix,
+    /// How much is reported.
+    pub verbosity: Verbosity,
+}
+
+/// Install the diagnostics subscriber.
 ///
 /// Called once, before anything can be reported. Installing a subscriber can
 /// only fail if one is already installed -- which happens when a unit test in
 /// this crate has already called `init` -- and the existing one is just as
 /// usable, so the failure is ignored rather than being made fatal.
 #[must_use]
-pub fn init() -> LevelPrefix {
-    let level_prefix = LevelPrefix::default();
+pub fn init() -> Diagnostics {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
 
-    let _ = tracing_subscriber::fmt()
+    let level_prefix = LevelPrefix::default();
+    let (filter, reload) = tracing_subscriber::reload::Layer::new(env_filter());
+
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .event_format(SandboxFormat {
             level_prefix: level_prefix.clone(),
             // Colour is for a person reading a terminal. Redirected stderr is
@@ -143,21 +228,35 @@ pub fn init() -> LevelPrefix {
             // and escape sequences there are corruption, not decoration.
             ansi: std::io::stderr().is_terminal(),
         })
-        .with_writer(std::io::stderr)
-        .with_env_filter(env_filter())
+        .with_writer(std::io::stderr);
+
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt_layer)
         .try_init();
 
-    level_prefix
+    Diagnostics {
+        level_prefix,
+        verbosity: Verbosity {
+            level: Arc::new(AtomicU8::new(DEFAULT_VERBOSITY)),
+            reload: Arc::new(reload),
+        },
+    }
 }
 
-/// The verbosity filter: `RUST_LOG` if it is set and well-formed, otherwise
+/// The verbosity filter: `SANDBOX_LOG` if it is set and well-formed, otherwise
 /// warnings and errors.
 ///
-/// A malformed `RUST_LOG` falls back to the default rather than being fatal --
-/// a typo in a debugging environment variable is no reason to refuse to build
-/// a sandbox.
+/// Deliberately not `RUST_LOG`. This is a sandboxing tool, often invoked from
+/// inside other programs; picking up an ambient `RUST_LOG` set for something
+/// else would change what it reports for reasons nothing to do with it.
+///
+/// A malformed value falls back to the default rather than being fatal -- a
+/// typo in a debugging environment variable is no reason to refuse to build a
+/// sandbox.
 fn env_filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"))
+    EnvFilter::try_from_env(ENV_VAR)
+        .unwrap_or_else(|_| EnvFilter::new(LADDER[DEFAULT_VERBOSITY as usize]))
 }
 
 #[cfg(test)]

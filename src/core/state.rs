@@ -96,7 +96,7 @@ pub(super) struct State {
     // The handle onto the diagnostics formatter, so that --level-prefix can
     // reach it from the option replay. State is what the parser is threaded
     // through; nothing else here is read by the logging path.
-    pub(super) level_prefix: crate::log::LevelPrefix,
+    pub(super) diagnostics: crate::log::Diagnostics,
 
     pub(super) ns_infos: [NsInfo; 6],
     pub(super) ops: Vec<SetupOp>,
@@ -105,9 +105,9 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(level_prefix: crate::log::LevelPrefix) -> State {
+    pub(super) fn new(diagnostics: crate::log::Diagnostics) -> State {
         State {
-            level_prefix,
+            diagnostics,
             real_uid: 0,
             real_gid: 0,
             overflow_uid: 0,

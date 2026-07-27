@@ -36,6 +36,9 @@ const USAGE_BODY: &[&str] = &[
     "    --args FD                    Parse NUL-separated args from FD",
     "    --argv0 VALUE                Set argv[0] to the value VALUE before running the program",
     "    --level-prefix               Prepend e.g. <3> to diagnostic messages",
+    "    --verbose, -v                Report more; repeat for more still. Steps up from",
+    "                                 the default of warnings and errors",
+    "    --quiet, -q                  Report less; repeat to silence entirely",
     "    --unshare[:try] LIST         Create new namespaces. LIST is a comma-separated list of",
     "                                 user, ipc, pid, net, uts, cgroup -- or all for every one",
     "                                 of them. Prefix a name with ^ to exclude it, e.g.",
@@ -325,6 +328,8 @@ const BIND_MODIFIERS: &[&str] = &["ro", "dev", "try", "fd"];
 const OPTS: &[OptSpec] = &[
     // Flags (arity 0).
     OptSpec { name: "level-prefix", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "verbose", arity: 0, short_err: "", modifiers: &[] },
+    OptSpec { name: "quiet", arity: 0, short_err: "", modifiers: &[] },
     OptSpec {
         name: "unshare",
         arity: 1,
@@ -647,6 +652,14 @@ fn expand_args(
 
         if a == "--help" || a == "-h" {
             usage(st, EXIT_SUCCESS, true);
+        } else if a == "-v" || a == "-q" {
+            // The only short options with a long twin. Rewritten here rather
+            // than registered separately, so there is one spelling below this
+            // point. They are not bundled: -vv is not -v -v, because bundling
+            // would have to guess at every other short-looking token too.
+            let long = if a == "-v" { "--verbose" } else { "--quiet" };
+            out.push(OsString::from(long));
+            i += 1;
         } else if a == "--version" || a == "-V" {
             print_version_and_exit();
         } else if a == "--completions" {
@@ -859,8 +872,12 @@ fn set_unshare(st: &mut State, ns: &str, on: bool, best_effort: bool) -> Result<
 fn try_flag_opt(st: &mut State, name: &str) -> bool {
     match name {
         "level-prefix" => {
-            st.level_prefix.enable();
+            st.diagnostics.level_prefix.enable();
         }
+        // Each occurrence is a step, so -v -v is two. They take effect from the
+        // next message onwards, like --level-prefix.
+        "verbose" => st.diagnostics.verbosity.louder(),
+        "quiet" => st.diagnostics.verbosity.quieter(),
         "disable-userns" => st.opt_disable_userns = true,
         "assert-userns-disabled" => st.opt_assert_userns_disabled = true,
         "new-session" => st.opt_new_session = true,
@@ -1325,21 +1342,30 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Result<Vec<OsString>> 
 
     for o in OPTS {
         if o.arity == 0 {
-            // A flag carries no values. `indices_of` reports a (bogus) index even
-            // for absent Count flags, so presence must be tested via the count.
-            // clap also collapses repeated occurrences of the same flag to a
-            // single index; since every flag's effect is idempotent this only
-            // affects the (untested) adjacency diagnostics.
-            if m.get_count(o.name) == 0 {
+            // A flag carries no values. `indices_of` reports a (bogus) index
+            // even for absent Count flags, so presence is tested via the count.
+            let count = m.get_count(o.name);
+            if count == 0 {
                 continue;
             }
+
+            // One event per *occurrence*, from the count rather than from the
+            // indices. clap collapses repeated occurrences of one flag to a
+            // single index, so replaying the indices would apply --verbose or
+            // --quiet once however many times they were given -- fine while
+            // every flag was idempotent, wrong as soon as one accumulates.
+            //
+            // Where clap reports fewer indices than occurrences, the extra
+            // events reuse the first: they are the same flag repeated, so any
+            // position among them gives the same result.
             let idxs: Vec<usize> = m
                 .indices_of(o.name)
                 .map(std::iter::Iterator::collect)
                 .unwrap_or_default();
-            for &ix in &idxs {
+            let first = idxs.first().copied().unwrap_or(0);
+            for k in 0..count as usize {
                 events.push(OptEvent {
-                    idx: ix,
+                    idx: idxs.get(k).copied().unwrap_or(first),
                     name: o.name,
                     vals: Vec::new(),
                 });

@@ -779,29 +779,46 @@ fn diagnostics_are_uncoloured_when_redirected() {
     );
 }
 
-// RUST_LOG selects verbosity. Raising the threshold above `warn` drops the
+// SANDBOX_LOG selects verbosity. Raising the threshold above `warn` drops the
 // warning, without changing what the run actually does.
 #[test]
-fn rust_log_filters_diagnostics() {
+fn sandbox_log_filters_diagnostics() {
+    let out = run_with_env(
+        &["--chdir", "/", "--chdir", "/", "true"],
+        &[("SANDBOX_LOG", "error")],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        !stderr(&out).contains("Only the last --chdir option"),
+        "warning survived SANDBOX_LOG=error: {}",
+        stderr(&out)
+    );
+}
+
+// RUST_LOG is deliberately not consulted. This tool is invoked from inside
+// other programs, and picking up an ambient setting meant for something else
+// would change what it reports for reasons nothing to do with it.
+#[test]
+fn rust_log_is_ignored() {
     let out = run_with_env(
         &["--chdir", "/", "--chdir", "/", "true"],
         &[("RUST_LOG", "error")],
     );
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(
-        !stderr(&out).contains("Only the last --chdir option"),
-        "warning survived RUST_LOG=error: {}",
+        stderr(&out).contains("Only the last --chdir option will take effect"),
+        "RUST_LOG was consulted: {}",
         stderr(&out)
     );
 }
 
-// A malformed RUST_LOG falls back to the default filter rather than being
+// A malformed SANDBOX_LOG falls back to the default filter rather than being
 // fatal: a typo in a debugging variable must not stop a sandbox being built.
 #[test]
-fn malformed_rust_log_is_not_fatal() {
+fn malformed_sandbox_log_is_not_fatal() {
     let out = run_with_env(
         &["--chdir", "/", "--chdir", "/", "true"],
-        &[("RUST_LOG", "!!!bogus:::")],
+        &[("SANDBOX_LOG", "!!!bogus:::")],
     );
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert!(
@@ -809,6 +826,43 @@ fn malformed_rust_log_is_not_fatal() {
         "default filter not restored: {}",
         stderr(&out)
     );
+}
+
+// --quiet steps down the verbosity ladder and accumulates, so two of them
+// silence errors as well as warnings. That accumulation is why the option
+// replay counts occurrences rather than clap's indices, which collapse.
+#[test]
+fn quiet_accumulates() {
+    // One step: the warning goes, the run is unchanged.
+    let out = run(&["-q", "--chdir", "/", "--chdir", "/", "true"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
+
+    // An error still shows at one step down.
+    let out = run(&["-q", "--bind", "/nonexistent", "/x", "true"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("Can't find source path"),
+        "one -q should not have silenced errors: {}",
+        stderr(&out)
+    );
+
+    // Two steps silences it -- but the exit status still reports the failure,
+    // which is the part that must not be quietable.
+    let out = run(&["-q", "-q", "--bind", "/nonexistent", "/x", "true"]);
+    assert!(!out.status.success(), "quiet must not mask the exit status");
+    assert!(
+        stderr(&out).is_empty(),
+        "two -q should have silenced the error: {}",
+        stderr(&out)
+    );
+
+    // The long form is the same option, and a third step does not wrap around.
+    let out = run(&[
+        "--quiet", "--quiet", "--quiet", "--bind", "/nope", "/x", "true",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).is_empty(), "stderr: {}", stderr(&out));
 }
 
 // The four bind combinations the old separately-named options could not spell:

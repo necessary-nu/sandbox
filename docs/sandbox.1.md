@@ -85,6 +85,37 @@ numbers larger than 4 indicate informational messages. These prefixes can be
 parsed by tools compatible with `logger --prio-prefix` (see logger(1)) or
 `systemd-cat --level-prefix=1` (see systemd-cat(1)).
 
+**`--verbose`**, **`-v`**
+
+Report more. `sandbox` reports warnings and errors by default; each `--verbose`
+steps one level further, through informational, debug and trace output.
+
+Repeat it for more: `-v -v` is two steps. The short form is not bundled, so
+`-vv` is not the same as `-v -v`.
+
+**`--quiet`**, **`-q`**
+
+Report less. Each `--quiet` steps one level down: the first silences warnings,
+the second silences errors too, and further ones do nothing rather than
+wrapping around.
+
+This only affects what is *reported*. A sandbox that could not be built still
+fails, and the exit status still says so.
+
+**Environment: `SANDBOX_LOG`**
+
+Sets the verbosity when no `--verbose` or `--quiet` is given, using the syntax
+of the `tracing` crate's `EnvFilter` -- a level name such as `debug`, or a
+per-target filter such as `sandbox::core=debug`. A `--verbose` or `--quiet` on
+the command line overrides it entirely.
+
+`RUST_LOG` is deliberately **not** consulted. `sandbox` is frequently invoked
+from inside other programs, and picking up an ambient setting meant for one of
+them would change what it reports for reasons nothing to do with it.
+
+A malformed value falls back to the default rather than being fatal: a typo in
+a debugging variable should not stop a sandbox being built.
+
 ### Options related to kernel namespaces
 
 **`--unshare[:try] LIST`**

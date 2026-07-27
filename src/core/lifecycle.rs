@@ -1420,16 +1420,18 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
 )]
 pub fn run(argv: &[OsString]) -> i32 {
-    // Before anything can be reported. --level-prefix reaches the formatter
-    // through the returned handle, which State carries to the option replay.
-    let level_prefix = crate::log::init();
+    // Before anything can be reported. --level-prefix and --verbose/--quiet
+    // reach the installed subscriber through these handles, which State carries
+    // to the option replay -- the options may arrive over an --args descriptor,
+    // so there is no earlier moment at which they are known.
+    let diagnostics = crate::log::init();
 
     // The single place a setup failure is turned into a diagnostic and an exit
     // status. Everything before the clone returns an error instead of ending
     // the process, so a caller driving this in-process can be told what went
     // wrong; everything after it runs in the sandboxed child, where stopping is
     // the only correct answer and `die` still applies.
-    match run_sandbox(argv, level_prefix) {
+    match run_sandbox(argv, diagnostics) {
         Ok(code) => code,
         Err(e) => {
             tracing::error!("{e}");
@@ -1442,8 +1444,8 @@ pub fn run(argv: &[OsString]) -> i32 {
     clippy::similar_names,
     reason = "`argv` is the C argument vector by its conventional name, and `ns_uid`/`ns_gid` name the two halves of one namespace mapping"
 )]
-fn run_sandbox(argv: &[OsString], level_prefix: crate::log::LevelPrefix) -> SetupResult<i32> {
-    let mut state = State::new(level_prefix);
+fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> SetupResult<i32> {
+    let mut state = State::new(diagnostics);
     let st = &mut state;
 
     early_init(argv);
