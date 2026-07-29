@@ -225,10 +225,13 @@ fn setup_op_overlay(
         c"overlay",
         dest,
         c"overlay",
-        // MS_MGC_VAL is the historical mount(2) magic word (0xC0ED0000); like
-        // every other MS_* bit it lives in the kernel's 32-bit flag word.
+        // MS_MGC_VAL is the historical mount(2) magic word (0xC0ED0000). The
+        // width of `MountFlags` follows the target, so the conversion infers
+        // its destination rather than naming one.
         MountFlags::from_bits_retain(
-            u32::try_from(libc::MS_MGC_VAL).expect("MS_MGC_VAL fits in 32 bits"),
+            libc::MS_MGC_VAL
+                .try_into()
+                .expect("MS_MGC_VAL fits the target's mount flag word"),
         ) | MountFlags::NOSUID
             | MountFlags::NODEV,
         Some(data.as_c_str()),

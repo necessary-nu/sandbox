@@ -14,7 +14,12 @@ use std::path::PathBuf;
 // `ns_do_unshare`), so NsInfo only needs the name and the discovered id.
 pub(super) struct NsInfo {
     pub(super) name: &'static CStr,
-    pub(super) id: libc::ino_t,
+    /// The namespace's inode number, as `/proc/self/ns/*` reports it.
+    ///
+    /// `u64` rather than `libc::ino_t`, which is 32 bits on some targets: this
+    /// is only ever compared and reported, never handed back to libc, and the
+    /// stat wrapper widens it to 64 bits on every target anyway.
+    pub(super) id: u64,
 }
 
 // ---------------------------------------------------------------------------

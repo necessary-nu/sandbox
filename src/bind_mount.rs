@@ -601,11 +601,17 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
 }
 
 // The flag word a `mount(2)` remount is issued with. The `MS_*` constants are
-// `c_ulong`, but the kernel's flag word (and `MountFlags`) is 32 bits wide, and
-// every bit that can appear here comes from that fixed set of constants.
+// `c_ulong`, and every bit that can appear here comes from that fixed set of
+// constants. The width of `MountFlags` itself follows the target -- 32 bits on
+// most, 64 on s390x and powerpc64 -- so the conversion is left to infer its
+// destination rather than naming one that is only right on some machines.
 fn remount_flags(new_flags: c_ulong) -> MountFlags {
     let flags = libc::MS_SILENT | libc::MS_BIND | libc::MS_REMOUNT | new_flags;
-    MountFlags::from_bits_retain(u32::try_from(flags).expect("MS_* flags fit in 32 bits"))
+    MountFlags::from_bits_retain(
+        flags
+            .try_into()
+            .expect("MS_* flags fit the target's mount flag word"),
+    )
 }
 
 // Apply the flags to the submounts of a recursive bind mount. A bind mount does

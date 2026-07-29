@@ -34,9 +34,38 @@ jobs:
       run: cargo build --all-targets
 
     - name: Smoke test
-      run: cargo run --bin sandbox -- --bind / / --tmpfs /tmp true
+      run: cargo run --bin sandbox -- --bind /:/ --tmpfs /tmp true
 
     - name: Test
       # Serial: the two namespace-join tests in tests/ns.rs race under
       # cargo's default parallelism. See wait_for_uid_map() there.
       run: cargo test -- --test-threads=1
+
+  cross-check:
+    name: Compile for other architectures
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Targets distros build sandboxing tools for, chosen to vary the things
+        # that break: pointer width (armv7 is 32-bit), endianness (powerpc64 is
+        # big-endian), and the widths libc gives its own types (MountFlags is 64
+        # bits on s390x and powerpc64, 32 elsewhere; ino_t is 32 bits on armv7).
+        #
+        # Every one of those differences was a compile error the first time this
+        # ran. `cargo check` needs no cross toolchain, since it does not link.
+        target:
+        - aarch64-unknown-linux-gnu
+        - armv7-unknown-linux-gnueabihf
+        - riscv64gc-unknown-linux-gnu
+        - powerpc64-unknown-linux-gnu
+        - s390x-unknown-linux-gnu
+    steps:
+    - name: Check out
+      uses: actions/checkout@v4
+
+    - name: Add the target
+      run: rustup target add ${{ matrix.target }}
+
+    - name: Check
+      run: cargo check --target ${{ matrix.target }} --all-targets
