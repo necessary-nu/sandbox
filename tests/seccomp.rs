@@ -18,6 +18,9 @@
 
 #![cfg(target_arch = "x86_64")]
 
+mod common;
+
+use common::example_bin;
 use std::io::Write as _;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::ExitStatusExt as _;
@@ -173,7 +176,7 @@ impl Drop for SeccompPipe {
 /// (exercises stacking and the multi-program apply loop).
 fn run_with_seccomp(filters: &[Vec<libc::sock_filter>], syscall: &str) -> i32 {
     let sandbox = env!("CARGO_BIN_EXE_sandbox");
-    let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
+    let try_syscall = example_bin("try_syscall");
 
     // Keep the pipes alive (and their fds open) until after the child exits.
     let pipes: Vec<SeccompPipe> = filters
@@ -235,11 +238,12 @@ fn no_seccomp_baseline() {
     assert!(sandbox_usable(), "sandbox cannot run in this environment");
 
     let sandbox = env!("CARGO_BIN_EXE_sandbox");
-    let try_syscall = env!("CARGO_BIN_EXE_try_syscall");
+    let try_syscall = example_bin("try_syscall");
 
     let code = |syscall: &str| -> i32 {
         Command::new(sandbox)
-            .args(["--bind", "/:/:ro", try_syscall, syscall])
+            .args(["--bind", "/:/:ro"])
+            .args([&try_syscall, std::path::Path::new(syscall)])
             .stdin(std::process::Stdio::null())
             .status()
             .expect("spawn sandbox")

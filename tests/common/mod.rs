@@ -71,6 +71,30 @@ pub fn tool(name: &str) -> String {
         .to_owned()
 }
 
+/// Absolute path to one of the crate's examples.
+///
+/// The seccomp helper is an example rather than a binary so that `cargo install`
+/// does not put a program whose whole purpose is making deliberately bad
+/// syscalls onto someone's `PATH`. Examples get no `CARGO_BIN_EXE_*`, so the
+/// path is derived from this test binary's own location: a test lives at
+/// `target/<profile>/deps/<name>-<hash>`, beside `target/<profile>/examples/`.
+///
+/// `cargo test` builds examples, so this resolves during a normal test run.
+pub fn example_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("the test binary's own path");
+    let profile = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("a test binary lives under target/<profile>/deps/");
+    let path = profile.join("examples").join(name);
+    assert!(
+        path.is_file(),
+        "{} was not built; `cargo test` builds examples, so something else ran this",
+        path.display()
+    );
+    path
+}
+
 /// A command's stdout, with invalid UTF-8 replaced. Tests that care about the
 /// exact bytes compare `Output::stdout` directly instead.
 pub fn stdout(o: &Output) -> String {
