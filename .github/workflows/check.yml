@@ -41,6 +41,26 @@ jobs:
       # cargo's default parallelism. See wait_for_uid_map() there.
       run: cargo test -- --test-threads=1
 
+    - name: Build the privileged tests
+      # Built as the normal user so the target directory stays writable by it;
+      # only the resulting binary is run as root.
+      run: |
+        cargo test --test root --no-run --message-format=json > /tmp/root-build.json
+
+    - name: Test the privileged paths as root
+      # tests/root.rs covers the branch taken when real uid is 0 -- the
+      # capability set acquire_privs records, and the dropping --cap-add and
+      # --cap-drop drive. Everything in tests/run.rs adds `--unshare user`, so
+      # without this lane that code never executes.
+      #
+      # The tests are #[ignore]d, so this is the only thing that runs them, and
+      # they assert they are root rather than skipping quietly.
+      run: |
+        BIN=$(jq -r 'select(.executable != null and .target.name == "root") | .executable' \
+              /tmp/root-build.json | tail -1)
+        test -n "$BIN" || { echo "could not find the root test binary"; exit 1; }
+        sudo "$BIN" --ignored --test-threads=1
+
   cross-check:
     name: Compile for other architectures
     runs-on: ubuntu-latest
