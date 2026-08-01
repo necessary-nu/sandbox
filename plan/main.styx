@@ -257,8 +257,9 @@ children (
             {
                 id hardening.api
                 title "Every hardening control in the Config API, not the command line alone"
+                priority 0
                 implements {
-                    rust ([spec:sandbox:req:hardening.expressible-in-config])
+                    main ([spec:sandbox:req:hardening.expressible-in-config])
                 }
             }
         )
@@ -452,8 +453,9 @@ children (
             {
                 id config-file.hardening
                 title "The hardening controls in a document, in a shape worth writing by hand"
+                priority 0
                 implements {
-                    rust ([spec:sandbox:req:config-file.every-other-option] [spec:sandbox:syn:config-file.hardening-shape])
+                    main ([spec:sandbox:req:config-file.every-other-option] [spec:sandbox:syn:config-file.hardening-shape])
                 }
                 deps (hardening.api)
             }
