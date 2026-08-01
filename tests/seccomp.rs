@@ -403,7 +403,7 @@ fn the_default_profile_denies_terminal_injection() {
 // other. The kernel evaluates every filter and takes the most restrictive
 // result, so the syscalls denied by each are denied together.
 //
-// [spec:sandbox:req:seccomp.composition/test]
+// [spec:sandbox:req:seccomp.composition+1/test]
 #[test]
 fn a_profile_and_a_supplied_program_are_both_installed() {
     assert!(sandbox_usable(), "sandbox cannot run in this environment");
@@ -438,7 +438,7 @@ fn a_profile_and_a_supplied_program_are_both_installed() {
 // and each decides the calls the other is silent about. The default's TIOCSTI
 // denial and root emulation's faked chown are both in force at once.
 //
-// [spec:sandbox:req:seccomp.composition/test]
+// [spec:sandbox:req:seccomp.composition+1/test]
 #[test]
 fn two_profiles_that_do_not_disagree_are_both_installed() {
     assert!(sandbox_usable(), "sandbox cannot run in this environment");
