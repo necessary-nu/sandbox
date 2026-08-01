@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T21:30:24.849540304Z
+last_sync_at 2026-08-01T21:32:51.047518471Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -42,7 +42,6 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id apparmor.profile, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T21:30:26.669826664Z}
 )
 
 impl_evidence (
@@ -62,6 +61,13 @@ impl_evidence (
         {impl_name main, rule apparmor.userns-diagnostic}
     ), rule_versions_seen (
         {id apparmor.userns-diagnostic, version 1}
+    )}
+    {id apparmor.profile, covered_rules (
+        apparmor.shipped-profile
+    ), covered_claims (
+        {impl_name main, rule apparmor.shipped-profile}
+    ), rule_versions_seen (
+        {id apparmor.shipped-profile, version 0}
     )}
     {id apparmor.transition, covered_rules (
         apparmor.transition
