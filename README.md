@@ -28,16 +28,29 @@ larger framework — is responsible for defining the security model. See
 Building
 --------
 
-Requires a Rust toolchain supporting edition 2024 (1.85 or newer) and Linux.
+Linux, and a Rust toolchain new enough for edition 2024 — 1.85 or later, which
+is also what the dependencies ask for.
 
 ```sh
-cargo build --release
+cargo install --git https://github.com/necessary-nu/sandbox
 ```
 
-The binary is written to `target/release/sandbox`. There is no install step
-beyond copying that binary somewhere on your `PATH`. There is no setuid mode:
-the binary refuses to run if it has been made setuid, so the host must have
-unprivileged user namespaces enabled (or you must run as root).
+or, from a checkout:
+
+```sh
+cargo install --path .
+```
+
+Either puts `sandbox` in `~/.cargo/bin`. To build without installing, `cargo
+build --release` writes `target/release/sandbox`, which is self-contained and
+can be copied anywhere on your `PATH`.
+
+There is no crates.io release, and `cargo install sandbox` is not this: that
+name there belongs to an unrelated crate.
+
+There is no setuid mode either — the binary refuses to run if it has been made
+setuid — so the host needs unprivileged user namespaces enabled, or you need to
+be root.
 
 Usage
 -----
