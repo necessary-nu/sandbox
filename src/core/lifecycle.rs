@@ -42,7 +42,7 @@ use super::seccomp::seccomp_programs_apply;
 use super::state::State;
 use crate::apparmor::{self, Confinement};
 use crate::cgroup::{self, Hierarchy, ProcessLimit};
-use crate::hardening::Enforcement;
+use crate::hardening::{self, Enforcement};
 use crate::landlock::{self, FsAccess, NetAccess, Ruleset};
 use crate::limits;
 
@@ -1455,6 +1455,46 @@ fn apply_resource_limits(st: &State) {
     }
 }
 
+/// Ask for the `AppArmor` profile transition `--apparmor-profile` named.
+///
+/// Ahead of the Landlock ruleset, because the request is a write to a file
+/// under `/proc/self/attr` and a ruleset that was never asked to grant `/proc`
+/// would deny it. Asking first costs nothing: the request does nothing until
+/// the exec.
+//
+// [spec:sandbox:sem:apparmor.transition-order]
+// [spec:sandbox:req:apparmor.transition]
+fn request_apparmor_transition(st: &State) {
+    let Some(profile) = &st.opt_apparmor_profile else {
+        return;
+    };
+
+    // A profile asked for on a kernel without AppArmor is a control that was
+    // requested and cannot be applied. Going ahead silently would leave the
+    // caller believing the command was confined when it was not.
+    if !Confinement::current().is_enabled()
+        && let Err(e) = hardening::not_applied(
+            Enforcement::from_flag(st.opt_not_a_security_boundary),
+            "the AppArmor profile transition",
+            "AppArmor is not loaded in the running kernel",
+        )
+    {
+        die(&e.to_string());
+    }
+
+    if Confinement::current().is_enabled()
+        && let Err(e) = apparmor::transition_on_exec(profile)
+    {
+        die_with_error(
+            &format!(
+                "Can't request an AppArmor transition to {}",
+                profile.to_string_lossy(),
+            ),
+            e,
+        );
+    }
+}
+
 /// Build and apply the Landlock ruleset.
 ///
 /// This is the last thing before the seccomp filters and the exec, and it is
@@ -1534,6 +1574,8 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     set_ambient_capabilities(st);
 
     apply_resource_limits(st);
+
+    request_apparmor_transition(st);
 
     apply_landlock(st);
 

@@ -89,6 +89,9 @@ pub(super) struct State {
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
+    /// The `AppArmor` profile `--apparmor-profile` asked the command to
+    /// transition into at exec.
+    pub(super) opt_apparmor_profile: Option<OsString>,
     /// Landlock path rules, as `--landlock` gave them.
     pub(super) landlock_paths: Vec<(std::path::PathBuf, crate::landlock::FsAccess)>,
     /// Landlock TCP port rules, as `--landlock-tcp` gave them.
@@ -161,6 +164,7 @@ impl State {
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
             opt_not_a_security_boundary: false,
+            opt_apparmor_profile: None,
             landlock_paths: Vec::new(),
             landlock_ports: Vec::new(),
             limits: Vec::new(),

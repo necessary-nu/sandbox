@@ -296,6 +296,14 @@ children (
                     main ([spec:sandbox:req:apparmor.transition] [spec:sandbox:sem:apparmor.transition-order])
                 }
                 deps (apparmor.detect)
+                log (
+                    {
+                        at 2026-08-01T21:27:10.610743101Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
 
             {

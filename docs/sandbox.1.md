@@ -419,6 +419,25 @@ Set the permissions of PATH, which must already exist, to the octal MODE.
 
 ### Lockdown options
 
+**`--apparmor-profile NAME`**
+
+Transition the sandboxed command into the named AppArmor profile at `execve`.
+The request is written to `/proc/self/attr/apparmor/exec`; no libapparmor is
+linked, for the same reason no libselinux is.
+
+The kernel validates the profile as the request is made rather than at the exec,
+so a name it does not know fails immediately, while `sandbox` is still in a
+position to report it.
+
+Requesting a transition on a system where AppArmor is not loaded is an error,
+unless `--not-a-security-boundary` was given. Ignoring the request would leave
+the caller believing the command was confined when it was not, which is how
+`--exec-label` treats a system without `SELinux`.
+
+Note that this is the profile the *command* runs under. It is unrelated to the
+profile `sandbox` itself may need in order to create a user namespace at all --
+see the note on unprivileged user namespaces below.
+
 **`--landlock SPEC`**
 
 Grant Landlock access rights over a path hierarchy. SPEC is an absolute path

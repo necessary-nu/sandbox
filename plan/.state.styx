@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T21:24:55.43631531Z
+last_sync_at 2026-08-01T21:27:07.818350411Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -8,7 +8,7 @@ rule_versions (
     {id apparmor.shipped-profile, version 0}
     {id apparmor.transition, version 0}
     {id apparmor.transition-order, version 0}
-    {id apparmor.userns-diagnostic, version 0}
+    {id apparmor.userns-diagnostic, version 1}
     {id hardening.no-silent-degradation, version 0}
     {id landlock.abi-degradation, version 0}
     {id landlock.abi-negotiation, version 0}
@@ -42,7 +42,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id apparmor.diagnose, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T21:24:57.144797801Z}
+    {id apparmor.transition, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T21:27:10.610743101Z}
 )
 
 impl_evidence (
@@ -55,6 +55,13 @@ impl_evidence (
     ), rule_versions_seen (
         {id apparmor.confinement, version 0}
         {id apparmor.detect-at-runtime, version 0}
+    )}
+    {id apparmor.diagnose, covered_rules (
+        apparmor.userns-diagnostic
+    ), covered_claims (
+        {impl_name main, rule apparmor.userns-diagnostic}
+    ), rule_versions_seen (
+        {id apparmor.userns-diagnostic, version 1}
     )}
     {id hardening.degradation, covered_rules (
         hardening.no-silent-degradation

@@ -94,6 +94,7 @@ const USAGE_BODY: &[&str] = &[
     "    --seccomp FD                 Load and use seccomp rules from FD (repeatable)",
     "    --seccomp-profile NAME       Install a built-in seccomp profile (repeatable)",
     "    --limit SPEC                 Set resource limits, e.g. nproc=64,as=2G (repeatable)",
+    "    --apparmor-profile NAME      Transition the command into an AppArmor profile",
     "    --landlock SPEC              Grant Landlock rights, e.g. /usr:read:exec (repeatable)",
     "    --landlock-tcp SPEC          Grant TCP rights by port, e.g. 443:connect (repeatable)",
     "    --block-fd FD                Block on FD until some data to read is available",
@@ -555,6 +556,12 @@ const OPTS: &[OptSpec] = &[
         name: "seccomp",
         arity: 1,
         short_err: "--seccomp takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "apparmor-profile",
+        arity: 1,
+        short_err: "--apparmor-profile takes an argument",
         modifiers: &[],
     },
     OptSpec {
@@ -1550,6 +1557,9 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             // closes it.
             let the_fd = take_fd_arg(parse_fd_arg(&vals[0])?)?;
             seccomp_program_new(st, the_fd);
+        }
+        "apparmor-profile" => {
+            st.opt_apparmor_profile = Some(vals[0].clone());
         }
         "landlock" => {
             st.landlock_paths

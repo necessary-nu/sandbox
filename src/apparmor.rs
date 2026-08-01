@@ -13,7 +13,10 @@
 // tries, and this module supplies what is needed to explain a refusal
 // afterwards without overstating what it knows.
 
+use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
 
 /// Where the kernel says whether `AppArmor` is loaded. Readable without
 /// securityfs being mounted, which `/sys/kernel/security/lsm` is not.
@@ -21,6 +24,47 @@ const ENABLED: &str = "/sys/module/apparmor/parameters/enabled";
 
 /// Where a process's own confinement is readable.
 const CURRENT: &str = "/proc/self/attr/apparmor/current";
+
+/// Where a transition is requested.
+const EXEC: &str = "/proc/self/attr/apparmor/exec";
+
+/// Ask the kernel to transition into `profile` at the next `execve`.
+///
+/// The value is written in one `write(2)`, as the attribute files require. Two
+/// things differ from the `SELinux` equivalent alongside it: the value carries a
+/// command word, and it carries no trailing NUL -- `exec <profile>` is what
+/// libapparmor writes, and the terminator the `SELinux` interface wants is not
+/// wanted here.
+///
+/// The kernel validates the profile as the write happens rather than at the
+/// exec, so a profile it does not know is refused here with `ENOENT` instead of
+/// failing later where nothing would be left to report it.
+///
+/// The write requires a single-threaded process and fails with `EACCES`
+/// otherwise, because the credential it changes belongs to the process and not
+/// to the thread asking. The sandbox is single-threaded throughout, for the
+/// same reason it has to be to unshare a user namespace at all.
+///
+/// # Errors
+///
+/// Returns the error from opening or writing the attribute file.
+//
+// [spec:sandbox:req:apparmor.transition]
+pub fn transition_on_exec(profile: &OsStr) -> io::Result<()> {
+    // A profile name arrives as a command-line argument, which is bytes.
+    let mut buf = b"exec ".to_vec();
+    buf.extend_from_slice(profile.as_bytes());
+
+    let mut file = fs::OpenOptions::new().write(true).open(EXEC)?;
+    let written = file.write(&buf)?;
+    if written != buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short write requesting an AppArmor transition",
+        ));
+    }
+    Ok(())
+}
 
 /// What the sandbox can see of `AppArmor`.
 ///
@@ -200,6 +244,49 @@ mod tests {
     #[test]
     fn nothing_is_said_where_apparmor_is_not_loaded() {
         assert_eq!(userns_refusal_hint(&Confinement::Absent), None);
+    }
+
+    /// The kernel checks the profile as the write happens, so a name it does
+    /// not know fails here rather than at the exec, where there would be
+    /// nothing left to report it.
+    ///
+    /// Forked because the write is refused outright in a multi-threaded
+    /// process, and a test harness is one. That is not a limitation of the
+    /// sandbox, which is single-threaded wherever this runs.
+    //
+    // [spec:sandbox:req:apparmor.transition/test]
+    #[test]
+    fn an_unknown_profile_is_refused_when_it_is_requested() {
+        if !Confinement::current().is_enabled() {
+            eprintln!("no AppArmor on this kernel; skipping");
+            return;
+        }
+
+        // SAFETY: the child only makes raw syscalls and `_exit`, which is what
+        // forking from a threaded harness allows.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            let code = match transition_on_exec(OsStr::new("definitely-not-a-real-profile")) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                // Anything else, including success, is reported distinctly so
+                // the assertion below can say which happened.
+                Err(_) => 1,
+                Ok(()) => 2,
+            };
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut status = 0;
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(reaped, pid, "the child was not reaped");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "child reported {} (1 wrong errno, 2 the profile was accepted)",
+            libc::WEXITSTATUS(status),
+        );
     }
 
     /// Whatever the running kernel reports, it reports consistently, and the
