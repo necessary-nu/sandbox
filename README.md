@@ -12,16 +12,23 @@ up when the last process exits. You then use command-line options to build up
 the root filesystem, the process environment, and the command to run inside the
 namespace.
 
+Beyond namespaces it can apply a [Landlock](#landlock) ruleset, a built-in
+[seccomp filter](#seccomp-profiles), [resource limits](#resource-limits) and an
+[AppArmor](#apparmor) transition — restrictions that travel with the process
+rather than with its view of the filesystem. Those need no external toolchain:
+there is no libseccomp dependency and no policy compiler.
+
 It is a *toolkit for constructing* sandboxes, not a ready-made sandbox with a
 security policy of its own. The level of isolation between the sandboxed
 process and the host is entirely determined by the arguments you pass. Whatever
-constructs those arguments — a wrapper script, or a larger framework — is
-responsible for defining the security model. See `SECURITY.md`.
+constructs those arguments — a wrapper script, a configuration file, or a
+larger framework — is responsible for defining the security model. See
+`SECURITY.md`.
 
 Building
 --------
 
-Requires a Rust toolchain (edition 2021) and Linux.
+Requires a Rust toolchain supporting edition 2024 (1.85 or newer) and Linux.
 
 ```sh
 cargo build --release
@@ -58,9 +65,11 @@ sandbox \
 ```
 
 Note that the symlinks above are what a merged-`/usr` host expects; on a
-different layout you will need different ones. There is a fuller
-[demo script](./demos/sandbox-shell.sh) that sets up `/tmp`, `/var`, stub
-`passwd`/`group` files and an interactive shell.
+different layout you will need different ones. They are also not optional
+decoration: without them the dynamic loader is missing, and `execve` fails with
+`ENOENT` naming the program rather than the interpreter it could not find.
+There is a fuller [demo script](./demos/sandbox-shell.sh) that sets up `/tmp`,
+`/var`, stub `passwd`/`group` files and an interactive shell.
 
 The full option reference is in [docs/sandbox.1.md](./docs/sandbox.1.md), and
 `sandbox --help` lists every option.
@@ -74,6 +83,142 @@ of step with the options it accepts:
 `fish`, `elvish` and `powershell` work the same way. There is no automatic
 installation.
 
+Restrictions that travel with the process
+-----------------------------------------
+
+Namespaces change what the sandboxed process can *see*. The controls below
+change what it can *do*, and they survive anything it mounts, creates or
+re-enters. All of them are refused loudly rather than skipped quietly: a
+control the caller asked for and the kernel cannot apply is fatal, because
+these have no observable effect when they work, so a sandbox silently missing
+one is a sandbox you will trust anyway. `--not-a-security-boundary` downgrades
+that to a warning, and the name is the whole documentation.
+
+### Landlock
+
+Deny-by-default filesystem and TCP access, enforced by the kernel and
+independent of the mount namespace.
+
+```sh
+sandbox --bind /:/ \
+    --landlock /usr:read:exec \
+    --landlock /etc:read \
+    --landlock /tmp:read:write \
+    --landlock-tcp 443:connect \
+    -- /bin/sh
+```
+
+Rights are `read`, `write`, `exec` and `dev` for paths, and `bind`/`connect`
+for ports. Naming one path restricts every other — the whole root is bound
+above and almost none of it is reachable, `/dev` included, so a shell run this
+way cannot even redirect to `/dev/null`. Grant what the program actually needs
+and nothing else; that is the point of it.
+
+There is one ruleset, not two, so naming only ports still denies the
+filesystem: a `--landlock-tcp` with no `--landlock` fails at `execve`, because
+nothing granted the right to execute anything.
+
+The ABI is negotiated at run time, and rights the running kernel is too old to
+enforce are reported rather than dropped. The ruleset is applied at the last
+moment before `execve`, after the mount namespace is built and capabilities are
+gone.
+
+### Seccomp profiles
+
+Built-in filters, composable with each other and with any program supplied
+through `--seccomp FD`:
+
+```sh
+sandbox --bind /:/ --seccomp-profile default -- /bin/sh
+```
+
+- `default` denies `ptrace`, `bpf`, `keyctl`, `io_uring` and TTY injection —
+  the routes out of a namespace sandbox.
+- `root-emulation` tells a package manager its `chown`, `chmod` and `mknod`
+  succeeded, so an unprivileged build finishes instead of failing on ownership
+  it was never going to be granted. Useful for building distribution packages
+  without a privileged container; not a security control.
+
+Filters are assembled as classic BPF in-tree, so there is no libseccomp
+dependency. Every filter begins with an architecture check, without which a
+syscall-number filter is not a filter at all.
+
+### Resource limits
+
+```sh
+sandbox --bind /:/ --limit nproc=64,nofile=1024,as=2G,core=0 -- /bin/sh
+```
+
+Names are the ones `ulimit` and `/proc/self/limits` use. A limit is never
+raised above what the sandbox inherited, only lowered. Where a delegated cgroup
+v2 subtree is available the process count is enforced with `pids.max` rather
+than `RLIMIT_NPROC`, which is counted per-uid and so does not hold a sandbox
+that maps more than one uid; without one, `RLIMIT_NPROC` is used and the
+difference is reported.
+
+### AppArmor
+
+```sh
+sandbox --bind /:/ --apparmor-profile sandbox -- /bin/sh
+```
+
+Transitions the command into an already-loaded profile on `execve`. The profile
+must exist; the sandbox will not load one. [`apparmor/sandbox`](./apparmor)
+here grants user namespace creation and nothing further, which is what recent
+Ubuntu kernels require before an unprivileged sandbox can start at all — and
+when one is refused for that reason, the diagnostic says so rather than leaving
+you to guess.
+
+Describing a sandbox in a file
+------------------------------
+
+A command line long enough to be worth reviewing is one that should not be a
+command line:
+
+```sh
+sandbox --config sandbox.toml -- /bin/sh
+```
+
+```toml
+[sandbox]
+unshare = ["user", "pid", "ipc", "uts"]
+hostname = "example"
+seccomp-profiles = ["default"]
+
+[sandbox.limits]
+nproc = 64
+as = "1G"
+
+[sandbox.landlock]
+"/usr" = ["read", "exec"]
+"/tmp" = ["read", "write"]
+
+[[op]]
+kind = "bind"
+src = "/usr"
+dst = "/usr"
+opts = ["ro"]
+
+[[op]]
+kind = "tmpfs"
+dst = "/tmp"
+```
+
+The document takes effect where `--config` appears, exactly as though it had
+been written there, so there is no precedence to learn: options compose in the
+order they appear, and a file is just a long option. Operations are one tagged
+array because their order is part of what they mean.
+
+A document is read into the same `Config` the Rust API builds, which produces
+the arguments the ordinary parser reads — so it cannot express anything the
+command line cannot, or mean anything different by it. It may not name a file
+descriptor, which means something different on every invocation, nor the
+command to run, so that handing someone a configuration file is not the same as
+handing them a program.
+
+[`examples/sandbox.toml`](./examples/sandbox.toml) is a commented document
+showing every key.
+
 As a library
 ------------
 
@@ -83,19 +228,37 @@ parser, so there is one implementation of what the options mean and nothing to
 keep in step between a library and a separate program.
 
 ```rust
-use sandbox::config::{Bind, Config, Namespaces, Tmpfs};
+use sandbox::config::{Config, Namespaces, Rights, Tmpfs};
+use sandbox::limits::Limit;
+use sandbox::seccomp_profile::Profile;
 
 let cfg = Config::new()
     .unshare(Namespaces::all() - Namespaces::NET)
     .bind_ro("/usr", "/usr")
-    .bind(Bind::path("/work", "/work").tolerate_missing())
+    .symlink("usr/bin", "/bin")
+    .symlink("usr/lib", "/lib")
+    .symlink("usr/lib64", "/lib64")
     .tmpfs(Tmpfs::new("/tmp").perms(0o700))
-    .command(["/bin/sh", "-c", "echo hello"]);
+    .seccomp_profile(Profile::Default)
+    .limit(Limit::Processes, Some(64))
+    .landlock("/usr", Rights::READ | Rights::EXEC)
+    .landlock("/tmp", Rights::READ | Rights::WRITE)
+    .command(["/bin/sh", "-c", "echo hello from the sandbox"]);
 
 // SAFETY: this process is single-threaded; see below.
 let sandbox = unsafe { cfg.spawn() }?;
 let status = sandbox.wait()?;
 ```
+
+That is [`examples/readme_library.rs`](./examples/readme_library.rs) verbatim,
+so it is compiled and run by the build rather than being prose that once
+worked: `cargo run --example readme_library`.
+
+Every control the command line has is reachable here. That direction matters as
+much as the other one: a `Config` that could not express an option would leave
+it unreachable from the library and from every configuration file, and
+unreachable in the way that is hardest to notice, since the sandbox would still
+start and still report success.
 
 Nothing about your process changes. Building a sandbox takes over the process
 that does it — it becomes the monitor and reaper for everything inside, blocks
@@ -128,11 +291,13 @@ Tests
 cargo test -- --test-threads=1
 ```
 
-Use `--test-threads=1`. Two of the tests in `tests/ns.rs`
-(`join_user_namespace` and `join_pid_namespace`) start a namespace-holder
-process and then have a second `sandbox` join it; that handshake has a race
-inherited from the original C test suite and can fail intermittently when the
-tests run in parallel. Single-threaded, the suite passes.
+Use `--test-threads=1`. The suite hangs otherwise, and the reason is the
+`spawn` hazard documented above rather than anything wrong with the sandbox:
+the tests in `tests/config.rs` call `Config::spawn`, which forks, and `cargo
+test` runs them from a multi-threaded harness. Each of those tests passes on
+its own, and the binary passes at one, two and four threads; at eight and above
+it stops. Nothing else is affected — every other test binary is clean in
+parallel.
 
 The tests need unprivileged user namespaces to be available on the host.
 
@@ -142,14 +307,17 @@ Limitations
 The level of protection is determined by the arguments, so some things need
 particular care:
 
-- If you are not filtering out `TIOCSTI` ioctls with a seccomp filter,
-  `--new-session` is needed to protect against out-of-sandbox command
-  execution (see
+- TTY injection through `TIOCSTI` is blocked by `--seccomp-profile default`,
+  and `--new-session` prevents it as well by detaching the terminal (see
   [CVE-2017-5226](https://github.com/flatpak/flatpak/security/advisories/GHSA-7gfv-rvfx-h87x)).
+  With neither, a sandboxed process can push characters into the terminal it
+  inherited and have your shell run them.
 
 - Everything mounted into the sandbox can potentially be used to escalate
   privileges. For example, if you bind a D-Bus socket into the sandbox, it can
-  be used to execute commands via systemd.
+  be used to execute commands via systemd. A Landlock ruleset limits what a
+  process can reach regardless of what was mounted, which makes it a useful
+  second answer here, but it does not make a bound socket safe.
 
 - Some applications deploy their own sandboxing mechanisms, and those can be
   broken by the constraints imposed here. For example, a web browser that
@@ -164,6 +332,10 @@ This project began as a Rust port of
 [bubblewrap](https://github.com/containers/bubblewrap) by Alexander Larsson,
 Colin Walters and the containers project, and is distributed under the same
 terms: LGPL-2.0-or-later. See `COPYING` for the full text.
+
+It has since diverged: the command line was reorganised, compatibility with
+upstream is not maintained, and the controls described above have no
+counterpart there.
 
 Bubblewrap in turn inherited code from
 [xdg-app-helper](https://cgit.freedesktop.org/xdg-app/xdg-app/tree/common/xdg-app-helper.c?id=4c3bf179e2e4a2a298cd1db1d045adaf3f564532),
