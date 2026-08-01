@@ -89,6 +89,9 @@ pub(super) struct State {
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
+    /// The built-in seccomp profiles named so far, kept so that a later one
+    /// can be checked against them for disagreement.
+    pub(super) seccomp_profiles: Vec<crate::seccomp_profile::Profile>,
     /// The `AppArmor` profile `--apparmor-profile` asked the command to
     /// transition into at exec.
     pub(super) opt_apparmor_profile: Option<OsString>,
@@ -164,6 +167,7 @@ impl State {
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
             opt_not_a_security_boundary: false,
+            seccomp_profiles: Vec::new(),
             opt_apparmor_profile: None,
             landlock_paths: Vec::new(),
             landlock_ports: Vec::new(),

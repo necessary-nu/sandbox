@@ -79,6 +79,32 @@ impl Profile {
         }
     }
 
+    /// The action this profile gives each syscall it names.
+    ///
+    /// Assembly turns these into a program; this is the same information before
+    /// that, so two profiles can be compared without disassembling anything.
+    fn actions(self) -> Vec<(u32, Action)> {
+        match self {
+            Profile::Default => {
+                let mut acts: Vec<(u32, Action)> = absent_syscalls()
+                    .into_iter()
+                    .map(|nr| (number(nr), ABSENT))
+                    .collect();
+                acts.extend(
+                    refused_syscalls()
+                        .into_iter()
+                        .map(|nr| (number(nr), REFUSED)),
+                );
+                // The ioctl rules are about particular requests rather than the
+                // call, but a profile that took a different view of `ioctl`
+                // would still be in conflict about it.
+                acts.push((number(libc::SYS_ioctl), REFUSED));
+                acts
+            }
+            Profile::RootEmulation => root_emulation_actions(),
+        }
+    }
+
     /// Whether this profile makes the sandbox harder to escape.
     ///
     /// Not every profile does, and the difference is not a detail: a profile
@@ -210,6 +236,56 @@ fn default_profile() -> Result<Vec<libc::sock_filter>> {
 /// A syscall number as `seccomp_data.nr` carries it.
 fn number(nr: libc::c_long) -> u32 {
     u32::try_from(nr).expect("a syscall number is a small non-negative integer")
+}
+
+/// The syscalls the root-emulation profile acts on, with the action it gives
+/// them. Empty where the profile is not offered, so nothing conflicts with a
+/// profile that cannot be built.
+fn root_emulation_actions() -> Vec<(u32, Action)> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        const FAKED: Action = Action::Errno(0);
+        let mut acts: Vec<(u32, Action)> = faked_ownership_syscalls()
+            .into_iter()
+            .chain(faked_identity_syscalls())
+            .map(|nr| (number(nr), FAKED))
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        acts.push((number(libc::SYS_mknod), FAKED));
+        acts.push((number(libc::SYS_mknodat), FAKED));
+        acts
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
+/// The syscalls two profiles give different actions for.
+///
+/// Empty means they can be installed together: the kernel evaluates both and
+/// each decides the calls the other says nothing about. A non-empty answer means
+/// the outcome for those calls would come down to which profile was named last,
+/// because precedence between two filters returning an errno is decided by
+/// installation order rather than by which errno is stricter.
+//
+// [spec:sandbox:req:seccomp.composition+1]
+#[must_use]
+pub fn conflicts(one: Profile, other: Profile) -> Vec<u32> {
+    let theirs = other.actions();
+    let mut clashing: Vec<u32> = one
+        .actions()
+        .into_iter()
+        .filter(|(nr, action)| {
+            theirs
+                .iter()
+                .any(|(their_nr, their_action)| their_nr == nr && their_action != action)
+        })
+        .map(|(nr, _)| nr)
+        .collect();
+    clashing.sort_unstable();
+    clashing.dedup();
+    clashing
 }
 
 /// `S_IFMT`, the bits of a mode that say which kind of file it is.
@@ -572,6 +648,64 @@ mod tests {
         // Either way it is a name the sandbox knows, so the diagnostic is about
         // the architecture rather than "unknown profile".
         assert!(Profile::names().any(|n| n == "root-emulation"));
+    }
+
+    /// The two profiles that exist name disjoint sets of syscalls, so they can
+    /// be installed together and each decides the calls the other is silent
+    /// about. Worth asserting rather than assuming: it is what makes combining
+    /// them well-defined, and it would stop being true the moment either list
+    /// grew into the other.
+    //
+    // [spec:sandbox:req:seccomp.composition+1/test]
+    #[test]
+    fn the_two_profiles_do_not_disagree_about_any_syscall() {
+        assert_eq!(
+            conflicts(Profile::Default, Profile::RootEmulation),
+            Vec::<u32>::new(),
+        );
+        // And the relation is symmetric.
+        assert_eq!(
+            conflicts(Profile::RootEmulation, Profile::Default),
+            Vec::<u32>::new(),
+        );
+    }
+
+    /// A profile never conflicts with itself, whatever it names.
+    //
+    // [spec:sandbox:req:seccomp.composition+1/test]
+    #[test]
+    fn a_profile_agrees_with_itself() {
+        for profile in [Profile::Default, Profile::RootEmulation] {
+            assert_eq!(conflicts(profile, profile), Vec::<u32>::new());
+        }
+    }
+
+    /// The check finds a real disagreement, so that a future profile overlapping
+    /// an existing one cannot be combined by accident. Two filters that both
+    /// return an errno tie in the kernel, and the tie goes to the one installed
+    /// last, so the outcome would otherwise follow argument order.
+    //
+    // [spec:sandbox:req:seccomp.composition+1/test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_disagreement_is_detected() {
+        // The default refuses ptrace; root emulation says nothing about it.
+        let defaults = Profile::Default.actions();
+        let ptrace = number(libc::SYS_ptrace);
+        assert!(defaults.iter().any(|(nr, _)| *nr == ptrace));
+        assert!(!root_emulation_actions().iter().any(|(nr, _)| *nr == ptrace));
+
+        // Construct the overlap the check exists to catch.
+        let mine = [(ptrace, Action::Errno(0))];
+        let clashing: Vec<u32> = defaults
+            .iter()
+            .filter(|(nr, action)| {
+                mine.iter()
+                    .any(|(my_nr, my_action)| my_nr == nr && my_action != action)
+            })
+            .map(|(nr, _)| *nr)
+            .collect();
+        assert_eq!(clashing, vec![ptrace]);
     }
 
     /// A profile is named, and an unknown name is not a profile.

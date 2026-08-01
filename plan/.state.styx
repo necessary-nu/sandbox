@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T21:50:53.107467921Z
+last_sync_at 2026-08-01T21:54:24.513242517Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -46,7 +46,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id root-emulation.profile, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T21:50:54.650331148Z}
+    {id seccomp-profile.surface, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T21:54:26.165228403Z}
 )
 
 impl_evidence (
@@ -170,6 +170,19 @@ impl_evidence (
         {impl_name main, rule seccomp.argument-mask}
     ), rule_versions_seen (
         {id seccomp.argument-mask, version 0}
+    )}
+    {id root-emulation.profile, covered_rules (
+        seccomp.root-emulation
+        seccomp.root-emulation-arch
+        seccomp.root-emulation-syscalls
+    ), covered_claims (
+        {impl_name main, rule seccomp.root-emulation}
+        {impl_name main, rule seccomp.root-emulation-arch}
+        {impl_name main, rule seccomp.root-emulation-syscalls}
+    ), rule_versions_seen (
+        {id seccomp.root-emulation, version 0}
+        {id seccomp.root-emulation-arch, version 0}
+        {id seccomp.root-emulation-syscalls, version 0}
     )}
     {id seccomp-profile.default, covered_rules (
         seccomp.default-denies

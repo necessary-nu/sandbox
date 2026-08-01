@@ -1592,7 +1592,7 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             // caller's program, and a caller's program never suppresses a
             // profile.
             //
-            // [spec:sandbox:req:seccomp.composition]
+            // [spec:sandbox:req:seccomp.composition+1]
             // [spec:sandbox:syn:seccomp.profile-spec]
             let name = vals[0].to_str().unwrap_or_default();
             let profile = Profile::from_name(name).ok_or_else(|| {
@@ -1602,6 +1602,27 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
                     known.join(", "),
                 ))
             })?;
+            // Two profiles that give different actions for one syscall tie in
+            // the kernel, and the tie goes to whichever was installed last. That
+            // would make the outcome for those calls a matter of which option
+            // was typed first, so the combination is refused rather than
+            // silently resolved.
+            for selected in &st.seccomp_profiles {
+                let clashing = crate::seccomp_profile::conflicts(*selected, profile);
+                if !clashing.is_empty() {
+                    let listed: Vec<String> = clashing.iter().map(ToString::to_string).collect();
+                    return Err(Error::new(format!(
+                        "--seccomp-profile: {} and {} give different actions for \
+                         syscall(s) {}; which one the kernel honoured would depend \
+                         on the order they were named, so they cannot be combined",
+                        selected.name(),
+                        profile.name(),
+                        listed.join(", "),
+                    )));
+                }
+            }
+            st.seccomp_profiles.push(profile);
+
             let filters = profile.build()?;
             seccomp_program_add(st, filters);
         }

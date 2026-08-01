@@ -434,6 +434,48 @@ fn a_profile_and_a_supplied_program_are_both_installed() {
     assert_eq!(with_both("listen"), EBADF);
 }
 
+// The two profiles that exist name disjoint syscalls, so both can be installed
+// and each decides the calls the other is silent about. The default's TIOCSTI
+// denial and root emulation's faked chown are both in force at once.
+//
+// [spec:sandbox:req:seccomp.composition/test]
+#[test]
+fn two_profiles_that_do_not_disagree_are_both_installed() {
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+
+    let both: &[&str] = &[
+        "--seccomp-profile",
+        "default",
+        "--seccomp-profile",
+        "root-emulation",
+    ];
+
+    // From the default profile.
+    assert_eq!(
+        run_with_args(both, "ioctl TIOCSTI"),
+        libc::EPERM,
+        "the default profile's denial must survive the other profile",
+    );
+
+    // And from root emulation, in the same sandbox.
+    let out = Command::new(env!("CARGO_BIN_EXE_sandbox"))
+        .args(["--bind", "/:/", "--tmpfs", "/tmp"])
+        .args(both)
+        .args([
+            "/bin/sh",
+            "-c",
+            "touch /tmp/f && chown 65534 /tmp/f && echo faked",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("faked"),
+        "root emulation must survive the default profile; stderr: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
 // A name that is not a profile is rejected while the command line is being
 // read, naming what does exist, rather than being ignored.
 //
