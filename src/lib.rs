@@ -31,6 +31,9 @@ pub mod config;
 /// line and the sandboxed process.
 pub mod core;
 pub mod error;
+/// What the sandbox does about a hardening control it was asked for and cannot
+/// apply.
+pub mod hardening;
 /// Resource limits, which bound what the sandbox may consume rather than what
 /// it may reach.
 pub mod limits;

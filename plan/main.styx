@@ -181,6 +181,14 @@ children (
                 implements {
                     main ([spec:sandbox:req:hardening.no-silent-degradation])
                 }
+                log (
+                    {
+                        at 2026-08-01T19:53:47.539358245Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
         )
     }
