@@ -36,6 +36,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
+    {id seccomp-profile.filter, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T19:03:36.100981268Z}
 )
 
 impl_evidence (

@@ -21,6 +21,8 @@
 /// Bind mounts, and the `/proc/self/mountinfo` parsing needed to apply mount
 /// flags to a subtree.
 pub mod bind_mount;
+/// Classic BPF assembly, for building the seccomp filters a profile installs.
+pub mod bpf;
 // config and error carry their own `//!` documentation. An outer `///` here
 // would be merged with it and then resolved in *this* module's scope, where the
 // types those docs link to are not in scope.

@@ -1,0 +1,413 @@
+// Classic BPF, assembled for seccomp.
+//
+// `--seccomp FD` takes a program the caller built somewhere else, which in
+// practice means linking libseccomp and running a helper before the sandbox can
+// be invoked at all. A filter the sandbox builds for itself is assembled here
+// instead, so that a profile costs a few hundred bytes of instructions rather
+// than a shared library on the load path.
+//
+// This is a builder rather than a table of literal instructions because of the
+// jump offsets. A classic-BPF branch carries `jt`/`jf` as single bytes counting
+// instructions forward from the one after the branch, so every instruction
+// inserted anywhere shifts every offset that reaches across it, and an offset
+// that is wrong by one produces a program the kernel loads happily and which
+// denies or permits the wrong call. Nothing about a filter is checked at
+// runtime; whatever it says is what the process gets.
+
+use crate::error::{Error, Result};
+
+// Classic BPF opcodes, from <linux/bpf_common.h>. The libc crate carries these
+// only for targets that are not Linux.
+const BPF_LD: u16 = 0x00;
+const BPF_W: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_JMP: u16 = 0x05;
+const BPF_JEQ: u16 = 0x10;
+const BPF_K: u16 = 0x00;
+const BPF_RET: u16 = 0x06;
+
+// Byte offsets into `struct seccomp_data`, whose first two fields are
+// `int nr` and `__u32 arch`.
+const NR_OFFSET: u32 = 0;
+const ARCH_OFFSET: u32 = 4;
+
+// An AUDIT_ARCH_* value is the ELF machine number of the ABI, with a bit for
+// 64-bit and a bit for little-endian. Composing it from the target's own
+// properties gets x32 right for free: it runs on an x86-64 machine with 32-bit
+// pointers, and AUDIT_ARCH_X32 is indeed EM_X86_64 without the 64-bit bit.
+const AUDIT_ARCH_64BIT: u32 = 0x8000_0000;
+const AUDIT_ARCH_LE: u32 = 0x4000_0000;
+
+// Written with `cfg!` rather than a pair of `#[cfg]` definitions so that both
+// bits are named on every target: under `#[cfg]`, the bit the target does not
+// set is an unreferenced constant, and a big-endian build warns about the
+// little-endian one.
+const ENDIAN_BIT: u32 = if cfg!(target_endian = "little") {
+    AUDIT_ARCH_LE
+} else {
+    0
+};
+
+const WIDTH_BIT: u32 = if cfg!(target_pointer_width = "64") {
+    AUDIT_ARCH_64BIT
+} else {
+    0
+};
+
+// ELF machine numbers, from <elf.h>. MIPS is deliberately absent: its o32,
+// n32 and n64 ABIs share one machine number and are told apart by a third flag
+// this composition does not model, so a filter built here for a MIPS target
+// would name the wrong ABI. Refusing to build is the only safe answer.
+#[cfg(target_arch = "x86_64")]
+const ELF_MACHINE: u32 = 62;
+#[cfg(target_arch = "x86")]
+const ELF_MACHINE: u32 = 3;
+#[cfg(target_arch = "aarch64")]
+const ELF_MACHINE: u32 = 183;
+#[cfg(target_arch = "arm")]
+const ELF_MACHINE: u32 = 40;
+#[cfg(target_arch = "riscv64")]
+const ELF_MACHINE: u32 = 243;
+#[cfg(target_arch = "s390x")]
+const ELF_MACHINE: u32 = 22;
+#[cfg(target_arch = "powerpc64")]
+const ELF_MACHINE: u32 = 21;
+#[cfg(target_arch = "powerpc")]
+const ELF_MACHINE: u32 = 20;
+#[cfg(target_arch = "loongarch64")]
+const ELF_MACHINE: u32 = 258;
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "aarch64",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "s390x",
+    target_arch = "powerpc64",
+    target_arch = "powerpc",
+    target_arch = "loongarch64",
+)))]
+compile_error!(
+    "no AUDIT_ARCH value is known for this target, and a seccomp filter that \
+     names the wrong ABI silently filters the wrong syscalls"
+);
+
+/// The `AUDIT_ARCH_*` value naming the ABI this binary was built for.
+const NATIVE_AUDIT_ARCH: u32 = ELF_MACHINE | WIDTH_BIT | ENDIAN_BIT;
+
+/// What the kernel does with a syscall the filter matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Run the syscall.
+    Allow,
+    /// Fail the syscall with this errno, without running it.
+    Errno(u16),
+    /// Kill every thread in the process.
+    KillProcess,
+}
+
+impl Action {
+    /// The `SECCOMP_RET_*` word this action is expressed as.
+    fn ret(self) -> u32 {
+        match self {
+            Action::Allow => libc::SECCOMP_RET_ALLOW,
+            Action::Errno(errno) => {
+                libc::SECCOMP_RET_ERRNO | (u32::from(errno) & libc::SECCOMP_RET_DATA)
+            }
+            Action::KillProcess => libc::SECCOMP_RET_KILL_PROCESS,
+        }
+    }
+}
+
+/// What a syscall arriving from a foreign personality gets.
+///
+/// Not configurable. A filter that matched on the syscall number without
+/// checking the architecture would deny the numbers it was written for while
+/// permitting whatever those numbers mean in the other ABI, so a knob here
+/// would be a knob for turning the check off. An older kernel that does not
+/// know this action treats it as `SECCOMP_RET_KILL_THREAD`, which is still a
+/// denial.
+const FOREIGN_ARCH: Action = Action::KillProcess;
+
+/// A seccomp filter under construction.
+///
+/// Syscalls are matched in the order they were added, and the first match
+/// decides; a syscall matching no rule gets the default action.
+#[derive(Debug, Clone)]
+pub struct Filter {
+    default: Action,
+    rules: Vec<(u32, Action)>,
+}
+
+impl Filter {
+    /// A filter that does `default` to everything.
+    #[must_use]
+    pub fn new(default: Action) -> Filter {
+        Filter {
+            default,
+            rules: Vec::new(),
+        }
+    }
+
+    /// Do `action` to syscall number `nr`.
+    pub fn on_syscall(&mut self, nr: u32, action: Action) -> &mut Filter {
+        self.rules.push((nr, action));
+        self
+    }
+
+    /// Assemble the program.
+    ///
+    /// The architecture is loaded and compared before the syscall number is
+    /// ever loaded, and a call from any other architecture is denied without
+    /// consulting the rules at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the filter has grown long enough that a branch
+    /// would have to reach further than a single byte of offset allows.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp]
+    // [spec:sandbox:req:seccomp.filter-arch-check]
+    pub fn build(&self) -> Result<Vec<libc::sock_filter>> {
+        // One return instruction per distinct action, all of them after the
+        // tests. The default comes first, so that falling off the end of the
+        // rules lands on it without needing a jump.
+        let mut actions = vec![self.default];
+        for (_, action) in &self.rules {
+            if !actions.contains(action) {
+                actions.push(*action);
+            }
+        }
+        if !actions.contains(&FOREIGN_ARCH) {
+            actions.push(FOREIGN_ARCH);
+        }
+
+        // [0] load arch, [1] compare it, [2] load nr, then one test per rule.
+        let returns_at = 3 + self.rules.len();
+        let mut prog = Vec::with_capacity(returns_at + actions.len());
+
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, ARCH_OFFSET));
+        prog.push(jump(
+            BPF_JMP | BPF_JEQ | BPF_K,
+            NATIVE_AUDIT_ARCH,
+            0,
+            reach(1, returns_at + slot(&actions, FOREIGN_ARCH))?,
+        ));
+        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
+
+        for (index, (nr, action)) in self.rules.iter().enumerate() {
+            let target = returns_at + slot(&actions, *action);
+            prog.push(jump(
+                BPF_JMP | BPF_JEQ | BPF_K,
+                *nr,
+                reach(3 + index, target)?,
+                0,
+            ));
+        }
+
+        for action in &actions {
+            prog.push(stmt(BPF_RET | BPF_K, action.ret()));
+        }
+
+        Ok(prog)
+    }
+}
+
+/// A non-branching instruction.
+fn stmt(code: u16, k: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+/// A conditional branch, taken `jt` instructions forward when it matches and
+/// `jf` forward when it does not.
+fn jump(code: u16, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter { code, jt, jf, k }
+}
+
+/// Where `actions` holds `action`.
+fn slot(actions: &[Action], action: Action) -> usize {
+    actions
+        .iter()
+        .position(|candidate| *candidate == action)
+        .expect("every action reachable from a rule was collected first")
+}
+
+/// The branch offset that gets from the instruction at `from` to the one at
+/// `to`, counting from the instruction after the branch.
+fn reach(from: usize, to: usize) -> Result<u8> {
+    u8::try_from(to - from - 1).map_err(|_| {
+        Error::new(
+            "Seccomp filter is too long: a branch would have to reach further \
+             than a classic-BPF offset can express",
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Follow the program from the top, taking every branch as `matched` says,
+    /// and return the action word it ends at.
+    fn run(prog: &[libc::sock_filter], mut matched: impl FnMut(usize) -> bool) -> u32 {
+        let mut at = 0;
+        for _ in 0..prog.len() {
+            let insn = prog[at];
+            if insn.code == (BPF_RET | BPF_K) {
+                return insn.k;
+            }
+            let step = if insn.code == (BPF_JMP | BPF_JEQ | BPF_K) {
+                if matched(at) { insn.jt } else { insn.jf }
+            } else {
+                0
+            };
+            at += 1 + usize::from(step);
+        }
+        panic!("program ran off the end without returning");
+    }
+
+    /// A filter that matched on the syscall number alone would deny the numbers
+    /// it was written for and permit whatever they mean in the other ABI, so
+    /// the architecture has to be settled before the number is even loaded.
+    //
+    // [spec:sandbox:req:seccomp.filter-arch-check/test]
+    #[test]
+    fn the_architecture_is_checked_before_the_syscall_number_is_loaded() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall(42, Action::Errno(1));
+        let prog = filter.build().unwrap();
+
+        assert_eq!(prog[0].code, BPF_LD | BPF_W | BPF_ABS);
+        assert_eq!(prog[0].k, ARCH_OFFSET, "the first load must be the arch");
+        assert_eq!(prog[1].code, BPF_JMP | BPF_JEQ | BPF_K);
+        assert_eq!(prog[1].k, NATIVE_AUDIT_ARCH);
+
+        let loads_nr = |insn: &libc::sock_filter| {
+            insn.code == (BPF_LD | BPF_W | BPF_ABS) && insn.k == NR_OFFSET
+        };
+        let first_nr_load = prog.iter().position(loads_nr).expect("nr is loaded");
+        assert!(
+            first_nr_load > 1,
+            "nr was loaded at {first_nr_load}, before the arch comparison",
+        );
+    }
+
+    /// A call from another personality is denied outright, without the rules
+    /// being consulted -- even when the default action is to allow.
+    //
+    // [spec:sandbox:req:seccomp.filter-arch-check/test]
+    #[test]
+    fn a_foreign_architecture_is_denied_even_when_the_default_allows() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall(42, Action::Errno(u16::try_from(libc::EPERM).unwrap()));
+        let prog = filter.build().unwrap();
+
+        // Fail the arch comparison at [1]; match nothing else.
+        let reached = run(&prog, |at| at != 1);
+        assert_eq!(reached, FOREIGN_ARCH.ret());
+        assert_ne!(reached, Action::Allow.ret());
+    }
+
+    /// The arch comparison at [1] passing must lead into the rules, not around
+    /// them.
+    //
+    // [spec:sandbox:req:seccomp.filter-arch-check/test]
+    #[test]
+    fn the_native_architecture_falls_through_to_the_rules() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall(7, Action::Errno(13));
+        let prog = filter.build().unwrap();
+
+        // Arch matches (so [1] falls through), and the rule test matches.
+        assert_eq!(run(&prog, |_| true), Action::Errno(13).ret());
+    }
+
+    /// Every rule's branch has to land on that rule's own action, which is the
+    /// part hand-computed offsets get wrong.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn each_rule_reaches_its_own_action() {
+        let rules = [
+            (10, Action::Errno(1)),
+            (20, Action::KillProcess),
+            (30, Action::Errno(2)),
+            (40, Action::Errno(1)),
+        ];
+        let mut filter = Filter::new(Action::Allow);
+        for (nr, action) in rules {
+            filter.on_syscall(nr, action);
+        }
+        let prog = filter.build().unwrap();
+
+        for (index, (_, expected)) in rules.iter().enumerate() {
+            // Arch matches (the comparison at [1]); of the rules, only this one.
+            let reached = run(&prog, |at| at == 1 || at == 3 + index);
+            assert_eq!(
+                reached,
+                expected.ret(),
+                "rule {index} did not reach its own action",
+            );
+        }
+    }
+
+    /// Matching no rule falls through to the default.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn matching_nothing_reaches_the_default() {
+        let mut filter = Filter::new(Action::Errno(99));
+        filter.on_syscall(1, Action::Allow);
+        filter.on_syscall(2, Action::KillProcess);
+        let prog = filter.build().unwrap();
+
+        // Arch matches at [1]; no rule test matches.
+        assert_eq!(run(&prog, |at| at == 1), Action::Errno(99).ret());
+    }
+
+    /// An errno rides in the low 16 bits of the return word, and must not
+    /// disturb the action bits above it.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn an_errno_stays_inside_the_data_field() {
+        let word = Action::Errno(u16::try_from(libc::ECONNREFUSED).unwrap()).ret();
+        assert_eq!(
+            word & libc::SECCOMP_RET_DATA,
+            u32::try_from(libc::ECONNREFUSED).unwrap()
+        );
+        assert_eq!(word & !libc::SECCOMP_RET_DATA, libc::SECCOMP_RET_ERRNO);
+    }
+
+    /// A branch offset is one byte. Refusing to assemble beats emitting a
+    /// program whose offsets wrapped, which the kernel would load without
+    /// complaint.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn a_filter_too_long_to_encode_is_refused() {
+        let mut filter = Filter::new(Action::Allow);
+        for nr in 0..400 {
+            filter.on_syscall(nr, Action::Errno(1));
+        }
+        let e = filter.build().unwrap_err();
+        assert!(e.to_string().contains("too long"), "{e}");
+    }
+
+    /// The composed `AUDIT_ARCH` value has to be the kernel's, or the filter
+    /// denies everything on a machine it was built for.
+    //
+    // [spec:sandbox:req:seccomp.filter-arch-check/test]
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_composed_audit_arch_is_the_documented_one() {
+        // AUDIT_ARCH_X86_64 from <linux/audit.h>.
+        assert_eq!(NATIVE_AUDIT_ARCH, 0xc000_003e);
+    }
+}

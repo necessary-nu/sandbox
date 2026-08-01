@@ -21,6 +21,7 @@
 mod common;
 
 use common::example_bin;
+use sandbox::bpf::{Action, Filter};
 use std::io::Write as _;
 use std::os::unix::io::RawFd;
 use std::os::unix::process::ExitStatusExt as _;
@@ -323,6 +324,36 @@ fn seccomp_stacked_add_fd() {
         run_with_seccomp(&filters, "ioctl TIOCNOTTY"),
         EBADF,
         "ioctl must be allowed through both stacked programs",
+    );
+}
+
+// A program assembled by `sandbox::bpf` rather than by the hand-written
+// `build_denylist` above, loaded through the same `--seccomp` path. The unit
+// tests walk the instruction sequence; only running one shows that the
+// encoding, the branch offsets and the architecture prologue are all right at
+// the same time, and that the kernel accepts the result.
+//
+// [spec:sandbox:req:seccomp.no-libseccomp/test]
+#[test]
+fn a_generated_filter_is_enforced_by_the_kernel() {
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+
+    let mut filter = Filter::new(Action::Allow);
+    filter.on_syscall(
+        u32::try_from(SYS_CHMOD).expect("a syscall number is a small positive integer"),
+        Action::Errno(u16::try_from(ECONNREFUSED_I).expect("an errno fits the data field")),
+    );
+    let prog = filter.build().expect("a two-rule filter encodes");
+
+    assert_eq!(
+        run_with_seccomp(std::slice::from_ref(&prog), "chmod"),
+        ECONNREFUSED_I,
+        "the generated filter must block chmod",
+    );
+    assert_eq!(
+        run_with_seccomp(std::slice::from_ref(&prog), "listen"),
+        EBADF,
+        "the generated filter must let listen through",
     );
 }
 

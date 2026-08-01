@@ -80,6 +80,14 @@ children (
                         implements {
                             main ([spec:sandbox:req:seccomp.no-libseccomp] [spec:sandbox:req:seccomp.filter-arch-check])
                         }
+                        log (
+                            {
+                                at 2026-08-01T19:03:36.100981268Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {
