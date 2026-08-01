@@ -2,7 +2,7 @@
 name = "sandbox"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "LGPL-2.0-or-later"
 description = "Unprivileged Linux sandboxing tool"
 repository = "https://github.com/necessary-nu/sandbox"

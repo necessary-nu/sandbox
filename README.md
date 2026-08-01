@@ -28,22 +28,28 @@ larger framework — is responsible for defining the security model. See
 Building
 --------
 
-Linux, and a Rust toolchain new enough for edition 2024 — 1.85 or later, which
-is also what the dependencies ask for.
+Linux, and Rust 1.88 or later. Edition 2024 alone would only need 1.85; the
+floor is let-chains. CI builds on exactly 1.88, so this is a checked number
+rather than a guess.
 
 ```sh
-cargo install --git https://github.com/necessary-nu/sandbox
+cargo install --locked --git https://github.com/necessary-nu/sandbox
 ```
 
 or, from a checkout:
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
 ```
 
-Either puts `sandbox` in `~/.cargo/bin`. To build without installing, `cargo
-build --release` writes `target/release/sandbox`, which is self-contained and
-can be copied anywhere on your `PATH`.
+Either puts `sandbox` in `~/.cargo/bin`. `--locked` builds against the
+committed `Cargo.lock` rather than resolving fresh versions, so you get the
+dependency set this was tested with; that matters more here than for most
+programs, since the ones doing the work are `rustix` and `libc`.
+
+To build without installing, `cargo build --release` writes
+`target/release/sandbox`, which is self-contained and can be copied anywhere on
+your `PATH`.
 
 There is no crates.io release, and `cargo install sandbox` is not this: that
 name there belongs to an unrelated crate.
@@ -350,7 +356,7 @@ Licence and attribution
 This project began as a Rust port of
 [bubblewrap](https://github.com/containers/bubblewrap) by Alexander Larsson,
 Colin Walters and the containers project, and is distributed under the same
-terms: LGPL-2.0-or-later. See `COPYING` for the full text.
+terms: LGPL-2.0-or-later. See `LICENSE` for the full text.
 
 It has since diverged: the command line was reorganised, compatibility with
 upstream is not maintained, and the controls described above have no
