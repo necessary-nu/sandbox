@@ -53,6 +53,14 @@ children (
                             main ([spec:sandbox:def:landlock.ruleset] [spec:sandbox:req:landlock.fs-rights])
                         }
                         deps (landlock.abi)
+                        log (
+                            {
+                                at 2026-08-01T20:33:06.735366132Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {

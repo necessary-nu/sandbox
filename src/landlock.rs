@@ -13,9 +13,14 @@
 // A binary built against 6.12 headers and run on 5.15 must therefore ask what
 // it is talking to and compute its mask from the answer.
 
-use bitflags::bitflags;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 
-use crate::error::Result;
+use bitflags::bitflags;
+use rustix::fs::{Mode, OFlags, open};
+
+use crate::error::{Error, Result};
 use crate::hardening::{self, Enforcement};
 
 /// `LANDLOCK_CREATE_RULESET_VERSION` from <linux/landlock.h>: ask for the ABI
@@ -247,6 +252,163 @@ pub fn unavailable(enforcement: Enforcement) -> Result<()> {
     )
 }
 
+/// `LANDLOCK_RULE_PATH_BENEATH` from <linux/landlock.h>.
+const RULE_PATH_BENEATH: u32 = 1;
+
+/// `struct landlock_ruleset_attr`.
+///
+/// The kernel matches the size it is handed against the sizes it knows, so the
+/// length passed alongside decides which fields it reads. Declaring the whole
+/// struct and passing a shorter length is how a newer build talks to an older
+/// kernel.
+#[repr(C)]
+#[derive(Default)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
+}
+
+/// How much of [`RulesetAttr`] the kernel behind `abi` knows about.
+fn attr_size(abi: Abi) -> usize {
+    match abi.number() {
+        // Only `handled_access_fs` existed before the network rights.
+        1..=3 => size_of::<u64>(),
+        // `handled_access_net` arrived with v4; `scoped` with v6.
+        4..=5 => 2 * size_of::<u64>(),
+        _ => 3 * size_of::<u64>(),
+    }
+}
+
+/// `struct landlock_path_beneath_attr`, which the kernel declares packed.
+#[repr(C, packed)]
+struct PathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// A set of access rights and the paths they are granted over.
+///
+/// Deny-by-default over the rights it handles: a right named in the handled set
+/// on a path no rule covers is denied, and a right the ruleset does not handle
+/// is unaffected. That is why the handled set is every right the ABI defines
+/// rather than only the ones some rule grants — a right left unhandled is a
+/// right left permitted everywhere.
+//
+// [spec:sandbox:def:landlock.ruleset]
+#[derive(Debug)]
+pub struct Ruleset {
+    fd: OwnedFd,
+}
+
+impl Ruleset {
+    /// Create a ruleset handling every right `abi` defines, of the kinds asked
+    /// for.
+    ///
+    /// `net` is handled only when the caller wants network restrictions:
+    /// handling those rights while granting no port would deny every bind and
+    /// connect the sandbox makes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel refuses to create the ruleset, which for
+    /// a mask computed from its own reported ABI would mean the two disagree.
+    pub fn create(abi: Abi, net: NetAccess) -> Result<Ruleset> {
+        let attr = RulesetAttr {
+            handled_access_fs: abi.fs_rights().bits(),
+            handled_access_net: net.bits(),
+            scoped: 0,
+        };
+
+        // SAFETY: the attribute is a live local of the layout the kernel
+        // expects, and the length says how much of it to read.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &raw const attr,
+                attr_size(abi),
+                0u32,
+            )
+        };
+
+        let fd = i32::try_from(fd).unwrap_or(-1);
+        if fd < 0 {
+            return Err(Error::with_source(
+                "Can't create a Landlock ruleset",
+                io::Error::last_os_error(),
+            ));
+        }
+
+        // SAFETY: the descriptor was just returned by the kernel and is not
+        // held anywhere else.
+        Ok(Ruleset {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+        })
+    }
+
+    /// Grant `rights` over the hierarchy rooted at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path does not exist -- which can only mean the
+    /// caller described a filesystem the sandbox did not build -- or if the
+    /// kernel refuses the rule.
+    //
+    // [spec:sandbox:req:landlock.fs-rights]
+    pub fn allow_path(&self, path: &Path, rights: FsAccess) -> Result<()> {
+        // O_PATH is enough to name a directory for Landlock and does not need
+        // read permission on it, which a rule granting only execute would not
+        // have.
+        let parent = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|e| Error::with_source(format!("Can't open {}", path.display()), e))?;
+
+        let attr = PathBeneathAttr {
+            allowed_access: rights.bits(),
+            parent_fd: parent.as_raw_fd(),
+        };
+
+        // SAFETY: the attribute is a live local of the packed layout the kernel
+        // expects, and `parent` outlives the call.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                self.fd.as_raw_fd(),
+                RULE_PATH_BENEATH,
+                &raw const attr,
+                0u32,
+            )
+        };
+
+        if rc != 0 {
+            return Err(Error::with_source(
+                format!("Can't grant Landlock access to {}", path.display()),
+                io::Error::last_os_error(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Apply the ruleset to the calling process, which cannot be undone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel refuses, the usual cause being that
+    /// `PR_SET_NO_NEW_PRIVS` has not been set.
+    pub fn enforce(self) -> Result<()> {
+        // SAFETY: the descriptor is owned by this value and valid for the call.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_landlock_restrict_self, self.fd.as_raw_fd(), 0u32) };
+        if rc != 0 {
+            return Err(Error::with_source(
+                "Can't apply the Landlock ruleset",
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +519,134 @@ mod tests {
 
         assert_eq!(enforceable.fs, FsAccess::READ_FILE | FsAccess::WRITE_FILE);
         assert_eq!(enforceable.net, NetAccess::CONNECT_TCP);
+    }
+
+    /// The length handed alongside the attribute is what tells an older kernel
+    /// how much of it to read; getting it wrong is a refused ruleset rather
+    /// than a truncated one.
+    //
+    // [spec:sandbox:def:landlock.ruleset/test]
+    #[test]
+    fn the_attribute_length_matches_what_each_abi_knows() {
+        assert_eq!(attr_size(Abi(1)), 8);
+        assert_eq!(attr_size(Abi(3)), 8);
+        assert_eq!(attr_size(Abi(4)), 16);
+        assert_eq!(attr_size(Abi(5)), 16);
+        assert_eq!(attr_size(Abi(6)), 24);
+        assert_eq!(attr_size(Abi(99)), 24);
+    }
+
+    /// The packed layout is kernel ABI: an aligned `u64` followed by an `i32`
+    /// would be 16 bytes and the kernel would read the wrong field.
+    //
+    // [spec:sandbox:def:landlock.ruleset/test]
+    #[test]
+    fn the_path_rule_attribute_is_packed() {
+        assert_eq!(size_of::<PathBeneathAttr>(), 12);
+    }
+
+    /// A ruleset the kernel accepts, built from the mask it itself reported.
+    //
+    // [spec:sandbox:req:landlock.fs-rights/test]
+    #[test]
+    fn a_ruleset_is_created_from_the_kernels_own_mask() {
+        let Some(abi) = Abi::current() else {
+            eprintln!("no Landlock on this kernel; skipping");
+            return;
+        };
+        let ruleset =
+            Ruleset::create(abi, NetAccess::empty()).expect("the kernel accepts its own mask");
+        ruleset
+            .allow_path(Path::new("/usr"), FsAccess::READ_FILE | FsAccess::READ_DIR)
+            .expect("granting read over an existing directory");
+    }
+
+    /// A rule naming a path that is not there can only mean the caller
+    /// described a filesystem the sandbox did not build.
+    //
+    // [spec:sandbox:req:landlock.fs-rights/test]
+    #[test]
+    fn a_rule_on_a_missing_path_is_an_error() {
+        let Some(abi) = Abi::current() else {
+            eprintln!("no Landlock on this kernel; skipping");
+            return;
+        };
+        let ruleset = Ruleset::create(abi, NetAccess::empty()).expect("ruleset");
+        let e = ruleset
+            .allow_path(
+                Path::new("/nonexistent-path-for-landlock"),
+                FsAccess::READ_FILE,
+            )
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("nonexistent-path-for-landlock"),
+            "{e}"
+        );
+    }
+
+    /// Run `body` in a forked child and return its exit code.
+    ///
+    /// Enforcement cannot be undone, so it cannot be done in the test process
+    /// without restricting every test that runs afterwards.
+    fn in_a_child(body: impl FnOnce() -> i32) -> i32 {
+        // SAFETY: the child only calls async-signal-safe code -- raw syscalls
+        // and `_exit` -- which is what forking from a threaded harness allows.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let code = body();
+            unsafe { libc::_exit(code) };
+        }
+        let mut status = 0;
+        let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(reaped, pid, "the child was not reaped");
+        libc::WEXITSTATUS(status)
+    }
+
+    /// The point of the whole thing: a right the ruleset handles, on a path no
+    /// rule covers, is denied -- and this holds for a descriptor obtained by
+    /// any route, which is what the mount namespace cannot say.
+    //
+    // [spec:sandbox:req:landlock.fs-rights/test]
+    #[test]
+    fn a_path_no_rule_covers_is_denied() {
+        let Some(abi) = Abi::current() else {
+            eprintln!("no Landlock on this kernel; skipping");
+            return;
+        };
+
+        let ruleset = Ruleset::create(abi, NetAccess::empty()).expect("ruleset");
+        ruleset
+            .allow_path(Path::new("/usr"), FsAccess::READ_FILE | FsAccess::READ_DIR)
+            .expect("grant read over /usr");
+
+        let code = in_a_child(move || {
+            // Landlock refuses to restrict a process that could still gain
+            // privileges; the sandbox sets this long before it gets here.
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                return 10;
+            }
+            if ruleset.enforce().is_err() {
+                return 11;
+            }
+            // Granted: under /usr.
+            let granted = unsafe { libc::open(c"/usr/bin".as_ptr(), libc::O_RDONLY) };
+            if granted < 0 {
+                return 12;
+            }
+            // Not granted: /etc is outside every rule.
+            let denied = unsafe { libc::open(c"/etc/hostname".as_ptr(), libc::O_RDONLY) };
+            if denied >= 0 {
+                return 13;
+            }
+            0
+        });
+
+        assert_eq!(
+            code, 0,
+            "child reported {code} (10 no_new_privs, 11 enforce, 12 granted path denied, \
+             13 ungranted path allowed)",
+        );
     }
 
     /// Whatever the running kernel answers, it answers consistently, and a
