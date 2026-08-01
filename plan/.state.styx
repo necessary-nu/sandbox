@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T20:32:02.613813313Z
+last_sync_at 2026-08-01T20:35:10.61998058Z
 
 rule_versions (
     {id hardening.no-silent-degradation, version 0}
@@ -36,7 +36,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id landlock.fs, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T20:33:06.735366132Z}
+    {id landlock.net, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T20:35:23.445268098Z}
 )
 
 impl_evidence (
@@ -56,6 +56,16 @@ impl_evidence (
     ), rule_versions_seen (
         {id landlock.abi-degradation, version 0}
         {id landlock.abi-negotiation, version 0}
+    )}
+    {id landlock.fs, covered_rules (
+        landlock.fs-rights
+        landlock.ruleset
+    ), covered_claims (
+        {impl_name main, rule landlock.fs-rights}
+        {impl_name main, rule landlock.ruleset}
+    ), rule_versions_seen (
+        {id landlock.fs-rights, version 0}
+        {id landlock.ruleset, version 0}
     )}
     {id limits.cgroup, covered_rules (
         limits.cgroup-cleanup

@@ -255,6 +255,9 @@ pub fn unavailable(enforcement: Enforcement) -> Result<()> {
 /// `LANDLOCK_RULE_PATH_BENEATH` from <linux/landlock.h>.
 const RULE_PATH_BENEATH: u32 = 1;
 
+/// `LANDLOCK_RULE_NET_PORT`, which arrived with the network rights in ABI v4.
+const RULE_NET_PORT: u32 = 2;
+
 /// `struct landlock_ruleset_attr`.
 ///
 /// The kernel matches the size it is handed against the sizes it knows, so the
@@ -278,6 +281,15 @@ fn attr_size(abi: Abi) -> usize {
         4..=5 => 2 * size_of::<u64>(),
         _ => 3 * size_of::<u64>(),
     }
+}
+
+/// `struct landlock_net_port_attr`. The port is a `u64` even though a TCP port
+/// is sixteen bits, because the field is sized for whatever a future protocol
+/// needs rather than for this one.
+#[repr(C)]
+struct NetPortAttr {
+    allowed_access: u64,
+    port: u64,
 }
 
 /// `struct landlock_path_beneath_attr`, which the kernel declares packed.
@@ -382,6 +394,46 @@ impl Ruleset {
         if rc != 0 {
             return Err(Error::with_source(
                 format!("Can't grant Landlock access to {}", path.display()),
+                io::Error::last_os_error(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Grant `rights` over TCP port `port`.
+    ///
+    /// The grant is by port and nothing else. Landlock has no address matching,
+    /// so this says nothing about which host may be reached on that port, and
+    /// a caller needing that wants a network namespace and a filtering proxy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the kernel refuses the rule, which for a ruleset
+    /// that does not handle any network right is what happens.
+    //
+    // [spec:sandbox:req:landlock.net-ports]
+    pub fn allow_port(&self, port: u16, rights: NetAccess) -> Result<()> {
+        let attr = NetPortAttr {
+            allowed_access: rights.bits(),
+            port: u64::from(port),
+        };
+
+        // SAFETY: the attribute is a live local of the layout the kernel
+        // expects for a net-port rule.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                self.fd.as_raw_fd(),
+                RULE_NET_PORT,
+                &raw const attr,
+                0u32,
+            )
+        };
+
+        if rc != 0 {
+            return Err(Error::with_source(
+                format!("Can't grant Landlock access to TCP port {port}"),
                 io::Error::last_os_error(),
             ));
         }
@@ -646,6 +698,86 @@ mod tests {
             code, 0,
             "child reported {code} (10 no_new_privs, 11 enforce, 12 granted path denied, \
              13 ungranted path allowed)",
+        );
+    }
+
+    /// A port the ruleset handles but no rule grants is denied, and one that is
+    /// granted gets through to the network stack -- which is what tells the two
+    /// apart, since an allowed connection to nothing is refused by the peer
+    /// rather than by Landlock.
+    //
+    // [spec:sandbox:req:landlock.net-ports/test]
+    #[test]
+    fn a_port_no_rule_covers_is_denied() {
+        let Some(abi) = Abi::current() else {
+            eprintln!("no Landlock on this kernel; skipping");
+            return;
+        };
+        if abi.net_rights().is_empty() {
+            eprintln!("Landlock v{} has no network rights; skipping", abi.number());
+            return;
+        }
+
+        let ruleset = Ruleset::create(abi, NetAccess::CONNECT_TCP).expect("ruleset");
+        ruleset
+            .allow_port(443, NetAccess::CONNECT_TCP)
+            .expect("grant connect on 443");
+
+        let code = in_a_child(move || {
+            if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+                return 10;
+            }
+            if ruleset.enforce().is_err() {
+                return 11;
+            }
+
+            // Nothing is listening on either port, so a permitted connection
+            // fails with ECONNREFUSED and a denied one with EACCES. The errno
+            // is the whole assertion.
+            let errno_for = |port: u16| -> i32 {
+                let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+                if fd < 0 {
+                    return -1;
+                }
+                let addr = libc::sockaddr_in {
+                    sin_family: libc::sa_family_t::try_from(libc::AF_INET)
+                        .expect("AF_INET fits an address family"),
+                    sin_port: port.to_be(),
+                    sin_addr: libc::in_addr {
+                        s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+                    },
+                    sin_zero: [0; 8],
+                };
+                let rc = unsafe {
+                    libc::connect(
+                        fd,
+                        std::ptr::from_ref(&addr).cast::<libc::sockaddr>(),
+                        libc::socklen_t::try_from(size_of::<libc::sockaddr_in>())
+                            .expect("a sockaddr length fits"),
+                    )
+                };
+                let errno = if rc == 0 {
+                    0
+                } else {
+                    io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+                };
+                unsafe { libc::close(fd) };
+                errno
+            };
+
+            if errno_for(80) != libc::EACCES {
+                return 12;
+            }
+            if errno_for(443) == libc::EACCES {
+                return 13;
+            }
+            0
+        });
+
+        assert_eq!(
+            code, 0,
+            "child reported {code} (10 no_new_privs, 11 enforce, 12 ungranted port not denied, \
+             13 granted port denied)",
         );
     }
 

@@ -71,6 +71,14 @@ children (
                             main ([spec:sandbox:req:landlock.net-ports])
                         }
                         deps (landlock.abi)
+                        log (
+                            {
+                                at 2026-08-01T20:35:23.445268098Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {
