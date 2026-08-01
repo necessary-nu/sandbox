@@ -253,6 +253,14 @@ children (
                     }
                 )
             }
+
+            {
+                id hardening.api
+                title "Every hardening control in the Config API, not the command line alone"
+                implements {
+                    rust ([spec:sandbox:req:hardening.expressible-in-config])
+                }
+            }
         )
     }
 
@@ -439,6 +447,15 @@ children (
                         text "Todo → Doing (nplan start)"
                     }
                 )
+            }
+
+            {
+                id config-file.hardening
+                title "The hardening controls in a document, in a shape worth writing by hand"
+                implements {
+                    rust ([spec:sandbox:req:config-file.every-other-option] [spec:sandbox:syn:config-file.hardening-shape])
+                }
+                deps (hardening.api)
             }
         )
     }

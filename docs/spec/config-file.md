@@ -61,6 +61,19 @@ options mean.
 > program. Keeping the command on the command line means a file can be read,
 > reviewed and reused without deciding anything about what it will run.
 
+## What a document must be able to contain
+
+> [spec:sandbox:req:config-file.every-other-option]
+> A document MUST be able to express every option that is not excluded above.
+> An option the document has no key for is a defect in the document, not a
+> choice about it.
+>
+> A file that holds most of an invocation is worth less than no file at all. The
+> caller still writes a command line — the one option missing keeps them there —
+> and now the sandbox is described in two places, with the half in the file
+> looking complete. The options most likely to be left out are the long ones
+> added last, which is exactly the set the file existed for.
+
 ## Shape
 
 > [spec:sandbox:syn:config-file.schema]
@@ -89,6 +102,39 @@ options mean.
 >
 > An unknown key MUST be refused rather than ignored. A misspelled key in a file
 > describing a sandbox is a restriction that silently is not there.
+
+## The hardening controls
+
+> [spec:sandbox:syn:config-file.hardening-shape]
+> The repeatable hardening options are written as tables and lists, not as the
+> specification strings their command-line forms take.
+>
+> ```toml
+> [sandbox]
+> seccomp-profiles = ["default", "root-emulation"]
+> apparmor-profile = "sandbox"
+>
+> [sandbox.limits]
+> nproc = 64
+> as = "1G"
+> core = 0
+>
+> [sandbox.landlock]
+> "/usr" = ["read", "exec"]
+> "/tmp" = ["read", "write"]
+>
+> [sandbox.landlock-tcp]
+> 443 = ["connect"]
+> ```
+>
+> `--landlock /usr:read:exec` written out a dozen times is the command line this
+> file exists to replace, so carrying the same colon-separated strings inside it
+> would replace nothing. A path is a key rather than a field because a Landlock
+> ruleset is a set: order between rules is not meaningful, and naming one path
+> twice is a mistake TOML already refuses.
+>
+> Values still reach the same parsers, so a document cannot mean anything by a
+> right, a profile name or a limit that the command line does not.
 
 ## Diagnostics
 

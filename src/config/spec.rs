@@ -76,6 +76,97 @@ bitflags::bitflags! {
     }
 }
 
+bitflags::bitflags! {
+    /// The Landlock filesystem rights a path may be granted.
+    ///
+    /// These are the four named bundles the command line spells, not the
+    /// kernel's sixteen individual bits: `read` is "read a file and list a
+    /// directory", and a caller asking for that is describing what a program
+    /// does with a directory rather than assembling it out of parts. What each
+    /// bundle expands to is defined once, in [`crate::landlock`], and reached
+    /// from here only by spelling the name.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct Rights: u8 {
+        /// Read files and list directories.
+        const READ = 1 << 0;
+        /// Create, write, truncate and remove.
+        const WRITE = 1 << 1;
+        /// Execute a file.
+        const EXEC = 1 << 2;
+        /// Make device nodes and issue device ioctls.
+        const DEV = 1 << 3;
+    }
+
+    /// The Landlock TCP rights a port may be granted.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct TcpRights: u8 {
+        /// Bind a socket to the port.
+        const BIND = 1 << 0;
+        /// Connect a socket to the port.
+        const CONNECT = 1 << 1;
+    }
+}
+
+impl Rights {
+    /// The name each right spells, in the order `--landlock` documents them.
+    pub(super) const NAMES: [(Rights, &'static str); 4] = [
+        (Rights::READ, "read"),
+        (Rights::WRITE, "write"),
+        (Rights::EXEC, "exec"),
+        (Rights::DEV, "dev"),
+    ];
+}
+
+impl TcpRights {
+    /// The name each right spells.
+    pub(super) const NAMES: [(TcpRights, &'static str); 2] =
+        [(TcpRights::BIND, "bind"), (TcpRights::CONNECT, "connect")];
+}
+
+/// Look one right up by the name it spells, listing the known names on a miss.
+///
+/// Shared by both right sets, which differ only in their table.
+pub(super) fn right_by_name<R: Copy>(names: &[(R, &'static str)], name: &str) -> Result<R, String> {
+    names
+        .iter()
+        .find(|(_, candidate)| *candidate == name)
+        .map(|(right, _)| *right)
+        .ok_or_else(|| {
+            let known: Vec<&str> = names.iter().map(|(_, n)| *n).collect();
+            format!(
+                "unknown access right {name:?}; known rights are {}",
+                known.join(", ")
+            )
+        })
+}
+
+/// The `PATH:right:right` specification a Landlock rule spells.
+///
+/// Assembled as bytes rather than through `format!`, because a path may be any
+/// sequence of bytes but NUL and is not required to be UTF-8.
+pub(super) fn landlock_spec(path: &Path, rights: Rights) -> OsString {
+    let mut spec: Vec<u8> = path.as_os_str().as_bytes().to_vec();
+    for (bit, name) in Rights::NAMES {
+        if rights.contains(bit) {
+            spec.push(b':');
+            spec.extend_from_slice(name.as_bytes());
+        }
+    }
+    OsString::from_vec(spec)
+}
+
+/// The `PORT:right:right` specification a Landlock TCP rule spells.
+pub(super) fn landlock_tcp_spec(port: u16, rights: TcpRights) -> OsString {
+    let mut spec = port.to_string();
+    for (bit, name) in TcpRights::NAMES {
+        if rights.contains(bit) {
+            spec.push(':');
+            spec.push_str(name);
+        }
+    }
+    OsString::from(spec)
+}
+
 /// Where a bind mount's contents come from.
 #[derive(Clone, Debug)]
 pub(super) enum Source {

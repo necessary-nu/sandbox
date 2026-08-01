@@ -152,6 +152,55 @@ fn options_after_the_document_are_still_read() {
     assert_eq!(stdout(&out).trim(), "yes", "stderr: {}", stderr(&out));
 }
 
+/// The hardening controls take effect from a document, not merely serialise
+/// from one. This is the invocation the file exists for: the command line that
+/// wants a file is mostly `--landlock` written out a dozen times.
+//
+// [spec:sandbox:req:config-file.every-other-option/test]
+#[test]
+fn hardening_controls_take_effect_from_a_document() {
+    if !sandbox_usable() {
+        eprintln!("sandbox cannot run in this environment; skipping");
+        return;
+    }
+
+    let path = document(
+        "hardening",
+        r#"
+        [sandbox]
+        unshare = ["user", "pid"]
+        not-a-security-boundary = true
+
+        [sandbox.limits]
+        fsize = 1024
+
+        [sandbox.landlock]
+        "/usr" = ["read", "exec"]
+        "/bin" = ["read", "exec"]
+        "/lib" = ["read", "exec"]
+        "/lib64" = ["read", "exec"]
+        "/tmp" = ["read", "write"]
+        "#,
+    );
+
+    let out = run(
+        &["--config".as_ref(), path.as_os_str()],
+        // /tmp is granted and /etc is not, which is the whole ruleset in one
+        // line. `not-a-security-boundary` keeps a kernel too old for Landlock
+        // from failing the test rather than reporting what it cannot do.
+        "echo written > /tmp/marker && cat /tmp/marker; cat /etc/hostname 2>&1 >/dev/null \
+         || echo etc-denied",
+    );
+
+    let text = stdout(&out);
+    assert!(text.contains("written"), "stderr: {}", stderr(&out));
+    if stderr(&out).contains("Landlock") {
+        eprintln!("kernel cannot apply the ruleset; skipping the denial");
+        return;
+    }
+    assert!(text.contains("etc-denied"), "{text}");
+}
+
 /// A document that cannot be read, or cannot be understood, stops the sandbox
 /// with the file named.
 //

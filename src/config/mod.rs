@@ -28,13 +28,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod document;
+mod hardening;
 mod spawn;
 mod spec;
 
 pub use document::Document;
 pub use spawn::Sandbox;
 use spec::Op;
-pub use spec::{Bind, BindOpts, Namespaces, Overlay, Tmpfs};
+pub use spec::{Bind, BindOpts, Namespaces, Overlay, Rights, TcpRights, Tmpfs};
+
+use crate::limits;
+use crate::seccomp_profile::Profile;
 
 /// A sandbox, described.
 ///
@@ -64,6 +68,11 @@ pub struct Config {
     level_prefix: bool,
     cap_add: Vec<OsString>,
     cap_drop: Vec<OsString>,
+    landlock: Vec<(PathBuf, Rights)>,
+    landlock_tcp: Vec<(u16, TcpRights)>,
+    limits: Vec<limits::Request>,
+    seccomp_profiles: Vec<Profile>,
+    apparmor_profile: Option<OsString>,
     seccomp_fds: Vec<RawFd>,
     userns_fd: Option<RawFd>,
     userns_after_setup_fd: Option<RawFd>,
@@ -389,6 +398,8 @@ impl Config {
         self
     }
 
+    // -- descriptors ---------------------------------------------------------
+
     /// Load a compiled cBPF seccomp program from `fd`. Repeatable.
     #[must_use]
     pub fn seccomp_fd(mut self, fd: RawFd) -> Config {
@@ -580,6 +591,8 @@ impl Config {
         for path in &self.lock_files {
             push_val(out, "--lock-file", path);
         }
+
+        self.push_hardening(out);
         for fd in &self.seccomp_fds {
             push_val(out, "--seccomp", fd.to_string());
         }

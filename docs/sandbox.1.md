@@ -100,6 +100,33 @@ order is part of what they mean:
     kind = "tmpfs"
     dst = "/tmp"
 
+The hardening controls are written as tables and lists rather than as the
+colon-separated specifications their command-line forms take, since a dozen
+repetitions of `--landlock` is the command line a document exists to replace:
+
+    [sandbox]
+    seccomp-profiles = ["default", "root-emulation"]
+    apparmor-profile = "sandbox"
+
+    [sandbox.limits]
+    nproc = 64
+    as = "1G"
+    core = 0
+
+    [sandbox.landlock]
+    "/usr" = ["read", "exec"]
+    "/tmp" = ["read", "write"]
+
+    [sandbox.landlock-tcp]
+    443 = ["connect"]
+
+A Landlock path is a key rather than a field because a ruleset is a set: the
+order of the rules carries nothing, and naming the same path twice is a mistake
+TOML refuses. A limit is a number, or a string when it carries a `K`, `M` or `G`
+suffix, or `"unlimited"`. Values reach the same parsers the options do, so a
+document cannot mean anything by a right, a profile or a suffix that the
+command line does not.
+
 A document cannot name a file descriptor or the command to run. A descriptor
 number belongs to the process that opened it and means something different on
 every invocation, so `--file`, `--bind-data` and the descriptor options stay on

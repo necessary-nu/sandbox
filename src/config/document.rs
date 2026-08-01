@@ -17,13 +17,16 @@
 //! cannot describe such a sandbox, which is within its remit of expressing no
 //! more than the command line does.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
 use super::Config;
-use super::spec::{Bind, BindOpts, Overlay, Tmpfs};
+use super::spec::{Bind, BindOpts, Overlay, Rights, TcpRights, Tmpfs, right_by_name};
 use crate::error::{Error, Result};
+use crate::limits;
+use crate::seccomp_profile::Profile;
 
 /// A sandbox description read from a file.
 //
@@ -88,6 +91,50 @@ struct Settings {
     lock_file: Vec<PathBuf>,
     exec_label: Option<String>,
     file_label: Option<String>,
+
+    // The hardening controls. These are what a long command line is mostly
+    // made of, so they are written as tables and lists rather than as the
+    // colon-separated specifications their command-line forms take.
+    //
+    // [spec:sandbox:syn:config-file.hardening-shape]
+    /// Landlock filesystem rules, keyed by the path they are beneath. A map
+    /// because a ruleset is a set: order between rules carries nothing, and
+    /// naming one path twice is a mistake TOML refuses on the document's
+    /// behalf. Sorted, so the arguments a document produces are the same every
+    /// time it is read.
+    #[serde(default)]
+    landlock: BTreeMap<String, Vec<String>>,
+    /// Landlock TCP rules, keyed by port.
+    #[serde(default)]
+    landlock_tcp: BTreeMap<String, Vec<String>>,
+    /// Resource limits, keyed by the name `ulimit` uses. A count is a number
+    /// and a size may be either a number or a string carrying a `K`, `M` or
+    /// `G` suffix.
+    #[serde(default)]
+    limits: BTreeMap<String, LimitValue>,
+    #[serde(default)]
+    seccomp_profiles: Vec<String>,
+    apparmor_profile: Option<String>,
+}
+
+/// A limit's value, as either of the two things it is natural to write.
+///
+/// `nproc = 64` and `as = "1G"` are both what someone reaches for, and the
+/// suffix is only expressible in a string, TOML having no syntax for it.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LimitValue {
+    Count(u64),
+    Text(String),
+}
+
+impl std::fmt::Display for LimitValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LimitValue::Count(n) => write!(f, "{n}"),
+            LimitValue::Text(s) => write!(f, "{s}"),
+        }
+    }
 }
 
 /// One filesystem or environment operation.
@@ -224,6 +271,11 @@ impl Document {
         let settings = self.sandbox;
         let at = |message: &Error| Error::new(format!("{}: {message}", source.display()));
 
+        // Ahead of the rest only because it borrows where the rest consumes:
+        // these are separate fields of a `Config`, not ordered operations, so
+        // the arguments they produce are the same either way.
+        config = hardening(config, &settings, &source)?;
+
         if !settings.unshare.is_empty() {
             config = config.unshare(namespaces(&settings.unshare, "unshare").map_err(|e| at(&e))?);
         }
@@ -301,6 +353,71 @@ impl Document {
 
         Ok(config)
     }
+}
+
+/// Ask for the hardening controls the document names.
+///
+/// Each value goes to the parser the corresponding option already uses, so a
+/// document cannot mean anything by a right, a profile or a size suffix that
+/// the command line does not.
+//
+// [spec:sandbox:syn:config-file.hardening-shape]
+// [spec:sandbox:req:config-file.every-other-option]
+fn hardening(mut config: Config, settings: &Settings, source: &std::path::Path) -> Result<Config> {
+    for (path, names) in &settings.landlock {
+        let at = |e: String| Error::new(format!("{}: landlock.{path:?}: {e}", source.display()));
+        if !std::path::Path::new(path).is_absolute() {
+            return Err(at("a rule names an absolute path".to_owned()));
+        }
+        let mut rights = Rights::empty();
+        for name in names {
+            rights |= right_by_name(&Rights::NAMES, name).map_err(at)?;
+        }
+        config = config.landlock(path, rights);
+    }
+
+    for (port, names) in &settings.landlock_tcp {
+        let at =
+            |e: String| Error::new(format!("{}: landlock-tcp.{port:?}: {e}", source.display()));
+        let number: u16 = port
+            .parse()
+            .map_err(|_| at("not a port number in 0-65535".to_owned()))?;
+        let mut rights = TcpRights::empty();
+        for name in names {
+            rights |= right_by_name(&TcpRights::NAMES, name).map_err(at)?;
+        }
+        config = config.landlock_tcp(number, rights);
+    }
+
+    for (name, value) in &settings.limits {
+        // Built back into the field `--limit` takes and handed to its parser,
+        // which is what makes `"1G"` here the same number of bytes as `1G`
+        // there.
+        let field = std::ffi::OsString::from(format!("{name}={value}"));
+        let requests = limits::parse(&field)
+            .map_err(|e| Error::new(format!("{}: limits.{name}: {e}", source.display())))?;
+        for request in requests {
+            config = config.limit(request.limit, request.value);
+        }
+    }
+
+    for name in &settings.seccomp_profiles {
+        let profile = Profile::from_name(name).ok_or_else(|| {
+            let known: Vec<&str> = Profile::names().collect();
+            Error::new(format!(
+                "{}: seccomp-profiles: {name:?} is not a profile; known profiles are {}",
+                source.display(),
+                known.join(", "),
+            ))
+        })?;
+        config = config.seccomp_profile(profile);
+    }
+
+    if let Some(name) = &settings.apparmor_profile {
+        config = config.apparmor_profile(name);
+    }
+
+    Ok(config)
 }
 
 /// Add one operation to the sandbox being built.
@@ -685,6 +802,119 @@ mod tests {
 
         assert!(e.contains("web.toml"), "{e}");
         assert!(e.contains("line 1"), "the position is missing: {e}");
+    }
+
+    /// The hardening controls are what a command line long enough to want a
+    /// file is mostly made of, so a document that cannot express them replaces
+    /// nothing.
+    //
+    // [spec:sandbox:req:config-file.every-other-option/test]
+    // [spec:sandbox:syn:config-file.hardening-shape/test]
+    #[test]
+    fn a_document_can_express_every_hardening_control() {
+        let args = args_of(
+            r#"
+            [sandbox]
+            seccomp-profiles = ["default", "root-emulation"]
+            apparmor-profile = "sandbox"
+
+            [sandbox.limits]
+            nproc = 64
+            as = "1G"
+
+            [sandbox.landlock]
+            "/usr" = ["read", "exec"]
+            "/tmp" = ["read", "write"]
+
+            [sandbox.landlock-tcp]
+            443 = ["connect"]
+            "#,
+        );
+
+        assert!(args.iter().any(|a| a == "/usr:read:exec"), "{args:?}");
+        assert!(args.iter().any(|a| a == "/tmp:read:write"), "{args:?}");
+        assert!(args.iter().any(|a| a == "443:connect"), "{args:?}");
+        // The suffix is expanded by the same parser --limit uses, so a
+        // document cannot mean a different number of bytes by "1G".
+        assert!(
+            args.iter().any(|a| a == "as=1073741824,nproc=64"),
+            "{args:?}",
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == "--seccomp-profile").count(),
+            2,
+            "{args:?}",
+        );
+        assert!(args.iter().any(|a| a == "root-emulation"), "{args:?}");
+        assert!(args.iter().any(|a| a == "--apparmor-profile"), "{args:?}");
+    }
+
+    /// A map keyed by path is deterministic in a way an array would not be:
+    /// the same document produces the same arguments however TOML happened to
+    /// order it, and a path named twice is refused before it gets here.
+    //
+    // [spec:sandbox:syn:config-file.hardening-shape/test]
+    #[test]
+    fn landlock_rules_are_a_set() {
+        let one = args_of("[sandbox.landlock]\n\"/b\" = [\"read\"]\n\"/a\" = [\"read\"]\n");
+        let other = args_of("[sandbox.landlock]\n\"/a\" = [\"read\"]\n\"/b\" = [\"read\"]\n");
+        assert_eq!(one, other);
+
+        let e = parse("[sandbox.landlock]\n\"/a\" = [\"read\"]\n\"/a\" = [\"exec\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("/a"), "a path named twice was accepted: {e}");
+    }
+
+    /// A fault in a hardening control names the file and the key it was under,
+    /// the same as any other.
+    //
+    // [spec:sandbox:req:config-file.diagnostics/test]
+    #[test]
+    fn a_hardening_fault_names_the_file_and_the_key() {
+        let cases = [
+            (
+                "[sandbox.landlock]\n\"/a\" = [\"reed\"]\n",
+                "landlock",
+                "reed",
+            ),
+            (
+                "[sandbox.landlock]\n\"rel\" = [\"read\"]\n",
+                "landlock",
+                "absolute",
+            ),
+            (
+                "[sandbox.landlock-tcp]\n99999 = [\"bind\"]\n",
+                "landlock-tcp",
+                "99999",
+            ),
+            (
+                "[sandbox.limits]\nnproc = \"1G\"\n",
+                "limits.nproc",
+                "suffix",
+            ),
+            (
+                "[sandbox.limits]\nnprock = 1\n",
+                "limits.nprock",
+                "unknown limit",
+            ),
+            (
+                "[sandbox]\nseccomp-profiles = [\"defualt\"]\n",
+                "seccomp-profiles",
+                "defualt",
+            ),
+        ];
+
+        for (text, key, reason) in cases {
+            let e = Document::parse(text, Path::new("web.toml"))
+                .expect("the document parses")
+                .into_config()
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("web.toml"), "{text}: {e}");
+            assert!(e.contains(key), "the key {key} is missing: {e}");
+            assert!(e.contains(reason), "the reason {reason} is missing: {e}");
+        }
     }
 
     /// An empty document is a sandbox with nothing asked of it, not an error.

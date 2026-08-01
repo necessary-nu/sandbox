@@ -57,7 +57,8 @@ impl Limit {
 
     /// How the limit is named in diagnostics: the short form `ulimit` and
     /// `/proc/self/limits` readers already know.
-    fn name(self) -> &'static str {
+    #[must_use]
+    pub fn name(self) -> &'static str {
         match self {
             Limit::Processes => "nproc",
             Limit::OpenFiles => "nofile",
@@ -130,6 +131,25 @@ pub fn parse(spec: &OsStr) -> Result<Vec<Request>> {
     }
 
     Ok(requests)
+}
+
+/// Spell a set of requests as the specification [`parse`] reads.
+///
+/// Sizes are written out in full rather than with a suffix. A suffix would be
+/// shorter and would sometimes be a lie: `1073741825` has no `G` form, and
+/// rounding it to one would quietly hand back a different limit than was asked
+/// for. This is the inverse of [`parse`] and is kept beside it so the two
+/// cannot drift.
+#[must_use]
+pub fn spec(requests: &[Request]) -> String {
+    let fields: Vec<String> = requests
+        .iter()
+        .map(|request| match request.value {
+            Some(value) => format!("{}={value}", request.limit.name()),
+            None => format!("{}=unlimited", request.limit.name()),
+        })
+        .collect();
+    fields.join(",")
 }
 
 /// Parse one limit's value, `None` being no limit at all.
