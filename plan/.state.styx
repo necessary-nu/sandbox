@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T20:49:10.18420688Z
+last_sync_at 2026-08-01T20:53:08.895615796Z
 
 rule_versions (
     {id hardening.no-silent-degradation, version 0}
@@ -36,7 +36,6 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id landlock.surface, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T20:49:37.89940527Z}
 )
 
 impl_evidence (
@@ -73,6 +72,16 @@ impl_evidence (
         {impl_name main, rule landlock.net-ports}
     ), rule_versions_seen (
         {id landlock.net-ports, version 0}
+    )}
+    {id landlock.surface, covered_rules (
+        landlock.apply-order
+        landlock.path-spec
+    ), covered_claims (
+        {impl_name main, rule landlock.apply-order}
+        {impl_name main, rule landlock.path-spec}
+    ), rule_versions_seen (
+        {id landlock.apply-order, version 0}
+        {id landlock.path-spec, version 0}
     )}
     {id limits.cgroup, covered_rules (
         limits.cgroup-cleanup
