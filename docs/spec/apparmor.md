@@ -38,11 +38,17 @@ arrives as a bare `EPERM` that says nothing about why.
 
 ## Explaining a refusal
 
-> [spec:sandbox:req:apparmor.userns-diagnostic]
-> When creating a user namespace fails with `EPERM`, and AppArmor is loaded, and
-> the calling process is unconfined, the sandbox MUST report that this
-> combination is the usual cause and name what would change it. It MUST NOT
-> state that AppArmor was the cause.
+> [spec:sandbox:req:apparmor.userns-diagnostic+1]
+> When creating a user namespace fails with `EPERM` and AppArmor is loaded, the
+> sandbox MUST report what it can see of its own confinement and name what would
+> change the outcome. It MUST NOT state that AppArmor was the cause.
+>
+> The message differs by confinement, because the remedy does. An unconfined
+> process is told that a profile granting `userns create` is what the common
+> case needs. A confined one is told which profile confines it, and that the
+> refusal follows when that profile does not grant `userns create` — which is
+> the situation shipping a profile of our own creates, so it cannot be the
+> uncovered case.
 >
 > That distinction is the whole value of the message. The sandbox cannot read
 > the sysctl that would settle it, so a diagnostic asserting AppArmor was

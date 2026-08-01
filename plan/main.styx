@@ -278,6 +278,14 @@ children (
                     main ([spec:sandbox:req:apparmor.userns-diagnostic])
                 }
                 deps (apparmor.detect)
+                log (
+                    {
+                        at 2026-08-01T21:24:57.144797801Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
 
             {

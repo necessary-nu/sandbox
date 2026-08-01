@@ -40,6 +40,7 @@ use super::caps::{
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
 use super::seccomp::seccomp_programs_apply;
 use super::state::State;
+use crate::apparmor::{self, Confinement};
 use crate::cgroup::{self, Hierarchy, ProcessLimit};
 use crate::hardening::Enforcement;
 use crate::landlock::{self, FsAccess, NetAccess, Ruleset};
@@ -862,6 +863,22 @@ fn clone_sandbox_process(st: &State, clone_flags: c_int) -> SetupResult<libc::pi
             return Err(Error::new(
                 "Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)",
             ));
+        }
+
+        // EPERM here is the shape a restriction on unprivileged user
+        // namespaces takes, and the bare errno says nothing a reader can act
+        // on. What can be added is what this process can see of its own
+        // confinement -- never an assertion about the cause, which is not
+        // readable from here.
+        //
+        // [spec:sandbox:req:apparmor.userns-diagnostic+1]
+        if err.raw_os_error() == Some(libc::EPERM)
+            && let Some(hint) = apparmor::userns_refusal_hint(&Confinement::current())
+        {
+            return Err(Error::new(format!(
+                "Creating new namespace failed: {}. {hint}",
+                utils::error_message(&err),
+            )));
         }
 
         return Err(Error::with_source("Creating new namespace failed", err));

@@ -68,6 +68,45 @@ impl Confinement {
     }
 }
 
+/// What can truthfully be said about an `EPERM` refusal to create a user
+/// namespace.
+///
+/// `None` where `AppArmor` is not loaded, because then there is nothing to add
+/// and the bare errno stands on its own.
+///
+/// Every message stops short of naming a cause. The sysctl that would settle it
+/// is root-readable only, so the most this can honestly report is that the
+/// ingredients of the common case are present and what that case needs.
+//
+// [spec:sandbox:req:apparmor.userns-diagnostic+1]
+#[must_use]
+pub fn userns_refusal_hint(confinement: &Confinement) -> Option<String> {
+    match confinement {
+        // Nothing about AppArmor is relevant, so nothing about it is said.
+        Confinement::Absent => None,
+
+        Confinement::Unconfined => Some(
+            "AppArmor is loaded and this process is unconfined. Where a system \
+             restricts unprivileged user namespaces to confined processes \
+             (kernel.apparmor_restrict_unprivileged_userns on Ubuntu, \
+             kernel.unprivileged_userns_apparmor_policy on Debian), that is the \
+             usual cause, and an AppArmor profile for this binary granting \
+             `userns create` is what resolves it. Those sysctls are readable \
+             only by root, so this has not been confirmed."
+                .to_owned(),
+        ),
+
+        // The case shipping a profile of our own creates: confined, but by a
+        // profile that may not grant the one permission the sandbox needs.
+        Confinement::Confined(profile) => Some(format!(
+            "AppArmor is loaded and this process is confined by the profile \
+             `{profile}`. A profile that does not grant `userns create` refuses \
+             exactly this, which is the usual cause. Whether that is what \
+             happened cannot be read from here."
+        )),
+    }
+}
+
 /// The profile named by the contents of an `AppArmor` attribute file.
 ///
 /// The file holds either `unconfined` or a profile name followed by the mode it
@@ -117,6 +156,50 @@ mod tests {
         assert_eq!(profile_in("unconfined\0"), None);
         assert_eq!(profile_in(""), None);
         assert_eq!(profile_in("\n"), None);
+    }
+
+    /// The message names what to do and stops short of naming a cause, because
+    /// the sysctl that would establish one is root-readable only. Asserting it
+    /// would send a reader after a profile when the fault lay elsewhere.
+    //
+    // [spec:sandbox:req:apparmor.userns-diagnostic+1/test]
+    #[test]
+    fn the_hint_says_what_to_do_without_claiming_why() {
+        let hint = userns_refusal_hint(&Confinement::Unconfined).expect("a hint");
+        assert!(hint.contains("userns create"), "{hint}");
+        assert!(hint.contains("unconfined"), "{hint}");
+        assert!(
+            hint.contains("not been confirmed"),
+            "the hint must disclaim what it cannot know: {hint}",
+        );
+        // The claim it must never make.
+        assert!(
+            !hint.contains("AppArmor is blocking") && !hint.contains("caused by AppArmor"),
+            "the hint asserts a cause it cannot establish: {hint}",
+        );
+    }
+
+    /// Shipping a profile makes users confined, so the confined case cannot be
+    /// the one without a hint. It names the profile, since which one is
+    /// confining you is the thing you need in order to fix it.
+    //
+    // [spec:sandbox:req:apparmor.userns-diagnostic+1/test]
+    #[test]
+    fn a_confined_process_is_told_which_profile_confines_it() {
+        let confined = Confinement::Confined("/usr/bin/sandbox".to_owned());
+        let hint = userns_refusal_hint(&confined).expect("a hint");
+        assert!(hint.contains("/usr/bin/sandbox"), "{hint}");
+        assert!(hint.contains("userns create"), "{hint}");
+        assert!(hint.contains("cannot be read from here"), "{hint}");
+    }
+
+    /// With no `AppArmor` there is nothing truthful to add, and the bare errno is
+    /// better than a paragraph about an LSM that is not loaded.
+    //
+    // [spec:sandbox:req:apparmor.userns-diagnostic+1/test]
+    #[test]
+    fn nothing_is_said_where_apparmor_is_not_loaded() {
+        assert_eq!(userns_refusal_hint(&Confinement::Absent), None);
     }
 
     /// Whatever the running kernel reports, it reports consistently, and the
