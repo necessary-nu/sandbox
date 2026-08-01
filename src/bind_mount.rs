@@ -17,7 +17,7 @@
 // error that step returned, together as a `BindMountError`; nothing is left
 // behind in a global for the caller to pick up.
 
-use std::ffi::{c_ulong, CStr, CString};
+use std::ffi::{CStr, CString, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use std::process;
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::retry_on_intr;
-use rustix::mount::{mount, MountFlags};
+use rustix::mount::{MountFlags, mount};
 
 use crate::utils::{
     die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
@@ -500,7 +500,7 @@ fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLi
         i += 1;
         line = next_line;
     }
-    assert!(i == n_lines);
+    assert_eq!(i, n_lines);
 
     MountInfoLines {
         lines,
@@ -591,7 +591,7 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
     let mut mount_tab: MountTab = Vec::with_capacity(n_mounts + 1);
 
     collect_mounts(&mut mount_tab, &lines, root);
-    assert!(mount_tab.len() == n_mounts);
+    assert_eq!(mount_tab.len(), n_mounts);
     mount_tab.push(MountInfo {
         mountpoint: None,
         options: 0,
@@ -728,7 +728,7 @@ pub fn bind_mount(
             return Err(BindMountError {
                 res: ErrorRealpathDest,
                 err,
-            })
+            });
         }
     };
 
@@ -801,17 +801,17 @@ pub fn bind_mount(
         | (if devices { 0 } else { libc::MS_NODEV })
         | libc::MS_NOSUID
         | (if readonly { libc::MS_RDONLY } else { 0 });
-    if new_flags != current_flags {
-        if let Err(e) = mount(c"none", &resolved_dest, c"", remount_flags(new_flags), None) {
-            if let Some(fp) = failing_path.as_deref_mut() {
-                *fp = Some(resolved_dest);
-            }
-
-            return Err(BindMountError {
-                res: ErrorRemountDest,
-                err: e.into(),
-            });
+    if new_flags != current_flags
+        && let Err(e) = mount(c"none", &resolved_dest, c"", remount_flags(new_flags), None)
+    {
+        if let Some(fp) = failing_path.as_deref_mut() {
+            *fp = Some(resolved_dest);
         }
+
+        return Err(BindMountError {
+            res: ErrorRemountDest,
+            err: e.into(),
+        });
     }
 
     if recursive {

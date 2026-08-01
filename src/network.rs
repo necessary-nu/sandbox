@@ -21,8 +21,8 @@ use std::mem::{offset_of, size_of};
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::io::retry_on_intr;
 use rustix::net::{
-    bind, netlink::SocketAddrNetlink, recv, sendto, socket_with, AddressFamily, RecvFlags,
-    SendFlags, SocketFlags, SocketType,
+    AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, bind, netlink::SocketAddrNetlink,
+    recv, sendto, socket_with,
 };
 
 // getpid(), matching the C calls in this file, as the u32 the netlink pid
@@ -532,13 +532,13 @@ mod tests {
         ); // nlmsg_flags
         expected.extend_from_slice(&seq.to_ne_bytes()); // nlmsg_seq
         expected.extend_from_slice(&getpid().to_ne_bytes()); // nlmsg_pid
-                                                             // struct ifaddrmsg
+        // struct ifaddrmsg
         expected.push(u8::try_from(libc::AF_INET).unwrap()); // ifa_family
         expected.push(8); // ifa_prefixlen
         expected.push(u8::try_from(libc::IFA_F_PERMANENT).unwrap()); // ifa_flags
         expected.push(libc::RT_SCOPE_HOST); // ifa_scope
         expected.extend_from_slice(&1u32.to_ne_bytes()); // ifa_index
-                                                         // IFA_LOCAL = 127.0.0.1
+        // IFA_LOCAL = 127.0.0.1
         expected.extend_from_slice(&8u16.to_ne_bytes()); // rta_len
         expected.extend_from_slice(&(libc::IFA_LOCAL).to_ne_bytes()); // rta_type
         expected.extend_from_slice(&[127, 0, 0, 1]);

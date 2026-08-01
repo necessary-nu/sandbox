@@ -190,12 +190,10 @@ fn join_and_readlink(ns_args: &[(&str, OwnedFd)], extra_args: &[&str], kind: &st
         args.push((*e).into());
     }
     let mut dups: Vec<(RawFd, RawFd)> = Vec::new();
-    let mut target = 11;
-    for (flag, fd) in ns_args {
+    for (target, (flag, fd)) in (11..).zip(ns_args) {
         args.push((*flag).into());
         args.push(target.to_string());
         dups.push((fd.as_raw_fd(), target));
-        target += 1;
     }
     args.push("readlink".into());
     args.push(format!("/proc/self/ns/{kind}"));

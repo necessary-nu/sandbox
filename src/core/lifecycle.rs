@@ -11,7 +11,7 @@ use utils::{
     send_pid_on_socket, write_to_fd,
 };
 
-use std::ffi::{c_char, c_int, CStr, CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_int};
 use std::io;
 use std::mem;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
@@ -19,18 +19,19 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use rustix::event::{eventfd, poll, EventfdFlags, PollFd, PollFlags};
+use rustix::event::{EventfdFlags, PollFd, PollFlags, eventfd, poll};
 use rustix::fs::{
-    fcntl_lock, mkdir, open, openat, stat, statat, AtFlags, FlockOperation, Mode, OFlags,
+    AtFlags, FlockOperation, Mode, OFlags, fcntl_lock, mkdir, open, openat, stat, statat,
 };
-use rustix::io::{retry_on_intr, Errno};
+use rustix::io::{Errno, retry_on_intr};
 use rustix::mount::{
-    mount, mount_change, unmount, MountFlags, MountPropagationFlags, UnmountFlags,
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, unmount,
 };
-use rustix::process::{umask, wait, WaitOptions, WaitStatus};
+use rustix::process::{WaitOptions, WaitStatus, umask, wait};
 use rustix::termios::{isatty, ttyname};
-use rustix::thread::{move_into_link_name_space, unshare_unsafe, LinkNameSpaceType, UnshareFlags};
+use rustix::thread::{LinkNameSpaceType, UnshareFlags, move_into_link_name_space, unshare_unsafe};
 
+use super::EXIT_FAILURE;
 use super::args::{c_strtol, parse_args, print_version_and_exit, usage};
 use super::caps::{
     acquire_privs, drop_all_caps, drop_cap_bounding_set, drop_privs, set_ambient_capabilities,
@@ -39,7 +40,6 @@ use super::caps::{
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
 use super::seccomp::seccomp_programs_apply;
 use super::state::State;
-use super::EXIT_FAILURE;
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
 // to the current process when our parent dies.
@@ -126,7 +126,8 @@ unsafe fn close_extra_fds(extra_fds: &[RawFd], fd: RawFd) {
         return;
     }
 
-    libc::close(fd);
+    // SAFETY: closing `fd` is precisely what the caller's contract permits.
+    unsafe { libc::close(fd) };
 }
 
 // The wait(2) status word, as the typed `WaitStatus` the wait helpers return.
@@ -154,10 +155,10 @@ fn dump_info(fd: RawFd, output: &str, exit_on_error: bool) {
     // SAFETY: the caller keeps the descriptor open across the call and the
     // borrow does not escape it.
     let fd = unsafe { BorrowedFd::borrow_raw(fd) };
-    if let Err(e) = write_to_fd(fd, bytes) {
-        if exit_on_error {
-            die_with_error("Write to info_fd", e);
-        }
+    if let Err(e) = write_to_fd(fd, bytes)
+        && exit_on_error
+    {
+        die_with_error("Write to info_fd", e);
     }
 }
 
@@ -172,8 +173,9 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
         return;
     }
 
-    // The caller keeps this descriptor open across the call.
-    let fd = BorrowedFd::borrow_raw(setup_finished_fd);
+    // SAFETY: the caller keeps this descriptor open across the call, and the
+    // borrow does not escape it.
+    let fd = unsafe { BorrowedFd::borrow_raw(setup_finished_fd) };
     let s = match retry_on_intr(|| rustix::io::read(fd, &mut data)) {
         Ok(n) => Some(n),
         // A would-block read reported no byte, as the C's -1 did.
@@ -187,9 +189,11 @@ unsafe fn report_child_exit_status(st: &mut State, exitc: i32, setup_finished_fd
 
     let output = format!("{{ \"exit-code\": {exitc} }}\n");
     dump_info(st.opt_status_fd, &output, false);
-    libc::close(st.opt_status_fd);
+    // SAFETY: the caller owns both descriptors and does not use them after this
+    // call, as the contract above requires.
+    unsafe { libc::close(st.opt_status_fd) };
     st.opt_status_fd = -1;
-    libc::close(setup_finished_fd);
+    unsafe { libc::close(setup_finished_fd) };
 }
 
 // This stays around for as long as the initial process in the app does and when
@@ -206,7 +210,9 @@ unsafe fn monitor_child(
     child_pid: libc::pid_t,
     setup_finished_fd: RawFd,
 ) -> i32 {
-    let mut mask: libc::sigset_t = mem::zeroed();
+    // SAFETY: `sigset_t` is a plain bit set, for which all-zero is the empty
+    // set `sigemptyset` writes below anyway.
+    let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
 
     let mut dont_close: [RawFd; 4] = [-1, -1, -1, -1];
     let mut j: usize = 0;
@@ -231,21 +237,28 @@ unsafe fn monitor_child(
     // numbers over to it first, so that dropping `State` later cannot close
     // them a second time.
     let proc_fd = st.release_owned_fds();
-    let mut cb = |fd: RawFd| close_extra_fds(&dont_close, fd);
+    // SAFETY: every descriptor fdwalk() hands over is one this process is done
+    // with, which is what `close_extra_fds` requires.
+    let mut cb = |fd: RawFd| unsafe { close_extra_fds(&dont_close, fd) };
     // SAFETY: `proc_fd` is the number just released; it is still open (this
     // walk is what closes it) and the borrow does not escape the call.
-    utils::fdwalk(BorrowedFd::borrow_raw(proc_fd), &mut cb);
+    utils::fdwalk(unsafe { BorrowedFd::borrow_raw(proc_fd) }, &mut cb);
 
-    libc::sigemptyset(&raw mut mask);
-    libc::sigaddset(&raw mut mask, libc::SIGCHLD);
+    // SAFETY: `mask` is a live, correctly-typed `sigset_t` for the whole call.
+    unsafe {
+        libc::sigemptyset(&raw mut mask);
+        libc::sigaddset(&raw mut mask, libc::SIGCHLD);
+    }
 
-    let signal_fd = libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+    // SAFETY: `mask` is initialised above and read only for the duration.
+    let signal_fd =
+        unsafe { libc::signalfd(-1, &raw const mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
     if signal_fd == -1 {
         die_with_error("Can't create signalfd", io::Error::last_os_error());
     }
     // SAFETY: signalfd() just handed us this descriptor, and it is created
     // after the mass close above, so nothing else can be closing it by number.
-    let signal_fd = OwnedFd::from_raw_fd(signal_fd);
+    let signal_fd = unsafe { OwnedFd::from_raw_fd(signal_fd) };
 
     // The C built a two-element pollfd array and passed a length of 1 or 2;
     // here the descriptors are the elements of the slice that is polled. The
@@ -254,7 +267,9 @@ unsafe fn monitor_child(
     let event_fd_borrowed = if event_fd == -1 {
         None
     } else {
-        Some(BorrowedFd::borrow_raw(event_fd))
+        // SAFETY: the caller owns `event_fd` and it is exempt from the mass
+        // close above, so it stays open for the rest of this function.
+        Some(unsafe { BorrowedFd::borrow_raw(event_fd) })
     };
     let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(2);
     fds.push(PollFd::from_borrowed_fd(signal_fd.as_fd(), PollFlags::IN));
@@ -269,10 +284,10 @@ unsafe fn monitor_child(
         // ppoll(2) with a NULL timeout and a NULL sigmask, which is what the
         // kernel makes of poll(fds, n, -1) anyway; no signal is unblocked for
         // the duration, so the wait is the same one.
-        if let Err(e) = poll(&mut fds, None) {
-            if e != Errno::INTR {
-                die_with_error("poll", e);
-            }
+        if let Err(e) = poll(&mut fds, None)
+            && e != Errno::INTR
+        {
+            die_with_error("poll", e);
         }
 
         // Always read from the eventfd first, if pid 2 died then pid 1 often
@@ -288,7 +303,9 @@ unsafe fn monitor_child(
                     // in an int, which for that range is the same value.
                     let val = i32::try_from(u64::from_ne_bytes(val)).unwrap_or(i32::MAX);
                     let exitc = val - 1;
-                    report_child_exit_status(st, exitc, setup_finished_fd);
+                    // SAFETY: this is the last use of those descriptors — the
+                    // function returns straight after.
+                    unsafe { report_child_exit_status(st, exitc, setup_finished_fd) };
                     return exitc;
                 }
                 Ok(_) | Err(Errno::INTR | Errno::AGAIN) => {}
@@ -308,16 +325,14 @@ unsafe fn monitor_child(
 
         // We may actually get several sigchld compressed into one SIGCHLD, so
         // we have to handle all of them.
-        loop {
-            // `wait` is waitpid(-1, ...); as in the C, both a 0 return (nothing
-            // to reap, i.e. `Ok(None)`) and an error end the inner loop.
-            let Ok(Some((died_pid, died_status))) = wait(WaitOptions::NOHANG) else {
-                break;
-            };
+        // `wait` is waitpid(-1, ...); as in the C, both a 0 return (nothing to
+        // reap, i.e. `Ok(None)`) and an error end the inner loop.
+        while let Ok(Some((died_pid, died_status))) = wait(WaitOptions::NOHANG) {
             // We may be getting sigchild from other children too. Ignore them.
             if died_pid.as_raw_nonzero().get() == child_pid {
                 let exitc = propagate_exit_status(died_status);
-                report_child_exit_status(st, exitc, setup_finished_fd);
+                // SAFETY: as above — the function returns straight after.
+                unsafe { report_child_exit_status(st, exitc, setup_finished_fd) };
                 return exitc;
             }
         }
@@ -376,7 +391,9 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
     // Optionally bind our lifecycle to that of the caller
     handle_die_with_parent(st);
 
-    seccomp_programs_apply(st);
+    // SAFETY: `st` owns the BPF buffers, and this is the point in the setup
+    // sequence past which none of our own syscalls may be denied.
+    unsafe { seccomp_programs_apply(st) };
 
     loop {
         // `wait` is waitpid(-1, ...) with no options; the EINTR the C loop
@@ -390,7 +407,9 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
                         // propagate_exit_status() only ever yields a
                         // non-negative status, so this is the same number.
                         let val: u64 = u64::from(initial_exit_status.cast_unsigned()) + 1;
-                        let fd = BorrowedFd::borrow_raw(event_fd);
+                        // SAFETY: this function owns `event_fd`; the borrow
+                        // does not escape the write.
+                        let fd = unsafe { BorrowedFd::borrow_raw(event_fd) };
                         let _res = retry_on_intr(|| rustix::io::write(fd, &val.to_ne_bytes()));
                         // Ignore res, if e.g. the parent died and closed event_fd we
                         // don't want to error out here.
@@ -535,10 +554,10 @@ fn acquire_privs_and_identity(st: &mut State, argv: &[OsString]) -> SetupResult<
     // is where glibc looks first; only glibc's fallback scan of /dev (for a
     // host with no /proc) is not reproduced.
     let stdout = rustix::stdio::stdout();
-    if isatty(stdout) {
-        if let Ok(tty) = ttyname(stdout, Vec::new()) {
-            st.host_tty_dev = Some(cstr_to_path(&tty).to_owned());
-        }
+    if isatty(stdout)
+        && let Ok(tty) = ttyname(stdout, Vec::new())
+    {
+        st.host_tty_dev = Some(cstr_to_path(&tty).to_owned());
     }
 
     Ok(())
@@ -595,10 +614,10 @@ fn probe_unshare_user_try(st: &mut State) {
                 rustix::fs::CWD,
                 Path::new("/sys/module/user_namespace/parameters/enable"),
             );
-            if let Ok(enable) = enable {
-                if enable.first() == Some(&b'N') {
-                    disabled = true;
-                }
+            if let Ok(enable) = enable
+                && enable.first() == Some(&b'N')
+            {
+                disabled = true;
             }
         }
 
@@ -610,10 +629,7 @@ fn probe_unshare_user_try(st: &mut State) {
             );
             if let Ok(max_user_ns) = max_user_ns {
                 // C compares the NUL-terminated string to "0\n".
-                if CStr::from_bytes_until_nul(&max_user_ns)
-                    .map(|c| c == c"0\n")
-                    .unwrap_or(false)
-                {
+                if CStr::from_bytes_until_nul(&max_user_ns).is_ok_and(|c| c == c"0\n") {
                     disabled = true;
                 }
             }
@@ -780,7 +796,9 @@ fn join_userns_before_clone(st: &State) -> SetupResult<()> {
         let userns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_userns_fd) };
         if let Err(e) = move_into_link_name_space(userns_fd, Some(LinkNameSpaceType::User)) {
             if e == Errno::INVAL {
-                return Err(Error::new("Joining the specified user namespace failed, it might not be a descendant of the current user namespace."));
+                return Err(Error::new(
+                    "Joining the specified user namespace failed, it might not be a descendant of the current user namespace.",
+                ));
             }
             return Err(Error::with_source(
                 "Joining specified user namespace failed",
@@ -826,14 +844,20 @@ fn clone_sandbox_process(st: &State, clone_flags: c_int) -> SetupResult<libc::pi
         let err = io::Error::last_os_error();
         if st.opt_unshare_user {
             if err.raw_os_error() == Some(libc::EINVAL) {
-                return Err(Error::new("Creating new namespace failed, likely because the kernel does not support user namespaces."));
+                return Err(Error::new(
+                    "Creating new namespace failed, likely because the kernel does not support user namespaces.",
+                ));
             } else if err.raw_os_error() == Some(libc::EPERM) {
-                return Err(Error::new("No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'."));
+                return Err(Error::new(
+                    "No permissions to create a new namespace, likely because the kernel does not allow non-privileged user namespaces. On e.g. debian this can be enabled with 'sysctl kernel.unprivileged_userns_clone=1'.",
+                ));
             }
         }
 
         if err.raw_os_error() == Some(libc::ENOSPC) {
-            return Err(Error::new("Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)"));
+            return Err(Error::new(
+                "Creating new namespace failed: nesting depth or /proc/sys/user/max_*_namespaces exceeded (ENOSPC)",
+            ));
         }
 
         return Err(Error::with_source("Creating new namespace failed", err));
@@ -1271,10 +1295,10 @@ fn restore_umask_and_enter_cwd(
     // PWD is an environment variable, so it goes to setenv() as C bytes.
     utils::xsetenv(OsStr::new("PWD"), new_cwd.as_os_str(), true);
 
-    if st.opt_new_session {
-        if let Err(e) = rustix::process::setsid() {
-            die_with_error("setsid", e);
-        }
+    if st.opt_new_session
+        && let Err(e) = rustix::process::setsid()
+    {
+        die_with_error("setsid", e);
     }
 
     if let Err(e) = utils::label_exec(opt_exec_label_opt(st)) {

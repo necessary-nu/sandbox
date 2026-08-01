@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::utils;
 use utils::{load_file_data, warn};
 
-use std::ffi::{c_ulong, OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_ulong};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use super::state::SetupOpType::{
     MountDev, MountMqueue, MountProc, MountTmpfs, OverlayMount, OverlaySrc, RemountRoNoRecursive,
     RoBindMount, RoOverlayMount, SetHostname, TmpOverlayMount,
 };
-use super::state::{lock_file_new, setup_op_new, SetupOpFlags, State};
+use super::state::{SetupOpFlags, State, lock_file_new, setup_op_new};
 use super::{EXIT_SUCCESS, MAX_TMPFS_BYTES, PACKAGE_STRING};
 
 // ---------------------------------------------------------------------------
@@ -221,11 +221,7 @@ pub(super) fn c_strtol(bytes: &[u8], base: u32) -> (i64, usize) {
     // reinterpretation is i64::MIN and negates to itself, and i64::MAX
     // otherwise, so neither reinterpretation loses anything.
     let v = if overflow || acc > limit {
-        if negative {
-            i64::MIN
-        } else {
-            i64::MAX
-        }
+        if negative { i64::MIN } else { i64::MAX }
     } else if negative {
         acc.cast_signed().wrapping_neg()
     } else {
@@ -1408,13 +1404,13 @@ fn parse_overlay_options(val: &OsStr) -> Result<OverlaySpec> {
                 return Err(Error::new(
                     "--overlay: tmpdir=DIR is not implemented yet; use tmpdir= for a throwaway \
                      overlay, or upperdir= with workdir=",
-                ))
+                ));
             }
             other => {
                 return Err(Error::new(format!(
                     "--overlay: unknown option {:?}; valid options are lowerdir=, upperdir=, workdir=, tmpdir=",
                     String::from_utf8_lossy(other)
-                )))
+                )));
             }
         }
     }
@@ -1432,12 +1428,12 @@ fn parse_overlay_options(val: &OsStr) -> Result<OverlaySpec> {
         (true, false) => {
             return Err(Error::new(
                 "--overlay: upperdir= needs workdir=, an empty directory on the same filesystem",
-            ))
+            ));
         }
         (false, true) => {
             return Err(Error::new(
                 "--overlay: workdir= is only used with upperdir=",
-            ))
+            ));
         }
         _ => {}
     }
@@ -1763,10 +1759,10 @@ fn apply_matches(st: &mut State, m: &clap::ArgMatches) -> Result<Vec<OsString>> 
 fn clap_error_to_error(e: &clap::Error) -> Error {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 
-    if e.kind() == ErrorKind::UnknownArgument {
-        if let Some(ContextValue::String(s)) = e.get(ContextKind::InvalidArg) {
-            return Error::new(format!("Unknown option {s}"));
-        }
+    if e.kind() == ErrorKind::UnknownArgument
+        && let Some(ContextValue::String(s)) = e.get(ContextKind::InvalidArg)
+    {
+        return Error::new(format!("Unknown option {s}"));
     }
 
     Error::new(e.to_string())

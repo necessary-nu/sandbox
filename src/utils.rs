@@ -24,7 +24,7 @@
 // on libc, as std has no equivalent (see `xclearenv`).
 
 use std::env;
-use std::ffi::{c_int, c_void, CString, OsStr};
+use std::ffi::{CString, OsStr, c_int, c_void};
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -35,9 +35,8 @@ use std::process;
 use rustix::fs::{Dir, Mode, OFlags};
 use rustix::io::retry_on_intr;
 use rustix::net::{
-    recvmsg, sendmsg, socketpair, AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage,
-    RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketFlags, SocketType,
-    UCred,
+    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, UCred, recvmsg, sendmsg, socketpair,
 };
 
 /// An OS error rendered the way C's `strerror` rendered it: the bare message,
@@ -49,10 +48,11 @@ pub fn error_message(err: &io::Error) -> String {
     let text = err.to_string();
     // Only an OS error carries the suffix, and it is always the tail of the
     // rendering; anything else (an `ErrorKind`-only error) is left alone.
-    if err.raw_os_error().is_some() && text.ends_with(')') {
-        if let Some(cut) = text.rfind(" (os error ") {
-            return text[..cut].to_owned();
-        }
+    if err.raw_os_error().is_some()
+        && text.ends_with(')')
+        && let Some(cut) = text.rfind(" (os error ")
+    {
+        return text[..cut].to_owned();
     }
     text
 }
@@ -188,7 +188,10 @@ pub fn xsetenv(name: &OsStr, value: &OsStr, overwrite: bool) {
         return;
     }
 
-    env::set_var(name, value);
+    // SAFETY: the sandbox is single-threaded throughout — it has to be, as
+    // unshare(CLONE_NEWUSER) fails in a multi-threaded process — so no other
+    // thread can be reading the environment concurrently.
+    unsafe { env::set_var(name, value) };
 }
 
 /// Remove an environment variable, exiting on failure.
@@ -199,7 +202,9 @@ pub fn xunsetenv(name: &OsStr) {
         die("unsetenv failed");
     }
 
-    env::remove_var(name);
+    // SAFETY: as in `xsetenv` — single-threaded, so nothing else is touching
+    // the environment.
+    unsafe { env::remove_var(name) };
 }
 
 /// # Panics
@@ -367,12 +372,11 @@ pub fn ensure_file(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     // We check this ahead of time, otherwise the create file will fail in the
     // read-only case with EROFS instead of EEXIST. Any non-directory is an
     // acceptable mount point; a dangling symlink shows up as S_ISLNK.
-    if let Ok(buf) = rustix::fs::stat(path) {
-        if (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
-            && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
-        {
-            return Ok(());
-        }
+    if let Ok(buf) = rustix::fs::stat(path)
+        && (buf.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        && (buf.st_mode & libc::S_IFMT) != libc::S_IFLNK
+    {
+        return Ok(());
     }
 
     match create_file(path, mode, None) {
@@ -690,13 +694,16 @@ pub fn readlink_malloc(pathname: &Path) -> io::Result<PathBuf> {
 pub unsafe fn raw_clone(flags: libc::c_ulong, child_stack: *mut c_void) -> libc::pid_t {
     // On s390 and cris the order of the first and second arguments of the raw
     // clone() system call is reversed.
+    // SAFETY: the caller upholds the contract documented above; the syscall
+    // itself only reads `child_stack` as an address the kernel hands to the
+    // child, and validates `flags`.
     #[cfg(target_arch = "s390x")]
     {
-        libc::syscall(libc::SYS_clone, child_stack, flags) as libc::pid_t
+        unsafe { libc::syscall(libc::SYS_clone, child_stack, flags) as libc::pid_t }
     }
     #[cfg(not(target_arch = "s390x"))]
     {
-        libc::syscall(libc::SYS_clone, flags, child_stack) as libc::pid_t
+        unsafe { libc::syscall(libc::SYS_clone, flags, child_stack) as libc::pid_t }
     }
 }
 
@@ -721,7 +728,10 @@ pub unsafe fn pivot_root(new_root: &Path, put_old: &Path) -> c_int {
     // The raw syscall needs NUL-terminated bytes; both locals outlive the call.
     let new_root = path_to_cstring(new_root);
     let put_old = path_to_cstring(put_old);
-    libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) as c_int
+    // SAFETY: both pointers are NUL-terminated and outlive the call; the effect
+    // on the caller's mount namespace is the caller's contract, documented
+    // above.
+    unsafe { libc::syscall(libc::SYS_pivot_root, new_root.as_ptr(), put_old.as_ptr()) as c_int }
 }
 
 /// Mount options with the file label applied, if one was requested.

@@ -77,20 +77,8 @@ pub fn has_path_prefix(str: &Path, prefix: &Path) -> bool {
     let prefix = path_bytes(prefix);
     let mut s = 0;
     let mut p = 0;
-    let sb = |i: usize| -> u8 {
-        if i < str.len() {
-            str[i]
-        } else {
-            0
-        }
-    };
-    let pb = |i: usize| -> u8 {
-        if i < prefix.len() {
-            prefix[i]
-        } else {
-            0
-        }
-    };
+    let sb = |i: usize| -> u8 { if i < str.len() { str[i] } else { 0 } };
+    let pb = |i: usize| -> u8 { if i < prefix.len() { prefix[i] } else { 0 } };
     loop {
         // Skip consecutive slashes to reach next path element.
         while sb(s) == b'/' {
@@ -132,20 +120,8 @@ pub fn path_equal(path1: &Path, path2: &Path) -> bool {
     let path2 = path_bytes(path2);
     let mut a = 0;
     let mut b = 0;
-    let ab = |i: usize| -> u8 {
-        if i < path1.len() {
-            path1[i]
-        } else {
-            0
-        }
-    };
-    let bb = |i: usize| -> u8 {
-        if i < path2.len() {
-            path2[i]
-        } else {
-            0
-        }
-    };
+    let ab = |i: usize| -> u8 { if i < path1.len() { path1[i] } else { 0 } };
+    let bb = |i: usize| -> u8 { if i < path2.len() { path2[i] } else { 0 } };
     loop {
         // Skip consecutive slashes to reach next path element.
         while ab(a) == b'/' {

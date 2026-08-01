@@ -74,12 +74,16 @@ pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
 /// sequence where no further syscalls of ours may be denied.
 pub(super) unsafe fn seccomp_programs_apply(st: &State) {
     for program in &st.seccomp_programs {
-        if libc::prctl(
-            libc::PR_SET_SECCOMP,
-            c_ulong::from(libc::SECCOMP_MODE_FILTER),
-            &raw const program.program,
-        ) != 0
-        {
+        // SAFETY: `st` still owns the BPF buffer `program.program.filter`
+        // points at, as the caller's contract requires.
+        let rc = unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                &raw const program.program,
+            )
+        };
+        if rc != 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINVAL) {
                 die("Unable to set up system call filtering as requested: \

@@ -1,9 +1,9 @@
 [package]
 name = "sandbox"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "LGPL-2.0-or-later"
-description = "Unprivileged sandboxing tool"
+description = "Unprivileged Linux sandboxing tool"
 
 [[bin]]
 name = "sandbox"

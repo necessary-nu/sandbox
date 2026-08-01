@@ -6,13 +6,13 @@
 use crate::utils;
 use utils::{die, die_with_error, write_file_at};
 
-use std::ffi::{c_int, c_ulong, OsStr};
+use std::ffi::{OsStr, c_int, c_ulong};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{openat, Mode, OFlags};
+use rustix::fs::{Mode, OFlags, openat};
 
 use super::state::State;
 
@@ -55,7 +55,7 @@ struct CapUserData {
     inheritable: u32,
 }
 
-extern "C" {
+unsafe extern "C" {
     fn capget(hdr: *mut CapUserHeader, data: *mut CapUserData) -> c_int;
     fn capset(hdr: *const CapUserHeader, data: *const CapUserData) -> c_int;
 }
@@ -372,13 +372,13 @@ pub(super) fn write_uid_gid_map(
     )
     .unwrap_or_else(|e| die_with_error("setting up uid map", e));
 
-    if deny_groups {
-        if let Err(e) = write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(b"deny\n")) {
-            // If /proc/[pid]/setgroups does not exist, assume we are running a linux
-            // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
-            if e.raw_os_error() != Some(libc::ENOENT) {
-                die_with_error("error writing to setgroups", e);
-            }
+    if deny_groups
+        && let Err(e) = write_file_at(dir_fd.as_fd(), Path::new("setgroups"), Some(b"deny\n"))
+    {
+        // If /proc/[pid]/setgroups does not exist, assume we are running a linux
+        // kernel < 3.19, i.e. we live with CVE-2014-8989 in older kernels.
+        if e.raw_os_error() != Some(libc::ENOENT) {
+            die_with_error("error writing to setgroups", e);
         }
     }
 

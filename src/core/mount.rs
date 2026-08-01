@@ -3,30 +3,30 @@
 // builds the sandbox filesystem.
 
 use crate::{bind_mount, utils};
-use bind_mount::{bind_mount, die_with_bind_result, BindOptions};
+use bind_mount::{BindOptions, bind_mount, die_with_bind_result};
 use utils::{
     copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
     ensure_dir, ensure_file, get_file_mode, get_newroot_path, get_oldroot_path, mkdir_with_parents,
     path_append, path_bytes, path_child, readlink_malloc,
 };
 
-use std::ffi::{c_char, CStr, CString, OsStr};
+use std::ffi::{CStr, CString, OsStr, c_char};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    access, chmod, fchmod, fstat, lstat, mkdir, symlink, unlink, Access, Mode, OFlags,
+    Access, Mode, OFlags, access, chmod, fchmod, fstat, lstat, mkdir, symlink, unlink,
 };
-use rustix::mount::{mount, MountFlags};
+use rustix::mount::{MountFlags, mount};
 
+use super::MAX_TMPFS_BYTES;
 use super::state::SetupOpType::{
     BindMount, Chmod, DevBindMount, MakeBindFile, MakeDir, MakeFile, MakeRoBindFile, MakeSymlink,
     MountDev, MountMqueue, MountProc, MountTmpfs, OverlayMount, OverlaySrc, RemountRoNoRecursive,
     RoBindMount, RoOverlayMount, SetHostname, TmpOverlayMount,
 };
 use super::state::{SetupOpFlags, SetupOpType, State};
-use super::MAX_TMPFS_BYTES;
 
 fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path) {
     let mut failing_path: Option<PathBuf> = None;
@@ -561,10 +561,13 @@ fn setup_op_make_symlink(op_source: &Path, op_dest: &Path, dest: &Path) {
                             op_dest.display()
                         ));
                     } else {
-                        die_with_error(&format!(
-                            "Can't make symlink at {}: destination exists, and cannot read symlink target",
-                            op_dest.display()
-                        ), e);
+                        die_with_error(
+                            &format!(
+                                "Can't make symlink at {}: destination exists, and cannot read symlink target",
+                                op_dest.display()
+                            ),
+                            e,
+                        );
                     }
                 }
                 Ok(existing) => existing,
@@ -666,22 +669,22 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
         let mut dest: Option<PathBuf> = None;
         let mut source_mode: u32 = 0;
 
-        if let Some(op_source) = op_source.as_deref() {
-            if st.ops[i].kind != MakeSymlink {
-                let s = get_oldroot_path(op_source);
-                let Some(mode) = resolve_op_source_mode(st, i, &s, op_source) else {
-                    i += 1;
-                    continue; // Ignore and move on
-                };
-                source_mode = mode;
-                source = Some(s);
-            }
+        if let Some(op_source) = op_source.as_deref()
+            && st.ops[i].kind != MakeSymlink
+        {
+            let s = get_oldroot_path(op_source);
+            let Some(mode) = resolve_op_source_mode(st, i, &s, op_source) else {
+                i += 1;
+                continue; // Ignore and move on
+            };
+            source_mode = mode;
+            source = Some(s);
         }
 
-        if let Some(op_dest) = op_dest.as_deref() {
-            if !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST) {
-                dest = Some(create_dest_parents(st, i, op_dest));
-            }
+        if let Some(op_dest) = op_dest.as_deref()
+            && !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST)
+        {
+            dest = Some(create_dest_parents(st, i, op_dest));
         }
 
         match st.ops[i].kind {

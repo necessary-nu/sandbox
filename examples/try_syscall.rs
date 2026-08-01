@@ -6,7 +6,7 @@
 //! is whether the filter rejected the call before it got that far. Used only by
 //! the seccomp regression tests.
 
-use std::ffi::{c_char, c_int, CStr};
+use std::ffi::{CStr, c_char, c_int};
 use std::process;
 
 /// The size of clone3's parameter (as of 2021).
