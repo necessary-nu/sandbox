@@ -419,6 +419,27 @@ Set the permissions of PATH, which must already exist, to the octal MODE.
 
 ### Lockdown options
 
+**`--seccomp-profile NAME`**
+
+Install a seccomp filter the sandbox builds for itself, selected by name. The
+only profile at present is `default`, which denies the syscalls that are known
+routes out of a namespace sandbox (`ptrace`, `process_vm_readv`/`_writev`,
+`perf_event_open`, `bpf`, `keyctl`, `add_key`, `request_key`,
+`open_by_handle_at`, the kernel module operations, `kexec_load`, and
+`kexec_file_load`), reports `io_uring` and `userfaultfd` as absent, and refuses
+the `TIOCSTI` and `TIOCLINUX` ioctls that would otherwise let the sandboxed
+process type into the terminal it shares with the invoking shell.
+
+`io_uring` is denied because its operations are submitted through a ring rather
+than issued as syscalls, so no seccomp filter sees them; a ring left reachable
+makes every other denial advisory.
+
+A profile does not replace a program given with `--seccomp`, and a program does
+not suppress a profile: every filter is installed, and the kernel takes the most
+restrictive result of all of them. An unknown profile name is an error.
+
+This option can be used multiple times.
+
 **`--seccomp FD`**
 
 Load and use seccomp rules from FD. The rules need to be in the form of a

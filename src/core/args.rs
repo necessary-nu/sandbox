@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process;
 
 use super::caps::{cap_from_name, cap_name_is_all, cap_to_mask_0, cap_to_mask_1};
-use super::seccomp::seccomp_program_new;
+use super::seccomp::{seccomp_program_add, seccomp_program_new};
 use super::state::SetupOpType::{
     BindMount, Chmod, DevBindMount, MakeBindFile, MakeDir, MakeFile, MakeRoBindFile, MakeSymlink,
     MountDev, MountMqueue, MountProc, MountTmpfs, OverlayMount, OverlaySrc, RemountRoNoRecursive,
@@ -21,6 +21,7 @@ use super::state::SetupOpType::{
 };
 use super::state::{SetupOpFlags, State, lock_file_new, setup_op_new};
 use super::{EXIT_SUCCESS, MAX_TMPFS_BYTES, PACKAGE_STRING};
+use crate::seccomp_profile::Profile;
 
 // ---------------------------------------------------------------------------
 // usage
@@ -91,6 +92,7 @@ const USAGE_BODY: &[&str] = &[
     "                                 include ro and perms=OCTAL",
     "    --symlink TARGET:LINK        Create a symlink at LINK pointing at TARGET",
     "    --seccomp FD                 Load and use seccomp rules from FD (repeatable)",
+    "    --seccomp-profile NAME       Install a built-in seccomp profile (repeatable)",
     "    --block-fd FD                Block on FD until some data to read is available",
     "    --userns-block-fd FD         Block on FD until the user namespace is ready",
     "    --status-fd FD               Write container status to FD as JSON Lines: one document",
@@ -550,6 +552,12 @@ const OPTS: &[OptSpec] = &[
         name: "seccomp",
         arity: 1,
         short_err: "--seccomp takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "seccomp-profile",
+        arity: 1,
+        short_err: "--seccomp-profile takes an argument",
         modifiers: &[],
     },
     OptSpec {
@@ -1521,6 +1529,26 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             // closes it.
             let the_fd = take_fd_arg(parse_fd_arg(&vals[0])?)?;
             seccomp_program_new(st, the_fd);
+        }
+        "seccomp-profile" => {
+            // A profile is assembled here and joins the list `--seccomp`
+            // programs go into, so both are installed and the kernel takes the
+            // most restrictive answer. Selecting a profile never replaces a
+            // caller's program, and a caller's program never suppresses a
+            // profile.
+            //
+            // [spec:sandbox:req:seccomp.composition]
+            // [spec:sandbox:syn:seccomp.profile-spec]
+            let name = vals[0].to_str().unwrap_or_default();
+            let profile = Profile::from_name(name).ok_or_else(|| {
+                let known: Vec<&str> = Profile::names().collect();
+                Error::new(format!(
+                    "Unknown seccomp profile {name:?}; known profiles are {}",
+                    known.join(", "),
+                ))
+            })?;
+            let filters = profile.build()?;
+            seccomp_program_add(st, filters);
         }
         "userns" => {
             // :after-setup names the namespace to switch into once setup has

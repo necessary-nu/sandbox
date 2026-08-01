@@ -50,6 +50,17 @@ pub(super) fn seccomp_program_new(st: &mut State, fd: OwnedFd) {
         })
         .collect();
 
+    seccomp_program_add(st, filters);
+}
+
+// Take on an assembled program, wherever it came from. A profile the sandbox
+// built for itself is installed by exactly this route, so a profile and a
+// caller's `--seccomp` program end up as two entries of one list and the kernel
+// applies both.
+//
+// The `sock_fprog` points into the `SeccompProgram`'s own buffer, so it is
+// filled in after the push, once the vector will not move again.
+pub(super) fn seccomp_program_add(st: &mut State, filters: Vec<libc::sock_filter>) {
     st.seccomp_programs.push(SeccompProgram {
         program: libc::sock_fprog {
             len: 0,

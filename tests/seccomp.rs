@@ -357,6 +357,104 @@ fn a_generated_filter_is_enforced_by_the_kernel() {
     );
 }
 
+/// Run `try_syscall <syscall>` under a sandbox carrying `extra` options.
+fn run_with_args(extra: &[&str], syscall: &str) -> i32 {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sandbox"));
+    cmd.args(["--bind", "/:/:ro"]);
+    cmd.args(extra);
+    cmd.arg(example_bin("try_syscall")).arg(syscall);
+    cmd.stdin(std::process::Stdio::null());
+    let status = cmd.status().expect("spawn sandbox");
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
+}
+
+// The default profile denies terminal injection, including the shape
+// CVE-2019-10063 took: an ioctl request whose high word is set still reaches
+// the kernel's dispatch as TIOCSTI, because the kernel declares the request
+// `unsigned int` and reads only the low word. A filter comparing the full
+// 64-bit value would let this through.
+//
+// [spec:sandbox:req:seccomp.tty-injection/test]
+#[test]
+fn the_default_profile_denies_terminal_injection() {
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+
+    // Without a profile the call reaches the kernel and fails on the bad fd.
+    assert_eq!(run_with_args(&[], "ioctl TIOCSTI"), EBADF);
+
+    assert_eq!(
+        run_with_args(&["--seccomp-profile", "default"], "ioctl TIOCSTI"),
+        libc::EPERM,
+        "TIOCSTI must be refused by the default profile",
+    );
+    assert_eq!(
+        run_with_args(
+            &["--seccomp-profile", "default"],
+            "ioctl TIOCSTI CVE-2019-10063",
+        ),
+        libc::EPERM,
+        "a high word must not smuggle TIOCSTI past the filter",
+    );
+}
+
+// A profile and a caller's own program are both installed; neither replaces the
+// other. The kernel evaluates every filter and takes the most restrictive
+// result, so the syscalls denied by each are denied together.
+//
+// [spec:sandbox:req:seccomp.composition/test]
+#[test]
+fn a_profile_and_a_supplied_program_are_both_installed() {
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+
+    // A pipe is read to EOF by the sandbox that consumes it, so each run needs
+    // its own; a reused one hands the next invocation an empty program.
+    let with_both = |syscall: &str| -> i32 {
+        let pipe = SeccompPipe::new(&program_bytes(&build_denylist(&[SYS_CHMOD])));
+        let fd = pipe.read_fd.to_string();
+        let code = run_with_args(&["--seccomp-profile", "default", "--seccomp", &fd], syscall);
+        drop(pipe);
+        code
+    };
+
+    // The caller's program is still in force.
+    assert_eq!(
+        with_both("chmod"),
+        ECONNREFUSED_I,
+        "the supplied program must not be suppressed by the profile",
+    );
+    // And so is the profile.
+    assert_eq!(
+        with_both("ioctl TIOCSTI"),
+        libc::EPERM,
+        "the profile must not be replaced by the supplied program",
+    );
+    // Something neither denies still runs.
+    assert_eq!(with_both("listen"), EBADF);
+}
+
+// A name that is not a profile is rejected while the command line is being
+// read, naming what does exist, rather than being ignored.
+//
+// [spec:sandbox:syn:seccomp.profile-spec/test]
+#[test]
+fn an_unknown_profile_name_is_refused() {
+    let out = Command::new(env!("CARGO_BIN_EXE_sandbox"))
+        .args(["--bind", "/:/:ro", "--seccomp-profile", "nonesuch", "true"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("nonesuch"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("default"),
+        "the error must name the profiles that exist: {stderr}",
+    );
+}
+
 // Argument-validation cases from the Python test's test_seccomp_invalid: these
 // exercise the arg parser, not seccomp application, so they are not annotated.
 #[test]

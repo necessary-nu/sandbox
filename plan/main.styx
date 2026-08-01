@@ -146,6 +146,14 @@ children (
                             main ([spec:sandbox:req:seccomp.composition] [spec:sandbox:syn:seccomp.profile-spec])
                         }
                         deps (seccomp-profile.default hardening.degradation)
+                        log (
+                            {
+                                at 2026-08-01T20:37:56.418449486Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
                 )
             }
