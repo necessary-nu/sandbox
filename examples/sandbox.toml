@@ -1,0 +1,327 @@
+# Every key a sandbox document has, in one file.
+#
+# This is a reference, not a template: it turns on things you would rarely want
+# together, and a few keys are commented out because they need root, a
+# particular LSM, or hardware this file cannot assume. Copy the parts you need.
+#
+#   sandbox --config sandbox.toml -- /bin/sh
+#
+# The document takes effect where `--config` appears, exactly as though its
+# contents had been written at that point on the command line. There is no
+# precedence between a file and the options around it: an option written after
+# the `--config` comes after the document's, and one written before comes
+# before.
+#
+# An unknown key is an error rather than being ignored, since a misspelled key
+# in a file describing a sandbox is a restriction that silently is not there.
+
+# ----------------------------------------------------------------------------
+# Settings. Order-independent, so they live in a table.
+# ----------------------------------------------------------------------------
+
+[sandbox]
+
+# Namespaces to create. Known names: user, ipc, pid, net, uts, cgroup, and
+# `all` for every one of them.
+#
+# `all` here means all of them, required. The command line's `--unshare all`
+# additionally makes `user` and `cgroup` best-effort; a document says that by
+# putting them in `unshare-try` instead. The command line's `^` exclusion
+# (`--unshare all,^net`) has no spelling here -- list what you want.
+unshare = ["user", "ipc", "pid", "uts", "net"]
+
+# Namespaces to create if the kernel allows, and to carry on without if not.
+# Only `user` and `cgroup` have a try form: those two can be unavailable for
+# reasons outside the caller's control, and the rest cannot, so a failure to
+# create them means something is wrong rather than something is old.
+unshare-try = ["cgroup"]
+
+# The uid and gid the sandboxed command runs as. Needs a user namespace.
+uid = 0
+gid = 0
+
+# The hostname inside the sandbox. Needs a UTS namespace.
+hostname = "sandbox"
+
+# Working directory for the command.
+chdir = "/"
+
+# argv[0] as the command will see it, when that should differ from its path.
+argv0 = "sh"
+
+# Run in a new terminal session, detaching from the controlling terminal so the
+# sandboxed command cannot inject input into it with TIOCSTI.
+new-session = true
+
+# Kill the sandbox when the process that started it dies.
+die-with-parent = true
+
+# Run the command as pid 1 rather than forking a monitor. Needs a PID
+# namespace. Without a monitor nothing reaps orphans, so this suits a command
+# that is its own init and little else.
+as-pid-1 = false
+
+# Downgrade setup failures the sandbox would otherwise die on -- including a
+# hardening control the kernel cannot apply -- to warnings. The name is the
+# whole documentation: with this set, what you get is not what this file says.
+not-a-security-boundary = false
+
+# Prevent the sandboxed command from creating further user namespaces.
+disable-userns = false
+
+# Refuse to start unless user namespace creation is already blocked. A check on
+# the environment, not a request: it asserts rather than arranges.
+assert-userns-disabled = false
+
+# Prefix each diagnostic line with a syslog-style <N> severity.
+level-prefix = false
+
+# Capabilities, when the sandbox is started by a privileged user. `ALL` is
+# accepted in place of a name. Both are ignored -- with a warning -- when the
+# caller is unprivileged, since there is nothing to keep or drop.
+# cap-add = ["CAP_NET_BIND_SERVICE"]
+# cap-drop = ["CAP_SYS_ADMIN"]
+
+# Hold a shared lock on each of these for as long as the sandbox runs, so
+# something outside can tell it is alive. The path is resolved inside the
+# sandbox, after the mounts above are in place, and the file is opened
+# read-only rather than created -- so it has to be a path the operations below
+# actually produce.
+# lock-file = ["/etc/hostname"]
+
+# SELinux labels: the security context to exec the command under, and the one
+# to give files the sandbox creates. Only meaningful where SELinux is enabled.
+# exec-label = "system_u:system_r:sandbox_t:s0"
+# file-label = "system_u:object_r:sandbox_file_t:s0"
+
+# Transition into a loaded AppArmor profile on execve. The profile must already
+# be loaded; the sandbox will not load one for you. See apparmor/sandbox in this
+# repository for a profile that grants user namespace creation and nothing else.
+# apparmor-profile = "sandbox"
+
+# Built-in seccomp filters, by name. Repeatable and composable, and they compose
+# with any program passed to `--seccomp FD` as well.
+#
+#   default         deny ptrace, bpf, keyctl, io_uring and TTY injection --
+#                   the routes out of a namespace sandbox
+#   root-emulation  tell a package manager its chown/chmod/mknod worked, so an
+#                   unprivileged build finishes rather than failing on ownership
+#                   it was never going to get
+seccomp-profiles = ["default"]
+
+# ----------------------------------------------------------------------------
+# Resource limits, by the names ulimit and /proc/self/limits use.
+#
+# A count is a number. A size is a number, or a string with a K, M or G suffix
+# (each 1024 of the one before). Any limit may be "unlimited", which is only
+# accepted where the sandbox inherited no limit of its own: a limit is never
+# raised above what was inherited, only lowered.
+# ----------------------------------------------------------------------------
+
+[sandbox.limits]
+nproc = 512        # processes and threads for the real uid (RLIMIT_NPROC)
+nofile = 1024      # open file descriptors (RLIMIT_NOFILE)
+as = "2G"          # total address space (RLIMIT_AS)
+core = 0           # size of a core dump the kernel will write (RLIMIT_CORE)
+fsize = "512M"     # size of a file the sandbox may create (RLIMIT_FSIZE)
+
+# ----------------------------------------------------------------------------
+# Landlock filesystem rules: what the command may do beneath each path.
+#
+# Naming any path at all turns Landlock on, and Landlock denies everything not
+# granted -- so this table is the whole filesystem the command can reach,
+# regardless of what is mounted. Nothing below is inherited from the binds.
+#
+# Rights:
+#   read    open files, list directories
+#   write   create, write, truncate, remove
+#   exec    execute a file
+#   dev     make device nodes, issue device ioctls
+#
+# A path is a key because a ruleset is a set: the order carries nothing, and
+# naming one path twice is a mistake TOML refuses. Granting no rights at all
+# (`[]`) is well formed and is how a path is named without being reachable.
+#
+# Rights the running kernel is too old to enforce are dropped with a warning
+# under `not-a-security-boundary`, and are fatal without it.
+# ----------------------------------------------------------------------------
+
+[sandbox.landlock]
+"/usr" = ["read", "exec"]
+"/bin" = ["read", "exec"]
+"/lib" = ["read", "exec"]
+"/lib64" = ["read", "exec"]
+"/etc" = ["read"]
+"/tmp" = ["read", "write"]
+"/dev" = ["read", "write"]
+"/proc" = ["read"]
+# A directory the operations below create. Leaving it out of this table is the
+# easy mistake: the sandbox would make /work, and Landlock would then refuse
+# every write to it, with nothing in the mounts to explain why.
+"/work" = ["read", "write"]
+
+# ----------------------------------------------------------------------------
+# Landlock TCP rules, by port. A network namespace can remove networking
+# entirely; this is how you keep some of it.
+#
+# Rights: bind, connect. As with paths, naming one port restricts every other.
+# Needs Landlock ABI v4, and is incompatible with unsharing the network
+# namespace for the obvious reason.
+#
+# There is one ruleset, not two: a table here turns Landlock on, and Landlock
+# denies every right it handles, filesystem included. A document with ports and
+# no paths gets `execvp: Permission denied` before the command starts, because
+# nothing granted it the right to execute anything.
+# ----------------------------------------------------------------------------
+
+# [sandbox.landlock-tcp]
+# 443 = ["connect"]
+# 8080 = ["bind"]
+
+# ----------------------------------------------------------------------------
+# Operations: the filesystem and environment, in the order they are applied.
+#
+# One array, each entry tagged with its `kind`, because order between kinds is
+# part of what they mean -- binding over a path and then mounting a tmpfs on it
+# is not the same sandbox as the reverse, and `clearenv` after a `setenv`
+# discards it where before one does not. An array per kind would keep the order
+# within a kind and lose it exactly where it matters.
+# ----------------------------------------------------------------------------
+
+# A bind mount. `opts` may contain:
+#   ro    read-only
+#   dev   allow device nodes beneath it to be opened (implies writable)
+#   try   skip silently if the source does not exist, rather than failing
+[[op]]
+kind = "bind"
+src = "/usr"
+dst = "/usr"
+opts = ["ro"]
+
+[[op]]
+kind = "bind"
+src = "/bin"
+dst = "/bin"
+opts = ["ro", "try"]
+
+[[op]]
+kind = "bind"
+src = "/lib"
+dst = "/lib"
+opts = ["ro", "try"]
+
+[[op]]
+kind = "bind"
+src = "/lib64"
+dst = "/lib64"
+opts = ["ro", "try"]
+
+# Bound writable here so the remount below has something to do.
+[[op]]
+kind = "bind"
+src = "/etc"
+dst = "/etc"
+
+# A fresh procfs, showing only this PID namespace.
+[[op]]
+kind = "proc"
+dst = "/proc"
+
+# A minimal /dev: null, zero, full, random, urandom, tty, and a pts.
+[[op]]
+kind = "dev"
+dst = "/dev"
+
+# A tmpfs. `size` is in bytes; `perms` is a mode, and TOML writes octal with an
+# 0o prefix -- 0o755, not 0755, which is not a TOML number at all.
+[[op]]
+kind = "tmpfs"
+dst = "/tmp"
+size = 67108864
+perms = 0o1777
+
+# A directory, created inside the sandbox.
+[[op]]
+kind = "dir"
+dst = "/work"
+perms = 0o755
+
+# A symbolic link: `target` is what it points at, `dst` is where it is made.
+[[op]]
+kind = "symlink"
+target = "/tmp"
+dst = "/var/tmp"
+
+# Change the mode of a path that already exists.
+[[op]]
+kind = "chmod"
+mode = 0o700
+path = "/work"
+
+# A POSIX message queue filesystem. Needs an IPC namespace to be worth having.
+[[op]]
+kind = "mqueue"
+dst = "/dev/mqueue"
+
+# Remount an existing mount read-only, without recursing into anything mounted
+# under it -- which is what distinguishes this from `opts = ["ro"]` on the bind
+# itself. The path must already be a mount point; a plain directory is an error.
+[[op]]
+kind = "remount-ro"
+dst = "/etc"
+
+# An overlay. Which kind it is follows from the layers given, so there is no
+# redundant `kind` field to disagree with them:
+#
+#   lower only, 2+ layers      read-only    (the kernel's rule, not ours)
+#   lower + upper + workdir    writable     writes land in upper
+#   lower + tmp = true         throwaway    writes go to a tmpfs and are lost
+#
+# `workdir` must be an empty directory on the same filesystem as `upper`.
+# [[op]]
+# kind = "overlay"
+# lower = ["/usr/share/doc", "/usr/share/man"]
+# dst = "/mnt"
+# tmp = true
+
+# The environment, applied in this order with everything above.
+[[op]]
+kind = "clearenv"
+
+[[op]]
+kind = "setenv"
+name = "PATH"
+value = "/usr/bin:/bin"
+
+[[op]]
+kind = "setenv"
+name = "HOME"
+value = "/work"
+
+[[op]]
+kind = "setenv"
+name = "TERM"
+value = "dumb"
+
+[[op]]
+kind = "unsetenv"
+name = "TERM"
+
+# ----------------------------------------------------------------------------
+# What a document may not contain.
+#
+# `kind = "file"` and `kind = "bind-data"` are recognised only so that naming
+# one is refused with this reason rather than as an unknown kind. Both take a
+# file descriptor, and so do --seccomp, --userns, --pidns, --sync-fd,
+# --block-fd, --userns-block-fd and --status-fd. A descriptor number belongs to
+# the process that opened it: written in a file it means whatever that number
+# happens to refer to at the time, which is a different thing on every
+# invocation and nothing at all in a file sent to someone else. They stay on
+# the command line.
+#
+# There is also no key for the command to run, and that exclusion is for a
+# different reason: a document that chose what ran would make handing someone a
+# configuration file the same as handing them a program. Keeping the command on
+# the command line means a file can be read, reviewed and reused without
+# deciding anything about what it will run.
+# ----------------------------------------------------------------------------

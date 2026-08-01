@@ -138,6 +138,9 @@ a file describing a sandbox is a restriction that silently is not there. Paths
 in a document are UTF-8, TOML being UTF-8; the command line still accepts the
 arbitrary bytes Linux allows in a path.
 
+`examples/sandbox.toml` in the source distribution is a commented document
+showing every key.
+
 **`--argv0 VALUE`**
 
 Set `argv[0]` to the value VALUE before running the program.
