@@ -23,6 +23,9 @@
 pub mod bind_mount;
 /// Classic BPF assembly, for building the seccomp filters a profile installs.
 pub mod bpf;
+/// Cgroup v2 placement, which limits what the sandbox may consume in a way
+/// that cannot be evaded from inside it.
+pub mod cgroup;
 // config and error carry their own `//!` documentation. An outer `///` here
 // would be merged with it and then resolved in *this* module's scope, where the
 // types those docs link to are not in scope.

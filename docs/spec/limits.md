@@ -44,13 +44,25 @@ system provides.
 
 ## Cgroups
 
-> [spec:sandbox:req:limits.cgroup-delegation]
-> Before applying any cgroup limit the sandbox MUST determine that it can
-> create a subdirectory in its current cgroup and that the controller it needs
-> is listed in that cgroup's `cgroup.subtree_control`. When it cannot, the
-> requested limit has not been applied, and
+> [spec:sandbox:req:limits.cgroup-delegation+1]
+> Before applying any cgroup limit the sandbox MUST determine that the
+> controller it needs is listed in its own cgroup's `cgroup.controllers`, and
+> that it can create a subdirectory there. When it cannot, the requested limit
+> has not been applied, and
 > `[spec:sandbox:req:hardening.no-silent-degradation]` governs what happens
 > next.
+>
+> `cgroup.controllers` is the availability signal, not `cgroup.subtree_control`.
+> The former lists what this cgroup's parent has delegated *to* it; the latter
+> lists what it has in turn enabled *for its children*, and is routinely empty
+> in the leaf scope a process is started in. Reading the second would report
+> every ordinary systemd user session as undelegated.
+>
+> Where the controller is delegated but not yet enabled for children, the
+> sandbox MUST enable it by writing to `cgroup.subtree_control` rather than
+> treating it as unavailable. That write can fail — cgroup v2 restricts which
+> cgroups may both hold processes and distribute resources — and a failure is
+> the same "not applied" as the controller being absent.
 >
 > Unprivileged cgroup manipulation depends on a delegated subtree. A systemd
 > user session provides one; a container, a cron job, or an init system that

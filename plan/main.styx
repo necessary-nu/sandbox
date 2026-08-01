@@ -160,6 +160,14 @@ children (
                             )
                         }
                         deps (hardening.degradation)
+                        log (
+                            {
+                                at 2026-08-01T20:20:33.766458711Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {
