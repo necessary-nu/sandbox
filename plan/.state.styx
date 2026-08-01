@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T21:56:18.913444483Z
+last_sync_at 2026-08-01T22:18:16.520525368Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -9,6 +9,13 @@ rule_versions (
     {id apparmor.transition, version 0}
     {id apparmor.transition-order, version 0}
     {id apparmor.userns-diagnostic, version 1}
+    {id config-file.diagnostics, version 0}
+    {id config-file.document, version 0}
+    {id config-file.no-descriptors-or-command, version 0}
+    {id config-file.order-preserved, version 0}
+    {id config-file.schema, version 0}
+    {id config-file.single-implementation, version 0}
+    {id config-file.splice, version 0}
     {id hardening.no-silent-degradation, version 0}
     {id landlock.abi-degradation, version 0}
     {id landlock.abi-negotiation, version 0}
@@ -46,7 +53,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id config-file.schema, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T22:14:30.26435849Z}
+    {id config-file.diagnostics, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T22:18:54.528406526Z}
 )
 
 impl_evidence (
@@ -83,6 +90,33 @@ impl_evidence (
     ), rule_versions_seen (
         {id apparmor.transition, version 0}
         {id apparmor.transition-order, version 0}
+    )}
+    {id config-file.config, covered_rules (
+        config-file.order-preserved
+        config-file.single-implementation
+    ), covered_claims (
+        {impl_name main, rule config-file.order-preserved}
+        {impl_name main, rule config-file.single-implementation}
+    ), rule_versions_seen (
+        {id config-file.no-descriptors-or-command, version 0}
+        {id config-file.order-preserved, version 0}
+        {id config-file.schema, version 0}
+        {id config-file.single-implementation, version 0}
+    )}
+    {id config-file.schema, covered_rules (
+        config-file.document
+        config-file.no-descriptors-or-command
+        config-file.schema
+    ), covered_claims (
+        {impl_name main, rule config-file.document}
+        {impl_name main, rule config-file.no-descriptors-or-command}
+        {impl_name main, rule config-file.schema}
+    ), rule_versions_seen (
+        {id config-file.document, version 0}
+        {id config-file.no-descriptors-or-command, version 0}
+        {id config-file.order-preserved, version 0}
+        {id config-file.schema, version 0}
+        {id config-file.single-implementation, version 0}
     )}
     {id hardening.degradation, covered_rules (
         hardening.no-silent-degradation
@@ -219,5 +253,8 @@ impl_evidence (
     ), covered_claims (
         {impl_name main, rule seccomp.composition}
         {impl_name main, rule seccomp.profile-spec}
+    ), rule_versions_seen (
+        {id seccomp.composition, version 1}
+        {id seccomp.profile-spec, version 0}
     )}
 )

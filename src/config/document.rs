@@ -26,8 +26,8 @@ use super::spec::{Bind, BindOpts, Overlay, Tmpfs};
 use crate::error::{Error, Result};
 
 /// A sandbox description read from a file.
-///
-/// [spec:sandbox:def:config-file.document]
+//
+// [spec:sandbox:def:config-file.document]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Document {
@@ -37,6 +37,10 @@ pub struct Document {
     /// The filesystem and environment operations, in the order they apply.
     #[serde(default)]
     op: Vec<Operation>,
+    /// Where the document was read from, carried so that a fault found after
+    /// parsing can still say which file it was in.
+    #[serde(skip)]
+    source: PathBuf,
 }
 
 /// The order-independent settings, from the `[sandbox]` table.
@@ -164,12 +168,36 @@ impl Document {
     /// Returns an error naming the file and the position in it of anything
     /// malformed, unknown, or not allowed in a document.
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Document> {
-        toml::from_str(text).map_err(|e| {
-            // The toml crate's rendering already carries the line, column and a
-            // pointer into the source; prefixing the path is what makes it
-            // findable when several documents are in play.
-            Error::new(format!("{}: {e}", path.display()))
-        })
+        // The toml crate's rendering already carries the line, the column and a
+        // caret into the source; prefixing the path is what makes it findable
+        // when several documents are in play.
+        let mut document: Document =
+            toml::from_str(text).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        path.clone_into(&mut document.source);
+        Ok(document)
+    }
+}
+
+impl Operation {
+    /// The `kind` this operation was written as, for diagnostics.
+    fn kind(&self) -> &'static str {
+        match self {
+            Operation::Bind { .. } => "bind",
+            Operation::RemountRo { .. } => "remount-ro",
+            Operation::Tmpfs { .. } => "tmpfs",
+            Operation::Dir { .. } => "dir",
+            Operation::Symlink { .. } => "symlink",
+            Operation::Proc { .. } => "proc",
+            Operation::Dev { .. } => "dev",
+            Operation::Mqueue { .. } => "mqueue",
+            Operation::Chmod { .. } => "chmod",
+            Operation::Overlay { .. } => "overlay",
+            Operation::Setenv { .. } => "setenv",
+            Operation::Unsetenv { .. } => "unsetenv",
+            Operation::Clearenv => "clearenv",
+            Operation::File {} => "file",
+            Operation::BindData {} => "bind-data",
+        }
     }
 }
 
@@ -190,13 +218,17 @@ impl Document {
     // [spec:sandbox:req:config-file.order-preserved]
     pub fn into_config(self) -> Result<Config> {
         let mut config = Config::new();
+        let source = self.source;
         let settings = self.sandbox;
+        let at = |message: &Error| Error::new(format!("{}: {message}", source.display()));
 
         if !settings.unshare.is_empty() {
-            config = config.unshare(namespaces(&settings.unshare, "unshare")?);
+            config = config.unshare(namespaces(&settings.unshare, "unshare").map_err(|e| at(&e))?);
         }
         if !settings.unshare_try.is_empty() {
-            config = config.unshare_if_possible(namespaces(&settings.unshare_try, "unshare-try")?);
+            config = config.unshare_if_possible(
+                namespaces(&settings.unshare_try, "unshare-try").map_err(|e| at(&e))?,
+            );
         }
         if let Some(uid) = settings.uid {
             config = config.uid(uid);
@@ -250,8 +282,17 @@ impl Document {
             config = config.file_label(label);
         }
 
-        for op in self.op {
-            config = apply(config, op)?;
+        // A fault found here has no line to point at -- the parse succeeded and
+        // the spans went with it -- so the operation's position in the array is
+        // what stands in for one. It is what a reader counts to find it.
+        for (index, op) in self.op.into_iter().enumerate() {
+            let kind = op.kind();
+            config = apply(config, op).map_err(|e| {
+                Error::new(format!(
+                    "{}: operation {index} ({kind}): {e}",
+                    source.display(),
+                ))
+            })?;
         }
 
         Ok(config)
@@ -578,6 +619,68 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("two"), "{e}");
+    }
+
+    /// A fault found after parsing has no line to point at, so the operation's
+    /// position stands in for one -- and the file is still named, because a
+    /// diagnostic that does not say which document is one you cannot act on.
+    //
+    // [spec:sandbox:req:config-file.diagnostics/test]
+    #[test]
+    fn a_semantic_fault_names_the_file_and_which_operation() {
+        let document = Document::parse(
+            r#"
+            [[op]]
+            kind = "bind"
+            src = "/a"
+            dst = "/a"
+
+            [[op]]
+            kind = "overlay"
+            lower = ["/a"]
+            upper = "/b"
+            dst = "/m"
+            "#,
+            Path::new("/etc/sandbox/web.toml"),
+        )
+        .expect("the document parses");
+
+        let e = document.into_config().unwrap_err().to_string();
+        assert!(e.contains("/etc/sandbox/web.toml"), "{e}");
+        assert!(e.contains("operation 1"), "the position is missing: {e}");
+        assert!(e.contains("overlay"), "{e}");
+        assert!(e.contains("workdir"), "the reason is missing: {e}");
+    }
+
+    /// A fault in the settings names the file and the key, there being no
+    /// operation to count to.
+    //
+    // [spec:sandbox:req:config-file.diagnostics/test]
+    #[test]
+    fn a_settings_fault_names_the_file_and_the_key() {
+        let e = Document::parse("[sandbox]\nunshare = [\"nope\"]\n", Path::new("web.toml"))
+            .unwrap()
+            .into_config()
+            .unwrap_err()
+            .to_string();
+
+        assert!(e.contains("web.toml"), "{e}");
+        assert!(e.contains("unshare"), "{e}");
+        assert!(e.contains("nope"), "{e}");
+    }
+
+    /// A parse error carries the line and column the toml crate found, under
+    /// the name of the file it was in.
+    //
+    // [spec:sandbox:req:config-file.diagnostics/test]
+    #[test]
+    fn a_parse_error_carries_a_position() {
+        let e = Document::parse("[sandbox\n", Path::new("web.toml"))
+            .unwrap_err()
+            .to_string();
+
+        assert!(e.contains("web.toml"), "{e}");
+        assert!(e.contains("line 1"), "the position is missing: {e}");
     }
 
     /// An empty document is a sandbox with nothing asked of it, not an error.
