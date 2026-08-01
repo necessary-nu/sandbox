@@ -13,9 +13,11 @@
 // A binary built against 6.12 headers and run on 5.15 must therefore ask what
 // it is talking to and compute its mask from the answer.
 
+use std::ffi::OsStr;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use bitflags::bitflags;
 use rustix::fs::{Mode, OFlags, open};
@@ -250,6 +252,130 @@ pub fn unavailable(enforcement: Enforcement) -> Result<()> {
         "Landlock",
         "the running kernel does not implement it, or the LSM is not enabled",
     )
+}
+
+/// The rights each name on the command line stands for.
+///
+/// Named bundles rather than the sixteen individual bits: a caller writing
+/// `/usr:read:exec` is describing what a program does with a directory, and
+/// enumerating `read_file`, `read_dir` and the rest by hand is a way to get it
+/// subtly wrong rather than a way to get it exactly right.
+const NAMED_RIGHTS: [(&str, FsAccess); 4] = [
+    ("read", FsAccess::READ_FILE.union(FsAccess::READ_DIR)),
+    (
+        "write",
+        FsAccess::WRITE_FILE
+            .union(FsAccess::TRUNCATE)
+            .union(FsAccess::MAKE_REG)
+            .union(FsAccess::MAKE_DIR)
+            .union(FsAccess::MAKE_SYM)
+            .union(FsAccess::MAKE_FIFO)
+            .union(FsAccess::MAKE_SOCK)
+            .union(FsAccess::REMOVE_FILE)
+            .union(FsAccess::REMOVE_DIR),
+    ),
+    ("exec", FsAccess::EXECUTE),
+    (
+        "dev",
+        FsAccess::MAKE_CHAR
+            .union(FsAccess::MAKE_BLOCK)
+            .union(FsAccess::IOCTL_DEV),
+    ),
+];
+
+/// The network rights each name on the command line stands for.
+const NAMED_NET_RIGHTS: [(&str, NetAccess); 2] = [
+    ("bind", NetAccess::BIND_TCP),
+    ("connect", NetAccess::CONNECT_TCP),
+];
+
+/// Parse `PATH:right:right`, as in `/usr:read:exec`.
+///
+/// A path is absolute, because a rule is about the filesystem the sandbox
+/// built rather than about wherever the command happens to start. An empty
+/// right list is well-formed and grants nothing, which is how a path is named
+/// without being made reachable.
+///
+/// # Errors
+///
+/// Returns an error if the path is relative or empty, or if a right is not one
+/// the sandbox knows.
+//
+// [spec:sandbox:syn:landlock.path-spec]
+pub fn parse_path_spec(spec: &OsStr) -> Result<(PathBuf, FsAccess)> {
+    // The path is bytes and the rights are text, so the split happens on bytes
+    // and only the tail is required to be UTF-8. A path Linux accepts and UTF-8
+    // does not is still a path.
+    let bytes = spec.as_bytes();
+    let mut fields = bytes.split(|b| *b == b':');
+    let path = PathBuf::from(OsStr::from_bytes(fields.next().unwrap_or_default()));
+
+    if path.as_os_str().is_empty() {
+        return Err(Error::new("--landlock: the specification has no path"));
+    }
+    if !path.is_absolute() {
+        return Err(Error::new(format!(
+            "--landlock: {} is not an absolute path",
+            path.display(),
+        )));
+    }
+
+    let mut rights = FsAccess::empty();
+    for field in fields.filter(|f| !f.is_empty()) {
+        let name = std::str::from_utf8(field).unwrap_or("");
+        let granted = NAMED_RIGHTS
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, right)| *right)
+            .ok_or_else(|| {
+                let known: Vec<&str> = NAMED_RIGHTS.iter().map(|(n, _)| *n).collect();
+                Error::new(format!(
+                    "--landlock: unknown access right {name:?}; known rights are {}",
+                    known.join(", "),
+                ))
+            })?;
+        rights |= granted;
+    }
+
+    Ok((path, rights))
+}
+
+/// Parse `PORT:right:right`, as in `443:connect`.
+///
+/// # Errors
+///
+/// Returns an error if the port is not a number in range, or if a right is not
+/// one the sandbox knows.
+//
+// [spec:sandbox:syn:landlock.path-spec]
+pub fn parse_port_spec(spec: &OsStr) -> Result<(u16, NetAccess)> {
+    let spec = std::str::from_utf8(spec.as_bytes())
+        .map_err(|_| Error::new("--landlock-tcp takes PORT:right:right"))?;
+    let mut fields = spec.split(':');
+
+    let port: u16 = fields
+        .next()
+        .unwrap_or_default()
+        .parse()
+        .map_err(|_| Error::new("--landlock-tcp: the port is not a number in 0-65535"))?;
+
+    let mut rights = NetAccess::empty();
+    for name in fields.filter(|f| !f.is_empty()) {
+        let granted = NAMED_NET_RIGHTS
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, right)| *right)
+            .ok_or_else(|| {
+                let known: Vec<&str> = NAMED_NET_RIGHTS.iter().map(|(n, _)| *n).collect();
+                Error::new(format!(
+                    "--landlock-tcp: unknown access right {name:?}; known rights are {}",
+                    known.join(", "),
+                ))
+            })?;
+        rights |= granted;
+    }
+
+    Ok((port, rights))
 }
 
 /// `LANDLOCK_RULE_PATH_BENEATH` from <linux/landlock.h>.
@@ -779,6 +905,67 @@ mod tests {
             "child reported {code} (10 no_new_privs, 11 enforce, 12 ungranted port not denied, \
              13 granted port denied)",
         );
+    }
+
+    /// A specification is a path and the rights it grants, and the path stays
+    /// bytes because a path Linux accepts and UTF-8 does not is still a path.
+    //
+    // [spec:sandbox:syn:landlock.path-spec/test]
+    #[test]
+    fn a_path_specification_is_a_path_and_its_rights() {
+        let (path, rights) = parse_path_spec(OsStr::new("/usr:read:exec")).unwrap();
+        assert_eq!(path, Path::new("/usr"));
+        assert!(rights.contains(FsAccess::READ_FILE));
+        assert!(rights.contains(FsAccess::READ_DIR));
+        assert!(rights.contains(FsAccess::EXECUTE));
+        assert!(!rights.contains(FsAccess::WRITE_FILE));
+
+        // No rights is well-formed and grants nothing.
+        let (path, rights) = parse_path_spec(OsStr::new("/opt")).unwrap();
+        assert_eq!(path, Path::new("/opt"));
+        assert!(rights.is_empty());
+    }
+
+    /// A relative path would be about wherever the command happens to start
+    /// rather than about the filesystem the sandbox built.
+    //
+    // [spec:sandbox:syn:landlock.path-spec/test]
+    #[test]
+    fn a_specification_that_is_not_well_formed_is_refused() {
+        let e = parse_path_spec(OsStr::new("usr:read"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("absolute"), "{e}");
+
+        let e = parse_path_spec(OsStr::new(":read"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no path"), "{e}");
+
+        let e = parse_path_spec(OsStr::new("/usr:sideways"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("sideways") && e.contains("read"), "{e}");
+    }
+
+    /// A port specification names a port and what may be done with it.
+    //
+    // [spec:sandbox:syn:landlock.path-spec/test]
+    #[test]
+    fn a_port_specification_names_a_port_and_its_rights() {
+        assert_eq!(
+            parse_port_spec(OsStr::new("443:connect")).unwrap(),
+            (443, NetAccess::CONNECT_TCP),
+        );
+        assert_eq!(
+            parse_port_spec(OsStr::new("8080:bind:connect")).unwrap(),
+            (8080, NetAccess::BIND_TCP | NetAccess::CONNECT_TCP),
+        );
+
+        let e = parse_port_spec(OsStr::new("70000:bind"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("0-65535"), "{e}");
     }
 
     /// Whatever the running kernel answers, it answers consistently, and a

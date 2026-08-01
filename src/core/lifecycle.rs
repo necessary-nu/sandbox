@@ -41,6 +41,8 @@ use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, se
 use super::seccomp::seccomp_programs_apply;
 use super::state::State;
 use crate::cgroup::{self, Hierarchy, ProcessLimit};
+use crate::hardening::Enforcement;
+use crate::landlock::{self, FsAccess, NetAccess, Ruleset};
 use crate::limits;
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
@@ -1436,6 +1438,60 @@ fn apply_resource_limits(st: &State) {
     }
 }
 
+/// Build and apply the Landlock ruleset.
+///
+/// This is the last thing before the seccomp filters and the exec, and it is
+/// last for two reasons. Landlock cannot be relaxed once applied, so anything
+/// the sandbox still had to do would be done under the command's restrictions;
+/// and the paths in the rules are the ones the command sees, which only exist
+/// once the new root is in place. It goes ahead of the filters rather than
+/// after them so that a filter cannot deny the syscall that installs it.
+//
+// [spec:sandbox:sem:landlock.apply-order]
+fn apply_landlock(st: &State) {
+    if st.landlock_paths.is_empty() && st.landlock_ports.is_empty() {
+        return;
+    }
+
+    let enforcement = Enforcement::from_flag(st.opt_not_a_security_boundary);
+
+    let Some(abi) = landlock::Abi::current() else {
+        if let Err(e) = landlock::unavailable(enforcement) {
+            die(&e.to_string());
+        }
+        return;
+    };
+
+    // What the command line asked for in total, so that a right the kernel
+    // cannot express is reported once rather than once per rule.
+    let wanted_fs = st
+        .landlock_paths
+        .iter()
+        .fold(FsAccess::empty(), |all, (_, rights)| all | *rights);
+    let wanted_net = st
+        .landlock_ports
+        .iter()
+        .fold(NetAccess::empty(), |all, (_, rights)| all | *rights);
+
+    let enforceable = landlock::narrow_to(abi, wanted_fs, wanted_net, enforcement)
+        .unwrap_or_else(|e| die(&e.to_string()));
+
+    let ruleset = Ruleset::create(abi, enforceable.net).unwrap_or_else(|e| die(&e.to_string()));
+
+    for (path, rights) in &st.landlock_paths {
+        ruleset
+            .allow_path(path, rights.intersection(abi.fs_rights()))
+            .unwrap_or_else(|e| die(&e.to_string()));
+    }
+    for (port, rights) in &st.landlock_ports {
+        ruleset
+            .allow_port(*port, rights.intersection(abi.net_rights()))
+            .unwrap_or_else(|e| die(&e.to_string()));
+    }
+
+    ruleset.enforce().unwrap_or_else(|e| die(&e.to_string()));
+}
+
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
 /// filters, and exec the command. Only returns if `execvp()` somehow does.
 fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
@@ -1461,6 +1517,8 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     set_ambient_capabilities(st);
 
     apply_resource_limits(st);
+
+    apply_landlock(st);
 
     // Should be the last thing before execve() so filters don't need to handle
     // anything above.

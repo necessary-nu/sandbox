@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T20:42:31.702735894Z
+last_sync_at 2026-08-01T20:49:10.18420688Z
 
 rule_versions (
     {id hardening.no-silent-degradation, version 0}
@@ -36,7 +36,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id limits.surface, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T20:43:08.006779258Z}
+    {id landlock.surface, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T20:49:37.89940527Z}
 )
 
 impl_evidence (
@@ -99,6 +99,16 @@ impl_evidence (
     ), rule_versions_seen (
         {id limits.lower-only, version 0}
         {id limits.rlimit-set, version 0}
+    )}
+    {id limits.surface, covered_rules (
+        limits.apply-order
+        limits.spec
+    ), covered_claims (
+        {impl_name main, rule limits.apply-order}
+        {impl_name main, rule limits.spec}
+    ), rule_versions_seen (
+        {id limits.apply-order, version 0}
+        {id limits.spec, version 0}
     )}
     {id seccomp-profile.default, covered_rules (
         seccomp.default-denies

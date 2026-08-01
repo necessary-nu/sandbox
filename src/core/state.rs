@@ -89,6 +89,10 @@ pub(super) struct State {
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
+    /// Landlock path rules, as `--landlock` gave them.
+    pub(super) landlock_paths: Vec<(std::path::PathBuf, crate::landlock::FsAccess)>,
+    /// Landlock TCP port rules, as `--landlock-tcp` gave them.
+    pub(super) landlock_ports: Vec<(u16, crate::landlock::NetAccess)>,
     /// Rlimits named by --limit, applied just before the command is executed.
     pub(super) limits: Vec<crate::limits::Request>,
     /// The process cap from --limit nproc=N, which the cgroup holds where it
@@ -157,6 +161,8 @@ impl State {
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
             opt_not_a_security_boundary: false,
+            landlock_paths: Vec::new(),
+            landlock_ports: Vec::new(),
             limits: Vec::new(),
             process_limit: None,
             sandbox_cgroup: None,

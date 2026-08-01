@@ -419,6 +419,61 @@ Set the permissions of PATH, which must already exist, to the octal MODE.
 
 ### Lockdown options
 
+**`--landlock SPEC`**
+
+Grant Landlock access rights over a path hierarchy. SPEC is an absolute path
+followed by colon-separated rights, as in `/usr:read:exec`. The rights are:
+
+`read`
+: Open files for reading, and list directories.
+
+`write`
+: Open files for writing, create and remove files, directories, symlinks, FIFOs
+and sockets, and truncate.
+
+`exec`
+: Execute files.
+
+`dev`
+: Create device nodes and issue ioctls on devices.
+
+A specification with no rights, as in `/opt`, is well-formed and grants nothing.
+
+Landlock is the complement of the mount namespace rather than more of it: the
+mounts decide which files the sandbox can *name*, and the ruleset decides what
+may be done with one once named, by whatever route the name arrived. A
+descriptor passed in over a unix socket, or a path reached through
+`/proc/<pid>/root`, does not pass through the mount table and is not
+constrained by it.
+
+The ruleset is deny-by-default over every right the running kernel's Landlock
+implementation defines, so a hierarchy no rule covers is denied even where the
+sandbox bound it. Giving any `--landlock` rule therefore means enumerating
+everything the command needs, including the loader and the libraries.
+
+The Landlock ABI is negotiated with the running kernel. Where it cannot express
+a requested right -- TCP ports need ABI 4, `truncate` needs 3 -- `sandbox` names
+the rights it had to drop and refuses to continue, unless
+`--not-a-security-boundary` was given, in which case it warns and enforces what
+it can.
+
+This option can be used multiple times.
+
+**`--landlock-tcp SPEC`**
+
+Grant Landlock access rights over a TCP port. SPEC is a port number followed by
+colon-separated rights, `bind` and `connect`, as in `443:connect`.
+
+This restricts by port and by nothing else: Landlock has no address matching, so
+a rule says nothing about which host may be reached on that port. A caller
+needing address-level control wants a network namespace and a filtering proxy.
+
+Unlike the filesystem rights, the network rights are handled only when at least
+one `--landlock-tcp` rule is given, since a ruleset handling them while granting
+no port would deny every bind and connect the command makes.
+
+This option can be used multiple times.
+
 **`--limit SPEC`**
 
 Set resource limits for the sandboxed command. SPEC is a comma-separated list

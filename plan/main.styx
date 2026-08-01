@@ -89,6 +89,14 @@ children (
                             main ([spec:sandbox:sem:landlock.apply-order] [spec:sandbox:syn:landlock.path-spec])
                         }
                         deps (landlock.fs landlock.net)
+                        log (
+                            {
+                                at 2026-08-01T20:49:37.89940527Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
                 )
             }
