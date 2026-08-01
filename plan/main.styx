@@ -18,4 +18,146 @@ children (
             }
         )
     }
+
+    {
+        id hardening
+        title "Hardening controls beyond bwrap's surface: Landlock, seccomp profiles, resource limits"
+        children (
+            {
+                id hardening.landlock
+                title "Landlock: process-scoped filesystem and TCP restriction"
+                children (
+                    {
+                        id landlock.abi
+                        title "Negotiate the Landlock ABI at runtime and report what the kernel cannot express"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:req:landlock.abi-negotiation] [spec:sandbox:req:landlock.abi-degradation])
+                        }
+                        deps (hardening.degradation)
+                    }
+
+                    {
+                        id landlock.fs
+                        title "Filesystem access rights over path hierarchies, deny-by-default across every handled right"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:def:landlock.ruleset] [spec:sandbox:req:landlock.fs-rights])
+                        }
+                        deps (landlock.abi)
+                    }
+
+                    {
+                        id landlock.net
+                        title "Restrict TCP bind and connect by port, which no network namespace can express"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:req:landlock.net-ports])
+                        }
+                        deps (landlock.abi)
+                    }
+
+                    {
+                        id landlock.surface
+                        title "Landlock CLI and Config API surface, applied at the last moment before exec"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:sem:landlock.apply-order] [spec:sandbox:syn:landlock.path-spec])
+                        }
+                        deps (landlock.fs landlock.net)
+                    }
+                )
+            }
+
+            {
+                id hardening.seccomp-profile
+                title "Built-in seccomp profiles, so syscall filtering needs no external toolchain"
+                children (
+                    {
+                        id seccomp-profile.filter
+                        title "Build cBPF filter programs in-tree, with the architecture check that makes them sound"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:req:seccomp.no-libseccomp] [spec:sandbox:req:seccomp.filter-arch-check])
+                        }
+                    }
+
+                    {
+                        id seccomp-profile.default
+                        title "The default deny-list: io_uring, TTY injection, and the routes out of a namespace sandbox"
+                        priority 0
+                        implements {
+                            main (
+                                [spec:sandbox:def:seccomp.profile]
+                                [spec:sandbox:req:seccomp.default-denies]
+                                [spec:sandbox:req:seccomp.io-uring]
+                                [spec:sandbox:req:seccomp.tty-injection]
+                                [spec:sandbox:sem:seccomp.deny-action]
+                            )
+                        }
+                        deps (seccomp-profile.filter)
+                    }
+
+                    {
+                        id seccomp-profile.surface
+                        title "Profile selection that composes with --seccomp rather than replacing it"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:req:seccomp.composition] [spec:sandbox:syn:seccomp.profile-spec])
+                        }
+                        deps (seccomp-profile.default hardening.degradation)
+                    }
+                )
+            }
+
+            {
+                id hardening.limits
+                title "Resource limits: rlimits and cgroup v2 controllers"
+                children (
+                    {
+                        id limits.rlimit
+                        title "Set rlimits, refusing to raise any limit above what was inherited"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:def:limits.rlimit-set] [spec:sandbox:req:limits.lower-only])
+                        }
+                    }
+
+                    {
+                        id limits.cgroup
+                        title "Probe for a delegated cgroup v2 subtree, place the sandbox in it, and clean it up"
+                        priority 0
+                        implements {
+                            main (
+                                [spec:sandbox:req:limits.pids-max]
+                                [spec:sandbox:req:limits.cgroup-delegation]
+                                [spec:sandbox:sem:limits.cgroup-placement]
+                                [spec:sandbox:req:limits.cgroup-cleanup]
+                            )
+                        }
+                        deps (hardening.degradation)
+                    }
+
+                    {
+                        id limits.surface
+                        title "Limit CLI and Config API surface, applied before any Landlock ruleset"
+                        priority 0
+                        implements {
+                            main ([spec:sandbox:syn:limits.spec] [spec:sandbox:sem:limits.apply-order])
+                        }
+                        deps (limits.rlimit limits.cgroup)
+                    }
+                )
+            }
+
+            {
+                id hardening.degradation
+                title "One path for reporting a hardening control that could not be applied"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:hardening.no-silent-degradation])
+                }
+            }
+        )
+    }
 )

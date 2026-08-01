@@ -1,0 +1,91 @@
+# Resource limits
+
+Namespaces and Landlock bound what a sandboxed process may *reach*. Neither
+bounds what it may *consume*. A sandbox with no filesystem access and no
+network can still exhaust the process table, and nothing described elsewhere in
+this specification stands in its way.
+
+Two mechanisms cover this, and they are not interchangeable. `setrlimit`
+applies to the process and its descendants, needs no privilege to lower, and
+works everywhere. Cgroup v2 controllers apply to a subtree, hold across
+`execve` and `setuid`, and count what the process actually did rather than what
+it declared — but they need a writable, delegated cgroup, which not every
+system provides.
+
+## Rlimits
+
+> [spec:sandbox:def:limits.rlimit-set]
+> The sandbox sets `setrlimit` values on request, over at least `RLIMIT_NPROC`,
+> `RLIMIT_NOFILE`, `RLIMIT_AS`, `RLIMIT_CORE`, and `RLIMIT_FSIZE`. A limit that
+> the caller does not name is left as inherited.
+
+> [spec:sandbox:req:limits.lower-only]
+> The sandbox MUST refuse to raise a limit above the soft limit it inherited,
+> even when it holds the capability that would permit it.
+>
+> The sandbox may be entered holding privileges the sandboxed command must not
+> have, and it exists to narrow what that command can do. Raising a limit on
+> the caller's behalf is the one operation in this file that hands the sandbox
+> more resource than the invoking process had, which is the opposite of the
+> tool's purpose.
+
+## Process count
+
+> [spec:sandbox:req:limits.pids-max]
+> The sandbox MUST provide a limit on the number of processes the sandbox may
+> create, via the cgroup v2 `pids` controller where one is available and via
+> `RLIMIT_NPROC` otherwise, and MUST report which of the two it applied.
+>
+> These are not equivalent and the difference is worth surfacing. `RLIMIT_NPROC`
+> counts processes per real uid within a user namespace, so it is evaded by any
+> sandbox configuration that maps more than one uid, and it is charged against
+> a count the sandbox does not exclusively own. `pids.max` counts the cgroup's
+> own processes and cannot be evaded from inside it.
+
+## Cgroups
+
+> [spec:sandbox:req:limits.cgroup-delegation]
+> Before applying any cgroup limit the sandbox MUST determine that it can
+> create a subdirectory in its current cgroup and that the controller it needs
+> is listed in that cgroup's `cgroup.subtree_control`. When it cannot, the
+> requested limit has not been applied, and
+> `[spec:sandbox:req:hardening.no-silent-degradation]` governs what happens
+> next.
+>
+> Unprivileged cgroup manipulation depends on a delegated subtree. A systemd
+> user session provides one; a container, a cron job, or an init system that
+> does not delegate may not. Probing is the only way to know.
+
+> [spec:sandbox:sem:limits.cgroup-placement]
+> The sandbox creates a cgroup nested under its own, writes the requested
+> limits into it, and moves itself into it before unsharing the cgroup
+> namespace.
+>
+> The order is forced: a process can only be moved into a cgroup by writing its
+> pid to `cgroup.procs` from outside, and unsharing the cgroup namespace first
+> would make the new cgroup's path unreachable by the name the sandbox knows.
+
+> [spec:sandbox:req:limits.cgroup-cleanup]
+> The cgroup the sandbox created MUST be removed once the sandboxed processes
+> have exited, including on the paths where the sandbox exits because of a
+> failure after creating it.
+>
+> An abandoned cgroup directory cannot be removed by anything that does not
+> know it existed, and one per invocation accumulates for the lifetime of the
+> session.
+
+## Surface
+
+> [spec:sandbox:syn:limits.spec]
+> Limits are written as docker-style specifications, consistent with the other
+> operand options. A size-valued limit accepts the `K`/`M`/`G` suffixes, and a
+> limit accepts `unlimited` where the underlying mechanism has an infinite
+> value.
+
+> [spec:sandbox:sem:limits.apply-order]
+> Rlimits are set, and the sandbox is placed in its cgroup, before the
+> sandboxed command is executed and before any Landlock ruleset is applied.
+>
+> Both operations read and write paths under `/sys/fs/cgroup` that the
+> sandboxed command has no reason to reach, so they must complete while the
+> sandbox still can.
