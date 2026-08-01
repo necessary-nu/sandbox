@@ -100,19 +100,25 @@ Deny-by-default filesystem and TCP access, enforced by the kernel and
 independent of the mount namespace.
 
 ```sh
-sandbox --bind /:/ \
+sandbox --bind /:/:dev \
     --landlock /usr:read:exec \
     --landlock /etc:read \
     --landlock /tmp:read:write \
+    --landlock /dev:read:write \
     --landlock-tcp 443:connect \
     -- /bin/sh
 ```
 
 Rights are `read`, `write`, `exec` and `dev` for paths, and `bind`/`connect`
-for ports. Naming one path restricts every other — the whole root is bound
-above and almost none of it is reachable, `/dev` included, so a shell run this
-way cannot even redirect to `/dev/null`. Grant what the program actually needs
-and nothing else; that is the point of it.
+for ports. Naming one path restricts every other: the whole root is bound above
+and only these four are reachable, so `/etc` is readable but not writable and
+`/root` is not there at all. Grant what the program needs and nothing else;
+that is the point of it.
+
+A right may only be granted on a path it applies to. `read` means "read files
+and list directories", and Landlock rejects a directory right on something that
+is not one — so `--landlock /etc/passwd:read` is refused, and the rule belongs
+on the directory.
 
 There is one ruleset, not two, so naming only ports still denies the
 filesystem: a `--landlock-tcp` with no `--landlock` fails at `execve`, because
