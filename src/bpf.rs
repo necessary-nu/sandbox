@@ -25,6 +25,8 @@ const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
+const BPF_ALU: u16 = 0x04;
+const BPF_AND: u16 = 0x50;
 
 // Byte offsets into `struct seccomp_data`, whose first two fields are
 // `int nr` and `__u32 arch`.
@@ -134,6 +136,9 @@ pub(crate) fn evaluate(prog: &[libc::sock_filter], data: &[u8; 64]) -> u32 {
             let off = usize::try_from(insn.k).expect("an offset into seccomp_data is small");
             acc = u32::from_ne_bytes(data[off..off + 4].try_into().expect("four bytes"));
             0
+        } else if insn.code == (BPF_ALU | BPF_AND | BPF_K) {
+            acc &= insn.k;
+            0
         } else {
             assert_eq!(insn.code, BPF_JMP | BPF_JEQ | BPF_K, "unexpected opcode");
             if acc == insn.k { insn.jt } else { insn.jf }
@@ -177,10 +182,14 @@ const FOREIGN_ARCH: Action = Action::KillProcess;
 enum Rule {
     /// The syscall number alone.
     Syscall { nr: u32, action: Action },
-    /// The syscall number and the low word of one of its arguments.
+    /// The syscall number and the low word of one of its arguments, optionally
+    /// under a bitmask.
     Argument {
         nr: u32,
         arg: u8,
+        /// Applied to the argument before the comparison. `None` compares the
+        /// argument itself.
+        mask: Option<u32>,
         value: u32,
         action: Action,
     },
@@ -192,8 +201,10 @@ impl Rule {
         match self {
             // load nr, compare it
             Rule::Syscall { .. } => 2,
-            // load nr, compare it, load the argument, compare that
-            Rule::Argument { .. } => 4,
+            // load nr, compare it, load the argument, compare that -- plus one
+            // to apply the mask, where there is one.
+            Rule::Argument { mask: None, .. } => 4,
+            Rule::Argument { mask: Some(_), .. } => 5,
         }
     }
 
@@ -250,6 +261,34 @@ impl Filter {
         self.rules.push(Rule::Argument {
             nr,
             arg,
+            mask: None,
+            value,
+            action,
+        });
+        self
+    }
+
+    /// Do `action` to syscall number `nr` when the low word of its argument
+    /// `arg`, taken under `mask`, equals `value`.
+    ///
+    /// This is what makes a rule about a *field* within an argument
+    /// expressible. The file type of a `mknod` mode is four bits inside it, and
+    /// without a mask the only way to say "any device node" would be a rule per
+    /// encodable mode, which is thousands of them and would not fit a filter.
+    //
+    // [spec:sandbox:req:seccomp.argument-mask]
+    pub fn on_syscall_argument_masked(
+        &mut self,
+        nr: u32,
+        arg: u8,
+        mask: u32,
+        value: u32,
+        action: Action,
+    ) -> &mut Filter {
+        self.rules.push(Rule::Argument {
+            nr,
+            arg,
+            mask: Some(mask),
             value,
             action,
         });
@@ -318,7 +357,13 @@ impl Filter {
                         0,
                     ));
                 }
-                Rule::Argument { nr, arg, value, .. } => {
+                Rule::Argument {
+                    nr,
+                    arg,
+                    mask,
+                    value,
+                    ..
+                } => {
                     let next = start + rule.length();
                     prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
                     // A different syscall skips the argument test entirely,
@@ -331,10 +376,21 @@ impl Filter {
                         reach(start + 1, next)?,
                     ));
                     prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, argument_offset(arg)));
+
+                    // The mask narrows the accumulator to the field the rule is
+                    // about, and has to happen between the load and the
+                    // comparison.
+                    let compare_at = if let Some(mask) = mask {
+                        prog.push(stmt(BPF_ALU | BPF_AND | BPF_K, mask));
+                        start + 4
+                    } else {
+                        start + 3
+                    };
+
                     prog.push(jump(
                         BPF_JMP | BPF_JEQ | BPF_K,
                         value,
-                        reach(start + 3, taken)?,
+                        reach(compare_at, taken)?,
                         0,
                     ));
                 }
@@ -563,6 +619,66 @@ mod tests {
         );
         assert_eq!(run(&prog, |at| at == 1 || at == 9), Action::Errno(3).ret());
         assert_eq!(run(&prog, |at| at == 1), Action::Allow.ret());
+    }
+
+    /// A masked rule narrows the accumulator to the field it is about, so one
+    /// rule covers every value whose masked bits match. Without it the same
+    /// policy would need a rule per encodable value.
+    //
+    // [spec:sandbox:req:seccomp.argument-mask/test]
+    #[test]
+    fn a_masked_argument_matches_a_field_rather_than_a_value() {
+        const S_IFMT: u32 = 0xf000;
+        const S_IFCHR: u32 = 0x2000;
+
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall_argument_masked(133, 1, S_IFMT, S_IFCHR, Action::Errno(0));
+        let prog = filter.build().unwrap();
+
+        let decide = |mode: u64| {
+            let mut data = [0u8; 64];
+            data[0..4].copy_from_slice(&133u32.to_ne_bytes());
+            data[4..8].copy_from_slice(&native_audit_arch().to_ne_bytes());
+            data[24..32].copy_from_slice(&mode.to_ne_bytes());
+            evaluate(&prog, &data)
+        };
+
+        // Any character device, whatever permission bits ride along.
+        assert_eq!(decide(0x2000), Action::Errno(0).ret_word());
+        assert_eq!(decide(0x2000 | 0o644), Action::Errno(0).ret_word());
+        assert_eq!(decide(0x21ff), Action::Errno(0).ret_word());
+        // A FIFO and a regular file are a different file type and pass through.
+        assert_eq!(decide(0x1000 | 0o644), Action::Allow.ret_word());
+        assert_eq!(decide(0o644), Action::Allow.ret_word());
+    }
+
+    /// The mask instruction sits between the load and the comparison, and the
+    /// branch offset has to count it. An unmasked rule beside a masked one
+    /// keeps its own shorter shape.
+    //
+    // [spec:sandbox:req:seccomp.argument-mask/test]
+    #[test]
+    fn masked_and_unmasked_rules_keep_their_own_offsets() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall_argument(10, 1, 0x5412, Action::Errno(1));
+        filter.on_syscall_argument_masked(20, 2, 0xf000, 0x2000, Action::Errno(2));
+        filter.on_syscall(30, Action::Errno(3));
+        let prog = filter.build().unwrap();
+
+        let decide = |nr: u32, arg1: u64, arg2: u64| {
+            let mut data = [0u8; 64];
+            data[0..4].copy_from_slice(&nr.to_ne_bytes());
+            data[4..8].copy_from_slice(&native_audit_arch().to_ne_bytes());
+            data[24..32].copy_from_slice(&arg1.to_ne_bytes());
+            data[32..40].copy_from_slice(&arg2.to_ne_bytes());
+            evaluate(&prog, &data)
+        };
+
+        assert_eq!(decide(10, 0x5412, 0), Action::Errno(1).ret_word());
+        assert_eq!(decide(20, 0, 0x2180), Action::Errno(2).ret_word());
+        assert_eq!(decide(30, 0, 0), Action::Errno(3).ret_word());
+        assert_eq!(decide(20, 0, 0x1180), Action::Allow.ret_word());
+        assert_eq!(decide(99, 0, 0), Action::Allow.ret_word());
     }
 
     /// An errno rides in the low 16 bits of the return word, and must not

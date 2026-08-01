@@ -325,4 +325,37 @@ children (
             }
         )
     }
+
+    {
+        id root-emulation
+        title "Root emulation: telling package managers what they want to hear so unprivileged builds finish"
+        children (
+            {
+                id root-emulation.mask
+                title "Test a syscall argument under a bitmask, so a field within one can be matched"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:seccomp.argument-mask])
+                }
+                log (
+                    {
+                        at 2026-08-01T21:49:30.140030262Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
+            }
+
+            {
+                id root-emulation.profile
+                title "The root-emulation profile, offered only where its syscall set has been checked"
+                priority 0
+                implements {
+                    main ([spec:sandbox:def:seccomp.root-emulation] [spec:sandbox:req:seccomp.root-emulation-syscalls] [spec:sandbox:req:seccomp.root-emulation-arch])
+                }
+                deps (root-emulation.mask)
+            }
+        )
+    }
 )

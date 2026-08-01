@@ -91,17 +91,84 @@ line, so that the common case needs no external toolchain.
 
 ## Composition and selection
 
-> [spec:sandbox:req:seccomp.composition]
+> [spec:sandbox:req:seccomp.composition+1]
 > A profile and any programs supplied with `--seccomp` MUST all be installed.
 > Selecting a profile MUST NOT replace a caller-supplied program, and supplying
 > a program MUST NOT suppress a selected profile.
 >
-> The kernel evaluates every installed filter and takes the most restrictive
-> result, so installing both can only narrow what is permitted. Treating the
-> two as alternatives would mean a caller adding their own filter silently
-> loses the profile's protections.
+> The sandbox MUST refuse a command line naming two built-in profiles that give
+> different actions for the same syscall.
+>
+> "The kernel takes the most restrictive result" is true only across action
+> classes. Precedence is decided on the action alone, and the data an errno
+> rides in is masked out of that comparison, so two filters that both return an
+> errno tie — and the tie goes to the most recently installed. Measured, not
+> reasoned: installing a filter returning `EPERM` and then one returning
+> `ERRNO(0)` for the same syscall yields `0`, and reversing the two yields
+> `EPERM`.
+>
+> That is harmless while every profile denies something, since any denial is a
+> narrowing. It stops being harmless the moment a profile's action is a faked
+> success, because then the outcome turns on which option was typed first. A
+> security property must not be decided by argument order, so the combination is
+> refused instead.
 
 > [spec:sandbox:syn:seccomp.profile-spec]
 > A profile is selected by name. A name the sandbox does not know MUST be
 > rejected at argument-parsing time, naming the profiles that exist, rather
 > than being ignored or treated as a request for no filtering.
+
+
+## Root emulation
+
+> [spec:sandbox:def:seccomp.root-emulation]
+> The `root-emulation` profile intercepts privileged syscalls and returns
+> success without performing them, so that tooling which assumes it is root —
+> distribution package managers above all — runs to completion inside an
+> unprivileged sandbox instead of failing at the first `chown(2)`.
+>
+> It is not a hardening profile and must not be described as one. It removes no
+> capability and closes no attack surface; it tells the process a lie. Its value
+> is that a build finishes, and nothing about a sandbox using it is safer than
+> the same sandbox without it.
+>
+> The lie carries no state and so no consistency. A process that sets a file's
+> owner and reads it back sees the original owner; one that creates a device
+> node and looks for it finds nothing there. This is a deliberate choice rather
+> than an unfinished one — the consistent alternatives need a userspace helper,
+> a daemon or on-disk state, and the tooling this serves turns out not to check.
+
+> [spec:sandbox:req:seccomp.root-emulation-syscalls]
+> The profile MUST fake success for the syscalls that change file ownership and
+> those that change user, group or capability identity. It MUST fake success for
+> device-node creation only, allowing `mknod`/`mknodat` to proceed for every
+> other file type.
+>
+> A device node is told from an ordinary file by masking the mode argument with
+> `S_IFMT` and comparing against `S_IFCHR` and `S_IFBLK`. The mode is a different
+> argument for the two calls — the second for `mknod`, the third for `mknodat` —
+> so the rules are not interchangeable.
+>
+> Faking every `mknod` would deny the sandboxed build its FIFOs and sockets,
+> which are unprivileged and which it may well go on to use. Faking only the
+> device cases costs it nothing it can act on: a device node it could not have
+> created is one it could not have used.
+
+> [spec:sandbox:req:seccomp.root-emulation-arch]
+> The profile is offered on `x86-64` and `aarch64`, and MUST be refused by name
+> on any other architecture rather than installed in a reduced form.
+>
+> The syscall set differs per architecture in membership and not only in
+> numbering: `aarch64` has no `chown`, `lchown` or `mknod` at all, reaching the
+> same operations through `fchownat` and `mknodat`. A filter assembled from
+> whichever of those names happened to exist would be a different policy on
+> every port, and silently so. Refusing where the set has not been checked is
+> the honest failure.
+
+> [spec:sandbox:req:seccomp.argument-mask]
+> A filter rule MAY test a syscall argument under a bitmask, comparing
+> `argument & mask` rather than the argument itself.
+>
+> Masking is what makes a rule about a field within an argument expressible at
+> all. The alternative for the device-node test would be a rule per encodable
+> mode value, which is sixteen thousand of them and would not fit a filter.
