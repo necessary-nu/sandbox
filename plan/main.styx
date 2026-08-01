@@ -248,4 +248,49 @@ children (
             }
         )
     }
+
+    {
+        id apparmor
+        title "AppArmor: the LSM actually loaded on the distributions this targets"
+        children (
+            {
+                id apparmor.detect
+                title "Read AppArmor's state from the running kernel rather than from the distribution"
+                priority 0
+                implements {
+                    main ([spec:sandbox:def:apparmor.confinement] [spec:sandbox:req:apparmor.detect-at-runtime])
+                }
+            }
+
+            {
+                id apparmor.diagnose
+                title "Explain a refused user namespace without claiming more than can be known"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:apparmor.userns-diagnostic])
+                }
+                deps (apparmor.detect)
+            }
+
+            {
+                id apparmor.transition
+                title "Transition the sandboxed command into a named profile, ahead of any Landlock ruleset"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:apparmor.transition] [spec:sandbox:sem:apparmor.transition-order])
+                }
+                deps (apparmor.detect)
+            }
+
+            {
+                id apparmor.profile
+                title "Ship a profile granting userns create and nothing further, with its install steps"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:apparmor.shipped-profile])
+                }
+                deps (apparmor.diagnose)
+            }
+        )
+    }
 )
