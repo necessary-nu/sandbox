@@ -640,6 +640,30 @@ By default no caps are left in the sandboxed process. The `--cap-add` and
 `--cap-drop` options are processed in the order they are specified on the
 command line, so be careful about that order.
 
+## UNPRIVILEGED USER NAMESPACES AND APPARMOR
+
+Some distributions restrict unprivileged user namespaces to processes AppArmor
+confines. Ubuntu 23.10 and later do this by default, through
+`kernel.apparmor_restrict_unprivileged_userns`; Debian carries the related
+`kernel.unprivileged_userns_apparmor_policy` and
+`kernel.apparmor_restrict_unprivileged_unconfined`. On such a system an
+unconfined `sandbox` cannot create the user namespace it is built around, and
+the attempt fails with `EPERM`.
+
+The fix is to install the AppArmor profile shipped in `apparmor/sandbox`, which
+grants the binary `userns create` and confines nothing else:
+
+    sudo install -m 644 apparmor/sandbox /etc/apparmor.d/sandbox
+    sudo apparmor_parser -r /etc/apparmor.d/sandbox
+
+Adjust the attachment path in the profile if the binary is not at
+`/usr/bin/sandbox` or `/usr/local/bin/sandbox`.
+
+When namespace creation fails with `EPERM`, `sandbox` reports what it can see of
+its own AppArmor confinement alongside the error. It does not claim AppArmor was
+the cause: the sysctls that would establish that are readable only by root, so
+the message names the likely case and says it has not been confirmed.
+
 **`--not-a-security-boundary`**
 
 Declare that this invocation is not intended to create a security boundary

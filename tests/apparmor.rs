@@ -93,3 +93,50 @@ fn a_landlock_ruleset_without_proc_does_not_block_the_request() {
         "the ruleset denied the transition request: {stderr}",
     );
 }
+
+/// The profile shipped in the tree grants the one permission the runtime
+/// diagnostic tells people to install it for, and grants nothing else.
+///
+/// The two have to agree. The hint names `userns create` as what the common
+/// case needs; a shipped profile that granted something else, or that confined
+/// the binary in other respects, would send a reader through an install that
+/// does not fix their problem.
+//
+// [spec:sandbox:req:apparmor.shipped-profile]
+// [spec:sandbox:req:apparmor.shipped-profile/test]
+#[test]
+fn the_shipped_profile_grants_what_the_diagnostic_asks_for() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("apparmor/sandbox");
+    let profile = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the profile is shipped at {}: {e}", path.display()));
+
+    // What the hint tells a reader to install.
+    let hint = sandbox::apparmor::userns_refusal_hint(&sandbox::apparmor::Confinement::Unconfined)
+        .expect("an unconfined process gets a hint");
+    assert!(hint.contains("userns create"));
+
+    // What the shipped profile actually grants.
+    let rules: Vec<&str> = profile
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert!(
+        rules.contains(&"userns create,"),
+        "the profile does not grant what the hint asks for: {rules:?}",
+    );
+
+    // And nothing else: the profile confines nothing, because what confines the
+    // command is the sandbox.
+    assert!(
+        profile.contains("flags=(unconfined)"),
+        "the profile confines the binary, which is a second and weaker \
+         confinement competing with the sandbox's own",
+    );
+    assert!(
+        !rules.iter().any(|line| line.starts_with("capability")
+            || line.starts_with("network")
+            || line.starts_with("mount")),
+        "the profile grants more than the namespace permission: {rules:?}",
+    );
+}

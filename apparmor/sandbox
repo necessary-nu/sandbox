@@ -1,0 +1,33 @@
+# AppArmor profile for the sandbox binary.
+#
+# This profile confines nothing. It exists for one reason: some distributions
+# restrict unprivileged user namespaces to processes AppArmor confines, and on
+# those a sandbox that is `unconfined` cannot create the namespace it is built
+# around. Installing this makes the tool work there.
+#
+# `flags=(unconfined)` is deliberate and is what the equivalent profiles for
+# other container runtimes do. What confines the sandboxed command is the
+# sandbox itself -- its mount namespace, its capability drops, its seccomp
+# filter and its Landlock ruleset. A profile here that restricted the binary
+# loosely in other respects would be a way around AppArmor rather than a way to
+# work with it, and would be a second, weaker confinement competing with the
+# one the tool exists to build.
+#
+# Install as /etc/apparmor.d/sandbox, then:
+#
+#     sudo apparmor_parser -r /etc/apparmor.d/sandbox
+#
+# Packagers: adjust the attachment paths below to wherever the binary lands.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile sandbox /usr/{bin,local/bin}/sandbox flags=(unconfined) {
+  # The single permission the sandbox needs from AppArmor. Narrower than the
+  # bare `userns,` that grants every user-namespace operation: creating one is
+  # all this does.
+  userns create,
+
+  # Site-specific additions and overrides.
+  include if exists <local/sandbox>
+}

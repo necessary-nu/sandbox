@@ -314,6 +314,14 @@ children (
                     main ([spec:sandbox:req:apparmor.shipped-profile])
                 }
                 deps (apparmor.diagnose)
+                log (
+                    {
+                        at 2026-08-01T21:30:26.669826664Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
         )
     }
