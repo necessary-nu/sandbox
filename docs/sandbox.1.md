@@ -547,9 +547,35 @@ process type into the terminal it shares with the invoking shell.
 than issued as syscalls, so no seccomp filter sees them; a ring left reachable
 makes every other denial advisory.
 
+The `root-emulation` profile is the opposite of a hardening profile and is
+documented here only because it is selected the same way. It intercepts the
+privileged system calls a distribution package manager expects to be able to
+make -- those that change file ownership or user, group and capability identity,
+plus device-node creation -- and returns success without performing them, so
+that a build runs to completion inside an unprivileged sandbox. It closes
+nothing and removes no capability; it tells the process a lie.
+
+The lie has no consistency behind it. A process that changes a file's owner and
+reads it back sees the original owner, and a device node it "creates" is not
+there afterwards. Only device nodes are faked for `mknod`: a FIFO or a unix
+socket needs no privilege, and a build that makes one may go on to use it.
+
+`root-emulation` is offered on x86-64 and aarch64 and refused elsewhere, because
+the syscall set differs between architectures in which calls exist at all --
+aarch64 has no `chown` or `mknod`, reaching the same operations through
+`fchownat` and `mknodat`.
+
 A profile does not replace a program given with `--seccomp`, and a program does
 not suppress a profile: every filter is installed, and the kernel takes the most
 restrictive result of all of them. An unknown profile name is an error.
+
+Two built-in profiles that give different actions for the same system call
+cannot be combined, and naming both is an error. The kernel decides precedence
+on the action alone -- the errno a filter returns is masked out of that
+comparison -- so two filters that both return an errno tie, and the tie goes to
+whichever was installed last. Combining `default` with `root-emulation` would
+therefore be settled by which one was typed first, and a security property must
+not depend on argument order.
 
 This option can be used multiple times.
 

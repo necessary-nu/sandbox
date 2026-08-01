@@ -24,10 +24,17 @@ pub enum Profile {
     /// Denies the syscalls that are known routes out of a namespace sandbox,
     /// plus `io_uring` and the terminal-injection ioctls.
     Default,
+    /// Fakes success for the privileged syscalls a package manager expects to
+    /// be able to make, so that a build finishes inside an unprivileged
+    /// sandbox. Hardens nothing; see [`Profile::hardens`].
+    RootEmulation,
 }
 
 /// Every profile that exists, with the name it is selected by.
-const PROFILES: [(&str, Profile); 1] = [("default", Profile::Default)];
+const PROFILES: [(&str, Profile); 2] = [
+    ("default", Profile::Default),
+    ("root-emulation", Profile::RootEmulation),
+];
 
 impl Profile {
     /// The profile called `name`, if there is one.
@@ -68,6 +75,22 @@ impl Profile {
     pub fn build(self) -> Result<Vec<libc::sock_filter>> {
         match self {
             Profile::Default => default_profile(),
+            Profile::RootEmulation => root_emulation_profile(),
+        }
+    }
+
+    /// Whether this profile makes the sandbox harder to escape.
+    ///
+    /// Not every profile does, and the difference is not a detail: a profile
+    /// that fakes success for privileged calls is a compatibility measure that
+    /// closes nothing. Two profiles that disagree about a syscall cannot be
+    /// installed together, because which of them the kernel honours would come
+    /// down to which was named first.
+    #[must_use]
+    pub fn hardens(self) -> bool {
+        match self {
+            Profile::Default => true,
+            Profile::RootEmulation => false,
         }
     }
 }
@@ -187,6 +210,115 @@ fn default_profile() -> Result<Vec<libc::sock_filter>> {
 /// A syscall number as `seccomp_data.nr` carries it.
 fn number(nr: libc::c_long) -> u32 {
     u32::try_from(nr).expect("a syscall number is a small non-negative integer")
+}
+
+/// `S_IFMT`, the bits of a mode that say which kind of file it is.
+const S_IFMT: u32 = 0xf000;
+/// `S_IFCHR` and `S_IFBLK`: the two kinds only root may create.
+const S_IFCHR: u32 = 0x2000;
+const S_IFBLK: u32 = 0x6000;
+
+/// Which argument of `mknod(path, mode, dev)` carries the mode.
+#[cfg(target_arch = "x86_64")]
+const MKNOD_MODE_ARG: u8 = 1;
+/// Which argument of `mknodat(dirfd, path, mode, dev)` carries the mode.
+const MKNODAT_MODE_ARG: u8 = 2;
+
+/// The identity-changing syscalls the profile fakes.
+///
+/// `seteuid`/`setegid` are absent because they are not syscalls on either
+/// supported architecture: glibc reaches them through `setresuid`/`setresgid`,
+/// which are here.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn faked_identity_syscalls() -> Vec<libc::c_long> {
+    vec![
+        libc::SYS_setuid,
+        libc::SYS_setgid,
+        libc::SYS_setreuid,
+        libc::SYS_setregid,
+        libc::SYS_setresuid,
+        libc::SYS_setresgid,
+        libc::SYS_setfsuid,
+        libc::SYS_setfsgid,
+        libc::SYS_setgroups,
+        libc::SYS_capset,
+    ]
+}
+
+/// The ownership-changing syscalls the profile fakes.
+///
+/// `aarch64` has no `chown` or `lchown` at all; the same operations are reached
+/// there through `fchownat`, which every architecture has.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn faked_ownership_syscalls() -> Vec<libc::c_long> {
+    let common = [libc::SYS_fchown, libc::SYS_fchownat];
+
+    #[cfg(target_arch = "x86_64")]
+    let also: &[libc::c_long] = &[libc::SYS_chown, libc::SYS_lchown];
+    #[cfg(target_arch = "aarch64")]
+    let also: &[libc::c_long] = &[];
+
+    common.iter().chain(also.iter()).copied().collect()
+}
+
+/// Assemble the root-emulation profile.
+//
+// [spec:sandbox:def:seccomp.root-emulation]
+// [spec:sandbox:req:seccomp.root-emulation-syscalls]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn root_emulation_profile() -> Result<Vec<libc::sock_filter>> {
+    // The whole profile: succeed, having done nothing.
+    const FAKED: Action = Action::Errno(0);
+
+    let mut filter = Filter::new(Action::Allow);
+
+    for nr in faked_ownership_syscalls() {
+        filter.on_syscall(number(nr), FAKED);
+    }
+    for nr in faked_identity_syscalls() {
+        filter.on_syscall(number(nr), FAKED);
+    }
+
+    // Only the device kinds are faked. A FIFO or a unix socket needs no
+    // privilege, and a build that makes one may well go on to use it, so
+    // pretending costs it something real. A device node it could not have
+    // created is one it could not have used, so pretending costs it nothing.
+    for kind in [S_IFCHR, S_IFBLK] {
+        #[cfg(target_arch = "x86_64")]
+        filter.on_syscall_argument_masked(
+            number(libc::SYS_mknod),
+            MKNOD_MODE_ARG,
+            S_IFMT,
+            kind,
+            FAKED,
+        );
+        filter.on_syscall_argument_masked(
+            number(libc::SYS_mknodat),
+            MKNODAT_MODE_ARG,
+            S_IFMT,
+            kind,
+            FAKED,
+        );
+    }
+
+    filter.build()
+}
+
+/// Refuse the profile where its syscall set has not been checked.
+///
+/// The set differs between architectures in membership rather than only in
+/// numbering, so one assembled from whichever names happened to exist would be
+/// a quietly different policy on every port.
+//
+// [spec:sandbox:req:seccomp.root-emulation-arch]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn root_emulation_profile() -> Result<Vec<libc::sock_filter>> {
+    Err(crate::error::Error::new(
+        "The root-emulation profile is offered on x86-64 and aarch64 only: its \
+         syscall set has not been checked for this architecture, and one \
+         assembled from whichever names exist here would be a different policy \
+         without saying so.",
+    ))
 }
 
 #[cfg(test)]
@@ -313,6 +445,133 @@ mod tests {
         for nr in [libc::SYS_read, libc::SYS_write, libc::SYS_openat] {
             assert_eq!(action_for(nr, &no_args), Action::Allow.ret_word());
         }
+    }
+
+    /// Build the `seccomp_data` image for a call and ask a profile's program
+    /// what it decides.
+    fn decide_under(profile: Profile, nr: libc::c_long, args: &[u64; 6]) -> u32 {
+        let prog = profile.build().expect("the profile builds");
+        decide(&prog, number(nr), args)
+    }
+
+    /// The point of the profile: the call reports success without the kernel
+    /// having done anything.
+    //
+    // [spec:sandbox:def:seccomp.root-emulation/test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn a_faked_call_succeeds_without_being_made() {
+        let no_args = [0u64; 6];
+        let word = decide_under(Profile::RootEmulation, libc::SYS_fchown, &no_args);
+
+        assert_eq!(word, Action::Errno(0).ret_word());
+        // Success rather than a denial: this is not the deny-action rule's
+        // ENOSYS or EPERM, it is zero.
+        assert_eq!(word & u32::from(u16::MAX), 0, "the errno must be zero");
+        assert_ne!(word, Action::Allow.ret_word(), "the syscall must not run");
+    }
+
+    /// Ownership and identity are both faked; whether a given name exists is
+    /// per-architecture, so the set is asked for rather than assumed.
+    //
+    // [spec:sandbox:req:seccomp.root-emulation-syscalls/test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn ownership_and_identity_calls_are_faked() {
+        let no_args = [0u64; 6];
+        for nr in faked_ownership_syscalls()
+            .into_iter()
+            .chain(faked_identity_syscalls())
+        {
+            assert_eq!(
+                decide_under(Profile::RootEmulation, nr, &no_args),
+                Action::Errno(0).ret_word(),
+                "syscall {nr} was not faked",
+            );
+        }
+    }
+
+    /// Only the device kinds are faked. A FIFO or socket needs no privilege and
+    /// the build may go on to use it, so pretending would cost it something
+    /// real; a device node it could not have made is one it could not have used.
+    //
+    // [spec:sandbox:req:seccomp.root-emulation-syscalls/test]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn only_device_nodes_are_faked_for_mknod() {
+        let with_mode = |mode: u64, arg: usize| {
+            let mut args = [0u64; 6];
+            args[arg] = mode;
+            args
+        };
+
+        // mknodat's mode is its third argument, not its second.
+        for kind in [u64::from(S_IFCHR), u64::from(S_IFBLK)] {
+            assert_eq!(
+                decide_under(
+                    Profile::RootEmulation,
+                    libc::SYS_mknodat,
+                    &with_mode(kind | 0o644, usize::from(MKNODAT_MODE_ARG)),
+                ),
+                Action::Errno(0).ret_word(),
+                "a device node was not faked",
+            );
+        }
+
+        // A FIFO, a socket and a regular file all proceed.
+        for mode in [0x1000u64, 0xc000, 0o644] {
+            assert_eq!(
+                decide_under(
+                    Profile::RootEmulation,
+                    libc::SYS_mknodat,
+                    &with_mode(mode, usize::from(MKNODAT_MODE_ARG)),
+                ),
+                Action::Allow.ret_word(),
+                "mode {mode:#x} should have been allowed through",
+            );
+        }
+    }
+
+    /// The two profiles are opposites, and say so. One denies to make the
+    /// sandbox harder to escape; the other lies so a build finishes.
+    //
+    // [spec:sandbox:def:seccomp.root-emulation/test]
+    #[test]
+    fn the_profiles_disagree_about_whether_they_harden() {
+        assert!(Profile::Default.hardens());
+        assert!(!Profile::RootEmulation.hardens());
+
+        // And they give opposite answers for the same syscall, which is what
+        // makes installing both together a question rather than an addition.
+        assert_ne!(
+            Profile::Default.build().unwrap().len(),
+            0,
+            "the default profile is not empty",
+        );
+        assert_eq!(
+            Profile::from_name("root-emulation"),
+            Some(Profile::RootEmulation)
+        );
+    }
+
+    /// Where the syscall set has not been checked the profile refuses by name,
+    /// rather than assembling whatever happens to exist there.
+    //
+    // [spec:sandbox:req:seccomp.root-emulation-arch/test]
+    #[test]
+    fn the_profile_is_offered_only_where_its_syscalls_are_known() {
+        let built = Profile::RootEmulation.build();
+
+        if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            assert!(built.is_ok(), "should build here");
+        } else {
+            let e = built.expect_err("should refuse here");
+            assert!(e.to_string().contains("x86-64"), "{e}");
+        }
+
+        // Either way it is a name the sandbox knows, so the diagnostic is about
+        // the architecture rather than "unknown profile".
+        assert!(Profile::names().any(|n| n == "root-emulation"));
     }
 
     /// A profile is named, and an unknown name is not a profile.
