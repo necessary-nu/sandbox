@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T22:25:23.376677017Z
+last_sync_at 2026-08-01T22:29:33.793336917Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -53,8 +53,6 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
-    {id config-file.diagnostics, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T22:18:54.528406526Z}
-    {id config-file.surface, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T22:25:23.397506231Z}
 )
 
 impl_evidence (
@@ -104,8 +102,10 @@ impl_evidence (
         {id config-file.schema, version 0}
         {id config-file.single-implementation, version 0}
     )}
-    {id config-file.diagnostics, rule_versions_seen (
-        {id config-file.document, version 0}
+    {id config-file.diagnostics, covered_rules (
+        config-file.diagnostics
+    ), covered_claims (
+        {impl_name main, rule config-file.diagnostics}
     )}
     {id config-file.schema, covered_rules (
         config-file.document
@@ -121,6 +121,13 @@ impl_evidence (
         {id config-file.order-preserved, version 0}
         {id config-file.schema, version 0}
         {id config-file.single-implementation, version 0}
+    )}
+    {id config-file.surface, covered_rules (
+        config-file.splice
+    ), covered_claims (
+        {impl_name main, rule config-file.splice}
+    ), rule_versions_seen (
+        {id config-file.splice, version 0}
     )}
     {id hardening.degradation, covered_rules (
         hardening.no-silent-degradation

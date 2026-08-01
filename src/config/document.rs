@@ -167,6 +167,8 @@ impl Document {
     ///
     /// Returns an error naming the file and the position in it of anything
     /// malformed, unknown, or not allowed in a document.
+    //
+    // [spec:sandbox:req:config-file.diagnostics]    parse faults, with a position
     pub fn parse(text: &str, path: &std::path::Path) -> Result<Document> {
         // The toml crate's rendering already carries the line, the column and a
         // caret into the source; prefixing the path is what makes it findable
@@ -285,6 +287,8 @@ impl Document {
         // A fault found here has no line to point at -- the parse succeeded and
         // the spans went with it -- so the operation's position in the array is
         // what stands in for one. It is what a reader counts to find it.
+        //
+        // [spec:sandbox:req:config-file.diagnostics]    faults found after parsing
         for (index, op) in self.op.into_iter().enumerate() {
             let kind = op.kind();
             config = apply(config, op).map_err(|e| {
