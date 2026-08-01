@@ -35,6 +35,14 @@ children (
                             main ([spec:sandbox:req:landlock.abi-negotiation] [spec:sandbox:req:landlock.abi-degradation])
                         }
                         deps (hardening.degradation)
+                        log (
+                            {
+                                at 2026-08-01T20:28:57.24035111Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {

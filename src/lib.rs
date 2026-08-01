@@ -37,6 +37,9 @@ pub mod error;
 /// What the sandbox does about a hardening control it was asked for and cannot
 /// apply.
 pub mod hardening;
+/// Landlock: restrictions that travel with the process rather than with the
+/// mount table.
+pub mod landlock;
 /// Resource limits, which bound what the sandbox may consume rather than what
 /// it may reach.
 pub mod limits;
