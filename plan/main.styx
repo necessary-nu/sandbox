@@ -373,4 +373,57 @@ children (
             }
         )
     }
+
+    {
+        id config-file
+        title "Describe a sandbox in a file, for the command lines that have grown past reading"
+        children (
+            {
+                id config-file.schema
+                title "The document shape: settings, a tagged operation array, and what it may not name"
+                priority 0
+                implements {
+                    main ([spec:sandbox:def:config-file.document] [spec:sandbox:syn:config-file.schema] [spec:sandbox:req:config-file.no-descriptors-or-command])
+                }
+                log (
+                    {
+                        at 2026-08-01T22:14:30.26435849Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
+            }
+
+            {
+                id config-file.config
+                title "Turn a document into a Config, so the parser stays the only reading of an option"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:config-file.single-implementation] [spec:sandbox:req:config-file.order-preserved])
+                }
+                deps (config-file.schema)
+            }
+
+            {
+                id config-file.diagnostics
+                title "Say which file, where in it, and what was wrong"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:config-file.diagnostics])
+                }
+                deps (config-file.config)
+            }
+
+            {
+                id config-file.surface
+                title "--config FILE, spliced where it appears as --args already is"
+                priority 0
+                implements {
+                    main ([spec:sandbox:req:config-file.splice])
+                }
+                deps (config-file.config)
+            }
+        )
+    }
 )

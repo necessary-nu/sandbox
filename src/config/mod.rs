@@ -27,9 +27,11 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod document;
 mod spawn;
 mod spec;
 
+pub use document::Document;
 pub use spawn::Sandbox;
 use spec::Op;
 pub use spec::{Bind, BindOpts, Namespaces, Overlay, Tmpfs};

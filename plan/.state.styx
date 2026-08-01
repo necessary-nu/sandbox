@@ -46,6 +46,7 @@ derived_priorities (
 
 assertions (
     {id post-port, kind @doing, author "brendan@bbqsrc.net", at 2026-07-24T22:35:29.61579632Z}
+    {id config-file.schema, kind @doing, author "brendan@bbqsrc.net", at 2026-08-01T22:14:30.26435849Z}
 )
 
 impl_evidence (
