@@ -30,6 +30,8 @@ const BPF_RET: u16 = 0x06;
 // `int nr` and `__u32 arch`.
 const NR_OFFSET: u32 = 0;
 const ARCH_OFFSET: u32 = 4;
+// `nr`, `arch` and `instruction_pointer` come first, the last being 64 bits.
+const ARGS_OFFSET: u32 = 16;
 
 // An AUDIT_ARCH_* value is the ELF machine number of the ABI, with a bit for
 // 64-bit and a bit for little-endian. Composing it from the target's own
@@ -107,7 +109,47 @@ pub enum Action {
     KillProcess,
 }
 
+/// The `AUDIT_ARCH_*` value naming the ABI this binary was built for, which is
+/// the one a filter it assembles will match.
+#[must_use]
+pub fn native_audit_arch() -> u32 {
+    NATIVE_AUDIT_ARCH
+}
+
+/// Walk an assembled program the way the kernel would, over a `seccomp_data`
+/// image, and return the `SECCOMP_RET_*` word it arrives at.
+///
+/// Shared with the profile tests, which need to ask what a real call would get
+/// rather than which branches lead where.
+#[cfg(test)]
+pub(crate) fn evaluate(prog: &[libc::sock_filter], data: &[u8; 64]) -> u32 {
+    let mut acc = 0u32;
+    let mut at = 0;
+    for _ in 0..prog.len() {
+        let insn = prog[at];
+        if insn.code == (BPF_RET | BPF_K) {
+            return insn.k;
+        }
+        let step = if insn.code == (BPF_LD | BPF_W | BPF_ABS) {
+            let off = usize::try_from(insn.k).expect("an offset into seccomp_data is small");
+            acc = u32::from_ne_bytes(data[off..off + 4].try_into().expect("four bytes"));
+            0
+        } else {
+            assert_eq!(insn.code, BPF_JMP | BPF_JEQ | BPF_K, "unexpected opcode");
+            if acc == insn.k { insn.jt } else { insn.jf }
+        };
+        at += 1 + usize::from(step);
+    }
+    panic!("program ran off the end without returning");
+}
+
 impl Action {
+    /// The `SECCOMP_RET_*` word this action is expressed as.
+    #[must_use]
+    pub fn ret_word(self) -> u32 {
+        self.ret()
+    }
+
     /// The `SECCOMP_RET_*` word this action is expressed as.
     fn ret(self) -> u32 {
         match self {
@@ -130,14 +172,47 @@ impl Action {
 /// denial.
 const FOREIGN_ARCH: Action = Action::KillProcess;
 
+/// One thing the filter tests for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// The syscall number alone.
+    Syscall { nr: u32, action: Action },
+    /// The syscall number and the low word of one of its arguments.
+    Argument {
+        nr: u32,
+        arg: u8,
+        value: u32,
+        action: Action,
+    },
+}
+
+impl Rule {
+    /// How many instructions this rule assembles into.
+    fn length(self) -> usize {
+        match self {
+            // load nr, compare it
+            Rule::Syscall { .. } => 2,
+            // load nr, compare it, load the argument, compare that
+            Rule::Argument { .. } => 4,
+        }
+    }
+
+    /// What the rule does when it matches.
+    fn action(self) -> Action {
+        match self {
+            Rule::Syscall { action, .. } | Rule::Argument { action, .. } => action,
+        }
+    }
+}
+
 /// A seccomp filter under construction.
 ///
-/// Syscalls are matched in the order they were added, and the first match
-/// decides; a syscall matching no rule gets the default action.
+/// Rules are tested in the order they were added and the first match decides;
+/// a syscall matching no rule gets the default action.
 #[derive(Debug, Clone)]
 pub struct Filter {
     default: Action,
-    rules: Vec<(u32, Action)>,
+    rules: Vec<Rule>,
 }
 
 impl Filter {
@@ -152,7 +227,32 @@ impl Filter {
 
     /// Do `action` to syscall number `nr`.
     pub fn on_syscall(&mut self, nr: u32, action: Action) -> &mut Filter {
-        self.rules.push((nr, action));
+        self.rules.push(Rule::Syscall { nr, action });
+        self
+    }
+
+    /// Do `action` to syscall number `nr` when its argument `arg` (counting
+    /// from zero) has the low 32-bit word `value`.
+    ///
+    /// Only the low word is compared, and for the case this exists to serve --
+    /// an `ioctl` request number -- that is not a shortcut but the correct
+    /// test. The kernel declares the request as `unsigned int`, so it uses the
+    /// low word and discards the rest; a filter that also demanded the high
+    /// word be zero would let `0x1_0000_5412` through while the kernel went on
+    /// to read it as `TIOCSTI`.
+    pub fn on_syscall_argument(
+        &mut self,
+        nr: u32,
+        arg: u8,
+        value: u32,
+        action: Action,
+    ) -> &mut Filter {
+        self.rules.push(Rule::Argument {
+            nr,
+            arg,
+            value,
+            action,
+        });
         self
     }
 
@@ -174,19 +274,28 @@ impl Filter {
         // tests. The default comes first, so that falling off the end of the
         // rules lands on it without needing a jump.
         let mut actions = vec![self.default];
-        for (_, action) in &self.rules {
-            if !actions.contains(action) {
-                actions.push(*action);
+        for rule in &self.rules {
+            if !actions.contains(&rule.action()) {
+                actions.push(rule.action());
             }
         }
         if !actions.contains(&FOREIGN_ARCH) {
             actions.push(FOREIGN_ARCH);
         }
 
-        // [0] load arch, [1] compare it, [2] load nr, then one test per rule.
-        let returns_at = 3 + self.rules.len();
-        let mut prog = Vec::with_capacity(returns_at + actions.len());
+        // Each rule assembles into a self-contained block that starts by
+        // loading what it needs, so no block has to reason about what an
+        // earlier one left in the accumulator. Two instructions of prologue
+        // come first: the arch load and its comparison.
+        let mut starts = Vec::with_capacity(self.rules.len());
+        let mut at = 2;
+        for rule in &self.rules {
+            starts.push(at);
+            at += rule.length();
+        }
+        let returns_at = at;
 
+        let mut prog = Vec::with_capacity(returns_at + actions.len());
         prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, ARCH_OFFSET));
         prog.push(jump(
             BPF_JMP | BPF_JEQ | BPF_K,
@@ -194,16 +303,42 @@ impl Filter {
             0,
             reach(1, returns_at + slot(&actions, FOREIGN_ARCH))?,
         ));
-        prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
 
-        for (index, (nr, action)) in self.rules.iter().enumerate() {
-            let target = returns_at + slot(&actions, *action);
-            prog.push(jump(
-                BPF_JMP | BPF_JEQ | BPF_K,
-                *nr,
-                reach(3 + index, target)?,
-                0,
-            ));
+        for (index, rule) in self.rules.iter().enumerate() {
+            let start = starts[index];
+            let taken = returns_at + slot(&actions, rule.action());
+
+            match *rule {
+                Rule::Syscall { nr, .. } => {
+                    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
+                    prog.push(jump(
+                        BPF_JMP | BPF_JEQ | BPF_K,
+                        nr,
+                        reach(start + 1, taken)?,
+                        0,
+                    ));
+                }
+                Rule::Argument { nr, arg, value, .. } => {
+                    let next = start + rule.length();
+                    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
+                    // A different syscall skips the argument test entirely,
+                    // rather than falling into a comparison against whichever
+                    // argument this rule happens to name.
+                    prog.push(jump(
+                        BPF_JMP | BPF_JEQ | BPF_K,
+                        nr,
+                        0,
+                        reach(start + 1, next)?,
+                    ));
+                    prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, argument_offset(arg)));
+                    prog.push(jump(
+                        BPF_JMP | BPF_JEQ | BPF_K,
+                        value,
+                        reach(start + 3, taken)?,
+                        0,
+                    ));
+                }
+            }
         }
 
         for action in &actions {
@@ -211,6 +346,20 @@ impl Filter {
         }
 
         Ok(prog)
+    }
+}
+
+/// Where the low 32-bit word of syscall argument `arg` sits in
+/// `struct seccomp_data`.
+///
+/// The arguments are six 64-bit words. A big-endian machine keeps the low half
+/// of each in its second word, so the offset moves.
+fn argument_offset(arg: u8) -> u32 {
+    let word = ARGS_OFFSET + 8 * u32::from(arg);
+    if cfg!(target_endian = "little") {
+        word
+    } else {
+        word + 4
     }
 }
 
@@ -347,8 +496,12 @@ mod tests {
         let prog = filter.build().unwrap();
 
         for (index, (_, expected)) in rules.iter().enumerate() {
+            // Plain syscall rules assemble into two instructions each, after
+            // the two-instruction arch prologue, so this rule's comparison is
+            // the second instruction of its own block.
+            let compare_at = 2 + 2 * index + 1;
             // Arch matches (the comparison at [1]); of the rules, only this one.
-            let reached = run(&prog, |at| at == 1 || at == 3 + index);
+            let reached = run(&prog, |at| at == 1 || at == compare_at);
             assert_eq!(
                 reached,
                 expected.ret(),
@@ -369,6 +522,47 @@ mod tests {
 
         // Arch matches at [1]; no rule test matches.
         assert_eq!(run(&prog, |at| at == 1), Action::Errno(99).ret());
+    }
+
+    /// An argument rule fires only for its own syscall. A different syscall
+    /// must skip the argument comparison rather than fall into it, or the rule
+    /// would test whatever that syscall put in the same position.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn an_argument_rule_does_not_fire_for_another_syscall() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall_argument(16, 1, 0x5412, Action::Errno(1));
+        let prog = filter.build().unwrap();
+
+        // Arch matches at [1]; the nr comparison at [3] does not; the argument
+        // comparison at [5] would match if it were ever reached.
+        assert_eq!(run(&prog, |at| at == 1 || at == 5), Action::Allow.ret());
+        // Both match: the rule fires.
+        assert_eq!(run(&prog, |_| true), Action::Errno(1).ret());
+    }
+
+    /// Argument rules sit between plain ones without disturbing either, which
+    /// is the case block offsets get wrong: the two rule kinds are different
+    /// lengths.
+    //
+    // [spec:sandbox:req:seccomp.no-libseccomp/test]
+    #[test]
+    fn rules_of_both_kinds_keep_their_own_offsets() {
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall(10, Action::Errno(1));
+        filter.on_syscall_argument(16, 1, 0x5412, Action::Errno(2));
+        filter.on_syscall(20, Action::Errno(3));
+        let prog = filter.build().unwrap();
+
+        // Blocks: [2..4) plain, [4..8) argument, [8..10) plain.
+        assert_eq!(run(&prog, |at| at == 1 || at == 3), Action::Errno(1).ret());
+        assert_eq!(
+            run(&prog, |at| at == 1 || at == 5 || at == 7),
+            Action::Errno(2).ret(),
+        );
+        assert_eq!(run(&prog, |at| at == 1 || at == 9), Action::Errno(3).ret());
+        assert_eq!(run(&prog, |at| at == 1), Action::Allow.ret());
     }
 
     /// An errno rides in the low 16 bits of the return word, and must not

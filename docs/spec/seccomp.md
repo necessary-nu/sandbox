@@ -71,15 +71,23 @@ line, so that the common case needs no external toolchain.
 > the `dev.tty.legacy_tiocsti` sysctl for this, but it is system-wide and not
 > something a sandbox may assume.
 
-> [spec:sandbox:sem:seccomp.deny-action]
-> A denied syscall fails with `ENOSYS` when it names a facility callers
-> routinely probe for and fall back from — `io_uring_setup` and `userfaultfd`
-> among them — and with `EPERM` otherwise. Denial never terminates the process.
+> [spec:sandbox:sem:seccomp.deny-action+1]
+> A syscall a profile denies fails with `ENOSYS` when it names a facility
+> callers routinely probe for and fall back from — `io_uring_setup` and
+> `userfaultfd` among them — and with `EPERM` otherwise. Denying a syscall
+> named by a profile never terminates the process.
 >
 > `ENOSYS` is what a kernel without the facility returns, so a library that
 > probes gets the answer it already knows how to handle. `EPERM` for the rest
 > keeps the failure legible in strace and in error messages, where a killed
 > process leaves only a signal.
+>
+> The architecture mismatch of
+> `[spec:sandbox:req:seccomp.filter-arch-check]` is not one of these denials
+> and is not bound by this rule. A syscall arriving from a personality the
+> filter was not built for is not a program meeting a policy it can adapt to;
+> it is the one shape a filter bypass takes, and there is no fallback path to
+> keep legible.
 
 ## Composition and selection
 

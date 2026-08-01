@@ -43,6 +43,9 @@ pub mod network;
 /// Path handling at the byte level, for paths the kernel accepts but UTF-8 does
 /// not describe.
 pub mod path;
+/// Built-in seccomp profiles: the filters the sandbox installs without being
+/// handed a program.
+pub mod seccomp_profile;
 /// `SELinux` labelling, implemented directly against selinuxfs and
 /// `/proc/self/attr`.
 pub mod selinux;

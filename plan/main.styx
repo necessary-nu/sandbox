@@ -104,6 +104,14 @@ children (
                             )
                         }
                         deps (seccomp-profile.filter)
+                        log (
+                            {
+                                at 2026-08-01T19:13:12.812122381Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {
