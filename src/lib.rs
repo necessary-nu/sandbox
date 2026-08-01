@@ -18,6 +18,9 @@
 #![warn(clippy::pedantic)]
 #![warn(missing_docs)]
 
+/// `AppArmor`: detecting it, transitioning into a profile, and explaining a
+/// user namespace it refused.
+pub mod apparmor;
 /// Bind mounts, and the `/proc/self/mountinfo` parsing needed to apply mount
 /// flags to a subtree.
 pub mod bind_mount;

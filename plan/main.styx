@@ -260,6 +260,14 @@ children (
                 implements {
                     main ([spec:sandbox:def:apparmor.confinement] [spec:sandbox:req:apparmor.detect-at-runtime])
                 }
+                log (
+                    {
+                        at 2026-08-01T21:23:12.937642784Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
 
             {
