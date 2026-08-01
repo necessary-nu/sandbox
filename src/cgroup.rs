@@ -162,6 +162,24 @@ pub enum ProcessLimit {
 // [spec:sandbox:req:limits.cgroup-delegation+1]
 // [spec:sandbox:sem:limits.cgroup-placement]
 pub fn place(hierarchy: &Hierarchy, name: &str, pid: u32, max: u64) -> Result<Cgroup> {
+    let cgroup = prepare(hierarchy, name, max)?;
+    cgroup.admit(pid).map_err(|e| {
+        Error::with_source(format!("Can't move into {}", cgroup.path().display()), e)
+    })?;
+    Ok(cgroup)
+}
+
+/// Create the cgroup and set its limit, without moving anything into it.
+///
+/// Separate from [`place`] because the process that may create the cgroup and
+/// the process that goes into it are not the same one: the sandbox is cloned
+/// after this and moves itself in, while whoever created it stays outside and
+/// so is able to remove it afterwards.
+///
+/// # Errors
+///
+/// As [`place`], minus the move.
+pub fn prepare(hierarchy: &Hierarchy, name: &str, max: u64) -> Result<Cgroup> {
     if !hierarchy.delegates(PIDS) {
         return Err(Error::new(format!(
             "the {PIDS} controller is not delegated to this cgroup ({})",
@@ -193,9 +211,6 @@ pub fn place(hierarchy: &Hierarchy, name: &str, pid: u32, max: u64) -> Result<Cg
             e,
         )
     })?;
-    cgroup.admit(pid).map_err(|e| {
-        Error::with_source(format!("Can't move into {}", cgroup.path().display()), e)
-    })?;
 
     Ok(cgroup)
 }
@@ -213,8 +228,8 @@ pub fn place(hierarchy: &Hierarchy, name: &str, pid: u32, max: u64) -> Result<Cg
 //
 // [spec:sandbox:req:limits.pids-max]
 #[must_use]
-pub fn limit_processes(hierarchy: &Hierarchy, name: &str, pid: u32, max: u64) -> ProcessLimit {
-    match place(hierarchy, name, pid, max) {
+pub fn limit_processes(hierarchy: &Hierarchy, name: &str, max: u64) -> ProcessLimit {
+    match prepare(hierarchy, name, max) {
         Ok(cgroup) => ProcessLimit::Cgroup(cgroup),
         Err(e) => {
             // Which mechanism is holding the limit is not a detail: one of them
@@ -408,7 +423,7 @@ mod tests {
     #[test]
     fn falling_back_to_the_rlimit_says_so() {
         let fake = FakeHierarchy::new("fallback", "cpu memory");
-        let limit = limit_processes(&fake.hierarchy(), "sandbox", 1, 64);
+        let limit = limit_processes(&fake.hierarchy(), "sandbox", 64);
         assert!(matches!(limit, ProcessLimit::Rlimit));
     }
 
@@ -418,7 +433,7 @@ mod tests {
     #[test]
     fn the_cgroup_is_preferred_when_it_can_be_had() {
         let fake = FakeHierarchy::new("preferred", "cpu memory pids");
-        let limit = limit_processes(&fake.hierarchy(), "sandbox", 1, 64);
+        let limit = limit_processes(&fake.hierarchy(), "sandbox", 64);
         match limit {
             ProcessLimit::Cgroup(cgroup) => {
                 assert_eq!(

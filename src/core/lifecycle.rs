@@ -40,6 +40,8 @@ use super::caps::{
 use super::mount::{close_ops_fd, opt_exec_label_opt, resolve_symlinks_in_ops, setup_newroot};
 use super::seccomp::seccomp_programs_apply;
 use super::state::State;
+use crate::cgroup::{self, Hierarchy, ProcessLimit};
+use crate::limits;
 
 // If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
 // to the current process when our parent dies.
@@ -1355,6 +1357,85 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
     None
 }
 
+/// Make the cgroup the sandbox will run in.
+///
+/// Done before the clone, while `/sys/fs/cgroup` is still the host's and this
+/// process still has the credentials to write it. This process deliberately
+/// stays outside the cgroup it just made: a cgroup holding processes cannot be
+/// removed, so whoever is to remove it afterwards must not be in it.
+///
+/// A cgroup that cannot be had is not a control that went missing — `--limit
+/// nproc` also sets `RLIMIT_NPROC`, which still holds — so this reports which
+/// of the two ended up carrying the limit rather than refusing to continue.
+//
+// [spec:sandbox:sem:limits.apply-order]
+fn prepare_sandbox_cgroup(st: &mut State) {
+    let Some(max) = st.process_limit else {
+        return;
+    };
+
+    let hierarchy = match Hierarchy::current() {
+        Ok(hierarchy) => hierarchy,
+        Err(e) => {
+            utils::warn(&format!(
+                "Limiting processes with RLIMIT_NPROC rather than the cgroup pids \
+                 controller: {e}. RLIMIT_NPROC is counted per uid, so a sandbox \
+                 mapping more than one uid is not held to it."
+            ));
+            return;
+        }
+    };
+
+    let name = format!("sandbox-{}", std::process::id());
+    if let ProcessLimit::Cgroup(cgroup) = cgroup::limit_processes(&hierarchy, &name, max) {
+        st.sandbox_cgroup = Some(cgroup);
+    }
+}
+
+/// Move the sandbox into the cgroup made for it.
+///
+/// This runs in the sandboxed process, after the clone and before the root is
+/// replaced: the cgroup is named by a path under `/sys/fs/cgroup`, which
+/// `pivot_root` is about to put out of reach.
+//
+// [spec:sandbox:sem:limits.apply-order]
+fn join_sandbox_cgroup(st: &mut State) {
+    let Some(cgroup) = &st.sandbox_cgroup else {
+        return;
+    };
+
+    let Err(e) = cgroup.admit(std::process::id()) else {
+        return;
+    };
+
+    // Not fatal, and for the same reason the cgroup being unavailable in the
+    // first place is not: `--limit nproc` also sets RLIMIT_NPROC, so a limit
+    // still holds. The kernel refuses this where the cgroup the sandbox was
+    // started in both holds processes and distributes resources, which is the
+    // ordinary shape of a shell's own scope.
+    utils::warn(&format!(
+        "Limiting processes with RLIMIT_NPROC rather than the cgroup pids \
+         controller: can't join {}: {e}. RLIMIT_NPROC is counted per uid, so a \
+         sandbox mapping more than one uid is not held to it.",
+        cgroup.path().display(),
+    ));
+
+    // Dropping it removes the directory that was made and not used.
+    st.sandbox_cgroup = None;
+}
+
+/// Apply the rlimits named by `--limit`.
+///
+/// Last thing before the filters and the exec, so that nothing in the setup is
+/// held to a limit meant for the command.
+//
+// [spec:sandbox:sem:limits.apply-order]
+fn apply_resource_limits(st: &State) {
+    if let Err(e) = limits::apply(&st.limits) {
+        die(&e.to_string());
+    }
+}
+
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
 /// filters, and exec the command. Only returns if `execvp()` somehow does.
 fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
@@ -1378,6 +1459,8 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     handle_die_with_parent(st);
 
     set_ambient_capabilities(st);
+
+    apply_resource_limits(st);
 
     // Should be the last thing before execve() so filters don't need to handle
     // anything above.
@@ -1513,6 +1596,8 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
 
     let intermediate_pids_sockets = prepare_intermediate_pids(st);
 
+    prepare_sandbox_cgroup(st);
+
     // The boundary. Everything above returns errors for the caller to handle;
     // everything below runs in the sandboxed child, where a half-built sandbox
     // must never reach execve, so failures there end the process.
@@ -1538,6 +1623,8 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
     // Child, in sandbox, privileged in the parent or in the user namespace.
 
     sandbox_wait_and_switch_user(st, child_wait_fd);
+
+    join_sandbox_cgroup(st);
 
     let (ns_uid, ns_gid) = write_child_uid_gid_map(st);
 

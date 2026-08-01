@@ -89,6 +89,14 @@ pub(super) struct State {
     pub(super) opt_pidns_fd: RawFd,
     pub(super) opt_tmp_overlay_count: usize,
     pub(super) opt_not_a_security_boundary: bool,
+    /// Rlimits named by --limit, applied just before the command is executed.
+    pub(super) limits: Vec<crate::limits::Request>,
+    /// The process cap from --limit nproc=N, which the cgroup holds where it
+    /// can and `RLIMIT_NPROC` where it cannot.
+    pub(super) process_limit: Option<u64>,
+    /// The cgroup made for this sandbox. Held by whoever created it so that
+    /// dropping it removes the directory once the sandbox has gone.
+    pub(super) sandbox_cgroup: Option<crate::cgroup::Cgroup>,
 
     // Set if --cap-add or --cap-drop were used
     pub(super) opt_cap_add_or_drop_used: bool,
@@ -149,6 +157,9 @@ impl State {
             opt_pidns_fd: -1,
             opt_tmp_overlay_count: 0,
             opt_not_a_security_boundary: false,
+            limits: Vec::new(),
+            process_limit: None,
+            sandbox_cgroup: None,
 
             opt_cap_add_or_drop_used: false,
             requested_caps: [0, 0],

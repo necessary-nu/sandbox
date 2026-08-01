@@ -210,6 +210,14 @@ children (
                             main ([spec:sandbox:syn:limits.spec] [spec:sandbox:sem:limits.apply-order])
                         }
                         deps (limits.rlimit limits.cgroup)
+                        log (
+                            {
+                                at 2026-08-01T20:43:08.006779258Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
                 )
             }

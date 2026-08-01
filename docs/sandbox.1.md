@@ -419,6 +419,45 @@ Set the permissions of PATH, which must already exist, to the octal MODE.
 
 ### Lockdown options
 
+**`--limit SPEC`**
+
+Set resource limits for the sandboxed command. SPEC is a comma-separated list
+of `name=value` fields:
+
+`nproc`
+: Processes and threads (`RLIMIT_NPROC`).
+
+`nofile`
+: Open file descriptors (`RLIMIT_NOFILE`).
+
+`as`
+: Total address space (`RLIMIT_AS`).
+
+`core`
+: Size of a core dump (`RLIMIT_CORE`).
+
+`fsize`
+: Size of a file the sandbox may create (`RLIMIT_FSIZE`).
+
+A byte-valued limit -- `as`, `core`, `fsize` -- accepts a `K`, `M` or `G`
+suffix, each 1024 times the one before it. Any limit may be `unlimited`. A limit
+the caller does not name is left as inherited.
+
+A limit may only be lowered. Asking for one above the soft limit the sandbox
+inherited is an error, even where the sandbox holds the privilege that would
+permit it: raising one would hand the sandboxed command more resource than the
+invoking process had. Both the soft and the hard limit are set, so the command
+cannot raise back what was taken away.
+
+`nproc` additionally places the sandbox in a cgroup v2 `pids` subtree where one
+can be had, because `RLIMIT_NPROC` is counted per uid within the user namespace
+and so is evaded by a sandbox that maps more than one. Where the cgroup cannot
+be had -- the controller is not delegated, or the cgroup the sandbox was started
+in cannot both hold processes and distribute resources -- `sandbox` says so and
+the rlimit carries the limit alone.
+
+This option can be used multiple times.
+
 **`--seccomp-profile NAME`**
 
 Install a seccomp filter the sandbox builds for itself, selected by name. The

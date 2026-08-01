@@ -93,6 +93,7 @@ const USAGE_BODY: &[&str] = &[
     "    --symlink TARGET:LINK        Create a symlink at LINK pointing at TARGET",
     "    --seccomp FD                 Load and use seccomp rules from FD (repeatable)",
     "    --seccomp-profile NAME       Install a built-in seccomp profile (repeatable)",
+    "    --limit SPEC                 Set resource limits, e.g. nproc=64,as=2G (repeatable)",
     "    --block-fd FD                Block on FD until some data to read is available",
     "    --userns-block-fd FD         Block on FD until the user namespace is ready",
     "    --status-fd FD               Write container status to FD as JSON Lines: one document",
@@ -552,6 +553,12 @@ const OPTS: &[OptSpec] = &[
         name: "seccomp",
         arity: 1,
         short_err: "--seccomp takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "limit",
+        arity: 1,
+        short_err: "--limit takes an argument",
         modifiers: &[],
     },
     OptSpec {
@@ -1529,6 +1536,22 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             // closes it.
             let the_fd = take_fd_arg(parse_fd_arg(&vals[0])?)?;
             seccomp_program_new(st, the_fd);
+        }
+        "limit" => {
+            // Repeatable, and later fields win over earlier ones only in the
+            // sense that both are applied in order -- as with every other
+            // operand option here, the command line is a sequence of
+            // operations rather than a set of settings.
+            let requests = crate::limits::parse(&vals[0])?;
+            for request in &requests {
+                // nproc names the one limit with two mechanisms behind it, so
+                // it is remembered separately as well as being set as a plain
+                // rlimit.
+                if request.limit == crate::limits::Limit::Processes {
+                    st.process_limit = request.value;
+                }
+            }
+            st.limits.extend(requests);
         }
         "seccomp-profile" => {
             // A profile is assembled here and joins the list `--seccomp`

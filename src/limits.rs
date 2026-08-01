@@ -15,6 +15,9 @@
 // what infinity means, so every comparison here is written out rather than
 // derived.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use crate::error::{Error, Result};
@@ -47,6 +50,11 @@ impl Limit {
         }
     }
 
+    /// The limit this name selects.
+    fn from_name(name: &str) -> Option<Limit> {
+        ALL_LIMITS.into_iter().find(|limit| limit.name() == name)
+    }
+
     /// How the limit is named in diagnostics: the short form `ulimit` and
     /// `/proc/self/limits` readers already know.
     fn name(self) -> &'static str {
@@ -70,6 +78,98 @@ pub struct Request {
     /// The soft value to set, or `None` for no limit at all.
     pub value: Option<u64>,
 }
+
+/// Whether a limit is counted in bytes, and so accepts a size suffix.
+fn is_size(limit: Limit) -> bool {
+    match limit {
+        Limit::AddressSpace | Limit::CoreDumpSize | Limit::FileSize => true,
+        Limit::Processes | Limit::OpenFiles => false,
+    }
+}
+
+/// Parse a limit specification: `nproc=64,as=2G,core=unlimited`.
+///
+/// Names are the short forms `ulimit` and `/proc/self/limits` use. A
+/// byte-valued limit takes a `K`, `M` or `G` suffix, each a multiple of 1024 of
+/// the one before it; a count-valued one does not, because a thousand and
+/// twenty-four processes is not a thing anybody means to ask for. Any limit may
+/// be `unlimited`, which is only accepted where the process inherited no limit
+/// of its own.
+///
+/// # Errors
+///
+/// Returns an error naming the field at fault: an unknown limit, a value that
+/// is not a number, a suffix on a limit that is not a size, or a size that
+/// overflows.
+//
+// [spec:sandbox:syn:limits.spec]
+pub fn parse(spec: &OsStr) -> Result<Vec<Request>> {
+    // A limit specification is names and numbers, so it is text; a path would
+    // not be, which is why the rest of this crate keeps paths as bytes.
+    let spec = std::str::from_utf8(spec.as_bytes())
+        .map_err(|_| Error::new("--limit takes a list of name=value fields"))?;
+
+    let mut requests = Vec::new();
+    for field in spec.split(',').filter(|f| !f.is_empty()) {
+        let (name, value) = field
+            .split_once('=')
+            .ok_or_else(|| Error::new(format!("--limit: {field:?} is not name=value")))?;
+
+        let limit = Limit::from_name(name).ok_or_else(|| {
+            let known: Vec<&str> = ALL_LIMITS.iter().map(|l| l.name()).collect();
+            Error::new(format!(
+                "--limit: unknown limit {name:?}; known limits are {}",
+                known.join(", "),
+            ))
+        })?;
+
+        requests.push(Request {
+            limit,
+            value: parse_value(limit, value)?,
+        });
+    }
+
+    Ok(requests)
+}
+
+/// Parse one limit's value, `None` being no limit at all.
+fn parse_value(limit: Limit, value: &str) -> Result<Option<u64>> {
+    if value == "unlimited" {
+        return Ok(None);
+    }
+
+    let (digits, scale) = match value.as_bytes().last() {
+        Some(b'K' | b'k') => (&value[..value.len() - 1], 1024),
+        Some(b'M' | b'm') => (&value[..value.len() - 1], 1024 * 1024),
+        Some(b'G' | b'g') => (&value[..value.len() - 1], 1024 * 1024 * 1024),
+        _ => (value, 1),
+    };
+
+    if scale != 1 && !is_size(limit) {
+        return Err(Error::new(format!(
+            "--limit: {} is a count, not a size, so {value:?} may not carry a suffix",
+            limit.name(),
+        )));
+    }
+
+    let number: u64 = digits
+        .parse()
+        .map_err(|_| Error::new(format!("--limit: {value:?} is not a number")))?;
+
+    number
+        .checked_mul(scale)
+        .ok_or_else(|| Error::new(format!("--limit: {value:?} is too large")))
+        .map(Some)
+}
+
+/// Every limit that can be named, in the order they are listed to the caller.
+const ALL_LIMITS: [Limit; 5] = [
+    Limit::Processes,
+    Limit::OpenFiles,
+    Limit::AddressSpace,
+    Limit::CoreDumpSize,
+    Limit::FileSize,
+];
 
 /// Set every requested limit on the calling process.
 ///
@@ -260,6 +360,62 @@ mod tests {
     fn setting_a_limit_to_its_current_value_is_accepted() {
         let planned = narrowed(&request(Some(1024)), inherited(Some(1024), Some(4096))).unwrap();
         assert_eq!(planned.current, Some(1024));
+    }
+
+    /// The suffixes mean what they do everywhere else, and a count does not
+    /// take one -- a thousand and twenty-four processes is not a request
+    /// anybody means to make.
+    //
+    // [spec:sandbox:syn:limits.spec/test]
+    #[test]
+    fn a_specification_reads_names_numbers_and_suffixes() {
+        let parsed = parse(OsStr::new("nproc=64,as=2G,core=unlimited")).unwrap();
+        assert_eq!(
+            parsed,
+            vec![
+                Request {
+                    limit: Limit::Processes,
+                    value: Some(64)
+                },
+                Request {
+                    limit: Limit::AddressSpace,
+                    value: Some(2 * 1024 * 1024 * 1024)
+                },
+                Request {
+                    limit: Limit::CoreDumpSize,
+                    value: None
+                },
+            ],
+        );
+
+        assert_eq!(
+            parse(OsStr::new("fsize=512K")).unwrap()[0].value,
+            Some(512 * 1024),
+        );
+    }
+
+    /// Every way a specification can be wrong names the field at fault.
+    //
+    // [spec:sandbox:syn:limits.spec/test]
+    #[test]
+    fn a_malformed_specification_says_which_field_is_wrong() {
+        let e = parse(OsStr::new("nonesuch=1")).unwrap_err().to_string();
+        assert!(e.contains("nonesuch") && e.contains("nproc"), "{e}");
+
+        let e = parse(OsStr::new("nproc")).unwrap_err().to_string();
+        assert!(e.contains("name=value"), "{e}");
+
+        let e = parse(OsStr::new("nproc=64M")).unwrap_err().to_string();
+        assert!(e.contains("count, not a size"), "{e}");
+
+        let e = parse(OsStr::new("as=lots")).unwrap_err().to_string();
+        assert!(e.contains("not a number"), "{e}");
+
+        // 2^34 gibibytes is 2^64 bytes, which the multiplication cannot hold.
+        let e = parse(OsStr::new("as=17179869184G"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("too large"), "{e}");
     }
 
     /// `Option`'s derived ordering puts `None` first, which would read
