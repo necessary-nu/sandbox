@@ -121,6 +121,14 @@ children (
                         implements {
                             main ([spec:sandbox:def:limits.rlimit-set] [spec:sandbox:req:limits.lower-only])
                         }
+                        log (
+                            {
+                                at 2026-08-01T18:56:48.705483751Z
+                                author "brendan@bbqsrc.net"
+                                kind @status
+                                text "Todo → Doing (nplan start)"
+                            }
+                        )
                     }
 
                     {

@@ -29,6 +29,9 @@ pub mod config;
 /// line and the sandboxed process.
 pub mod core;
 pub mod error;
+/// Resource limits, which bound what the sandbox may consume rather than what
+/// it may reach.
+pub mod limits;
 /// Diagnostics: the `tracing` subscriber that renders everything the sandbox
 /// writes to stderr.
 pub mod log;
