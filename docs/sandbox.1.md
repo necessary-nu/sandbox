@@ -72,6 +72,45 @@ if they had been written there, so a file may end with the command to run.
 Anything written after `--args` on the command line follows the file's
 arguments. An arguments file may not itself contain `--args`.
 
+**`--config FILE`**
+
+Read a sandbox description from a TOML file. The document's settings and
+operations take effect where `--config` appears, exactly as though they had been
+written at that point on the command line, which is what `--args` already does.
+
+There is therefore no precedence between a document and the options around it:
+they compose in the order they are written. An option written after the
+`--config` comes after the document's operations, and one written before comes
+before.
+
+Operations are a single array of tables, each carrying a `kind`, because their
+order is part of what they mean:
+
+    [sandbox]
+    unshare = ["user", "pid", "net"]
+    hostname = "example"
+
+    [[op]]
+    kind = "bind"
+    src = "/usr"
+    dst = "/usr"
+    opts = ["ro"]
+
+    [[op]]
+    kind = "tmpfs"
+    dst = "/tmp"
+
+A document cannot name a file descriptor or the command to run. A descriptor
+number belongs to the process that opened it and means something different on
+every invocation, so `--file`, `--bind-data` and the descriptor options stay on
+the command line. The command is excluded so that handing someone a
+configuration file is not the same as handing them a program.
+
+An unknown key is an error rather than being ignored, since a misspelled key in
+a file describing a sandbox is a restriction that silently is not there. Paths
+in a document are UTF-8, TOML being UTF-8; the command line still accepts the
+arbitrary bytes Linux allows in a path.
+
 **`--argv0 VALUE`**
 
 Set `argv[0]` to the value VALUE before running the program.

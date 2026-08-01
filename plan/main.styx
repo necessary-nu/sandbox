@@ -431,6 +431,14 @@ children (
                     main ([spec:sandbox:req:config-file.splice])
                 }
                 deps (config-file.config)
+                log (
+                    {
+                        at 2026-08-01T22:25:23.397506231Z
+                        author "brendan@bbqsrc.net"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
         )
     }

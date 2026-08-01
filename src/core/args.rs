@@ -35,6 +35,7 @@ const USAGE_BODY: &[&str] = &[
     "    --completions SHELL          Print a completion script for SHELL (bash, zsh, fish,",
     "                                 elvish or powershell) and exit",
     "    --args FD                    Parse NUL-separated args from FD",
+    "    --config FILE                Read a sandbox description from a TOML file",
     "    --argv0 VALUE                Set argv[0] to the value VALUE before running the program",
     "    --level-prefix               Prepend e.g. <3> to diagnostic messages",
     "    --verbose, -v                Report more; repeat for more still. Steps up from",
@@ -846,6 +847,31 @@ fn print_completions_and_exit(shell: &OsStr) -> Result<()> {
     process::exit(0);
 }
 
+/// The arguments a configuration document stands for.
+///
+/// The document is turned into a `Config` and thence into the arguments the
+/// parser reads, so nothing here interprets an option: this is the same vector
+/// the caller could have typed.
+//
+// [spec:sandbox:req:config-file.splice]
+fn config_file_args(path: &std::path::Path) -> Result<Vec<OsString>> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::with_source(format!("Can't read {}", path.display()), e))?;
+
+    let mut produced = crate::config::Document::parse(&text, path)?
+        .into_config()?
+        .to_args();
+
+    // `to_args` ends with the `--` that separates options from a command. A
+    // document has no command, and splicing that terminator in would end option
+    // parsing wherever the --config happened to sit.
+    if produced.last().is_some_and(|last| last == "--") {
+        produced.pop();
+    }
+
+    Ok(produced)
+}
+
 // Flatten the token stream: an `--args FD` is replaced by the tokens read from
 // that descriptor, in place, so an option is treated the same wherever it was
 // written. `in_file` marks the recursive call, which exists only to reject a
@@ -947,6 +973,28 @@ fn expand_args(
             }
 
             expand_args(st, &data_argv, true, total_parsed_argc, out)?;
+
+            i += 2;
+        } else if a == "--config" {
+            if remaining < 2 {
+                return Err(Error::new("--config takes an argument"));
+            }
+
+            // Spliced here, exactly as --args is, so a document and the options
+            // around it compose in the order they are written and there is no
+            // precedence model to invent.
+            //
+            // [spec:sandbox:req:config-file.splice]
+            let produced = config_file_args(std::path::Path::new(&argv[i + 1]))?;
+
+            *total_parsed_argc += produced.len();
+            if *total_parsed_argc > MAX_ARGS {
+                return Err(Error::new(format!(
+                    "Exceeded maximum number of arguments {MAX_ARGS}"
+                )));
+            }
+
+            expand_args(st, &produced, true, total_parsed_argc, out)?;
 
             i += 2;
         } else if a == "--" {
