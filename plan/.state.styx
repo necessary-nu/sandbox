@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-01T19:11:04.335123956Z
+last_sync_at 2026-08-01T19:21:21.16635477Z
 
 rule_versions (
     {id hardening.no-silent-degradation, version 0}
@@ -21,7 +21,7 @@ rule_versions (
     {id limits.spec, version 0}
     {id seccomp.composition, version 0}
     {id seccomp.default-denies, version 0}
-    {id seccomp.deny-action, version 0}
+    {id seccomp.deny-action, version 1}
     {id seccomp.filter-arch-check, version 0}
     {id seccomp.io-uring, version 0}
     {id seccomp.no-libseccomp, version 0}
@@ -50,11 +50,30 @@ impl_evidence (
         {id limits.lower-only, version 0}
         {id limits.rlimit-set, version 0}
     )}
+    {id seccomp-profile.default, covered_rules (
+        seccomp.default-denies
+        seccomp.deny-action
+        seccomp.io-uring
+        seccomp.tty-injection
+    ), covered_claims (
+        {impl_name main, rule seccomp.default-denies}
+        {impl_name main, rule seccomp.deny-action}
+        {impl_name main, rule seccomp.io-uring}
+        {impl_name main, rule seccomp.tty-injection}
+    ), rule_versions_seen (
+        {id seccomp.default-denies, version 0}
+        {id seccomp.deny-action, version 1}
+        {id seccomp.io-uring, version 0}
+        {id seccomp.tty-injection, version 0}
+    )}
     {id seccomp-profile.filter, covered_rules (
         seccomp.filter-arch-check
         seccomp.no-libseccomp
     ), covered_claims (
         {impl_name main, rule seccomp.filter-arch-check}
         {impl_name main, rule seccomp.no-libseccomp}
+    ), rule_versions_seen (
+        {id seccomp.filter-arch-check, version 0}
+        {id seccomp.no-libseccomp, version 0}
     )}
 )

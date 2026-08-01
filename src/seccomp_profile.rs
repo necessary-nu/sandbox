@@ -17,8 +17,8 @@ use crate::error::Result;
 ///
 /// A profile is a floor, not a policy language: it names a fixed set of
 /// denials, and a caller who needs something else supplies their own program.
-///
-/// [spec:sandbox:def:seccomp.profile]
+//
+// [spec:sandbox:def:seccomp.profile]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
     /// Denies the syscalls that are known routes out of a namespace sandbox,
