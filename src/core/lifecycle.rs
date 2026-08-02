@@ -933,14 +933,7 @@ fn run_monitor_parent(
     }
 
     if st.opt_userns_block_fd != -1 {
-        let mut b = [0u8; 1];
-        // SAFETY: the fd is ours, stays open across the read, and is not used
-        // after the close.
-        unsafe {
-            let fd = BorrowedFd::borrow_raw(st.opt_userns_block_fd);
-            let _ = retry_on_intr(|| rustix::io::read(fd, &mut b));
-            libc::close(st.opt_userns_block_fd);
-        }
+        wait_on_barrier(st.opt_userns_block_fd, "--userns-block-fd");
     }
 
     // Let child run now that the uid maps are set up
@@ -1002,9 +995,27 @@ fn sandbox_wait_and_switch_user(st: &State, child_wait_fd: OwnedFd) {
         }
     }
 
-    // Wait for the parent to init uid/gid maps and drop caps
+    // Wait for the parent to init uid/gid maps and drop caps.
+    //
+    // This one is not a caller's barrier but our own handshake, over an
+    // eventfd that carries exactly eight bytes. Anything else -- an error, or
+    // a short read -- means the parent did not signal, and carrying on would
+    // set the sandbox up as though credentials had been established when they
+    // have not.
+    //
+    // [spec:sandbox:req:sync.barriers-fail-closed]
     let mut wval = [0u8; 8];
-    let _res = rustix::io::read(child_wait_fd.as_fd(), &mut wval);
+    match retry_on_intr(|| rustix::io::read(child_wait_fd.as_fd(), &mut wval)) {
+        Ok(8) => {}
+        Ok(short) => die(&format!(
+            "Unexpected short read of {short} bytes waiting for the parent to \
+             set up the uid and gid maps"
+        )),
+        Err(e) => die_with_error(
+            "Can't wait for the parent to set up the uid and gid maps",
+            io::Error::from(e),
+        ),
+    }
     // Closes it, as the C did right after the read.
     drop(child_wait_fd);
 
@@ -1267,17 +1278,43 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
     }
 }
 
+/// Wait on a descriptor the caller gave us as a barrier, and die if waiting
+/// itself failed.
+///
+/// End-of-file releases the wait: both `--block-fd` and `--userns-block-fd` are
+/// documented as waiting until data is available, and a caller closing the
+/// write end rather than writing to it is an established way to say "go". An
+/// *error* is a different thing, and used to be indistinguishable from either:
+/// the read result was discarded, so a descriptor that could not be read left
+/// setup running on as though the barrier had been satisfied. For
+/// `--userns-block-fd` that means continuing as though `newuidmap` had finished
+/// when nothing was ever heard from it.
+//
+// [spec:sandbox:req:sync.barriers-fail-closed]
+fn wait_on_barrier(fd: RawFd, option: &str) {
+    let mut b = [0u8; 1];
+    // SAFETY: the fd is ours and stays open across the read; the borrow does
+    // not outlive it, and the close below is the only other use.
+    let result = unsafe {
+        let borrowed = BorrowedFd::borrow_raw(fd);
+        retry_on_intr(|| rustix::io::read(borrowed, &mut b))
+    };
+
+    if let Err(e) = result {
+        die_with_error(&format!("Can't wait on {option}"), io::Error::from(e));
+    }
+
+    // SAFETY: the descriptor is ours, was open for the read above, and is not
+    // referred to again.
+    unsafe {
+        libc::close(fd);
+    }
+}
+
 /// Block on --block-fd if given, then take ownership of the --seccomp program.
 fn wait_block_fd_and_load_seccomp(st: &mut State) {
     if st.opt_block_fd != -1 {
-        let mut b = [0u8; 1];
-        // SAFETY: the fd is ours, stays open across the read, and is not used
-        // after the close.
-        unsafe {
-            let fd = BorrowedFd::borrow_raw(st.opt_block_fd);
-            let _ = retry_on_intr(|| rustix::io::read(fd, &mut b));
-            libc::close(st.opt_block_fd);
-        }
+        wait_on_barrier(st.opt_block_fd, "--block-fd");
     }
 }
 

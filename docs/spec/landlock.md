@@ -47,6 +47,26 @@ so "outbound 443 only" has until now had no formulation in this tool.
 > were dropped. Best-effort enforcement is a legitimate thing to want; being
 > unable to tell whether you got it is not.
 
+> [spec:sandbox:req:landlock.newer-abi-reported]
+> A running kernel whose Landlock ABI is newer than the highest this build
+> knows MUST be reported.
+>
+> A ruleset denies only the rights it declares as *handled*, and a build can
+> only declare the rights whose bits it was compiled knowing. So on a kernel
+> newer than the build, any access right invented since is unhandled, and
+> therefore unrestricted — on exactly the kernels a reader would assume are
+> better protected than the old ones this specification spends its time
+> worrying about.
+>
+> Nothing else says so. Every right the caller asked for is granted, the
+> ruleset is created, and the sandbox reports success; the gap is in what
+> nobody asked for because nobody knew to.
+>
+> A warning, not a refusal, and this is the one place that direction is right.
+> Running on a newer kernel is the normal case and everything requested is in
+> force. Refusing would make a security tool stop working as its dependencies
+> improve, which teaches people to pin old kernels.
+
 ## Filesystem rights
 
 > [spec:sandbox:req:landlock.fs-rights]

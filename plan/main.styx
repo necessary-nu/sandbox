@@ -25,6 +25,14 @@ children (
                     main ([spec:sandbox:req:config.paths-round-trip] [spec:sandbox:req:fd.consumed-once] [spec:sandbox:req:fd.inheritance])
                 }
             }
+
+            {
+                id post-port.fail-closed
+                title "Fail closed on a barrier that cannot be waited on, and report a Landlock ABI newer than this build"
+                implements {
+                    main ([spec:sandbox:req:sync.barriers-fail-closed] [spec:sandbox:req:landlock.newer-abi-reported])
+                }
+            }
         )
         log (
             {

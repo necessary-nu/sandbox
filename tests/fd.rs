@@ -105,3 +105,54 @@ fn close_fds_closes_what_the_caller_left_open() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A barrier the caller asked for and that could not be waited on is fatal.
+/// Discarding the read result made an unreadable descriptor indistinguishable
+/// from a satisfied barrier, so setup ran on as though the caller had said go.
+//
+// [spec:sandbox:req:sync.barriers-fail-closed/test]
+#[test]
+fn a_barrier_that_cannot_be_read_stops_the_sandbox() {
+    // Write-only: the read the barrier performs fails with EBADF rather than
+    // blocking or returning data.
+    let script = format!(
+        "exec 8>/dev/null && exec {} --bind /:/ --block-fd 8 -- /bin/true",
+        common::sandbox_bin(),
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .expect("spawn sh");
+
+    assert!(
+        !out.status.success(),
+        "a barrier that could not be read was treated as satisfied",
+    );
+    let err = common::stderr(&out);
+    assert!(err.contains("--block-fd"), "{err}");
+}
+
+/// Closing the write end still releases the wait, which is how a caller says
+/// "go" without writing and has always worked. Errors are the thing that
+/// changed, not end-of-file.
+//
+// [spec:sandbox:req:sync.barriers-fail-closed/test]
+#[test]
+fn closing_a_barrier_still_releases_it() {
+    // A pipe whose write end is closed immediately: the read sees EOF.
+    let script = format!(
+        "exec {} --bind /:/ --block-fd 8 -- /bin/echo released 8< /dev/null",
+        common::sandbox_bin(),
+    );
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .expect("spawn sh");
+
+    assert_eq!(
+        common::stdout(&out).trim(),
+        "released",
+        "stderr: {}",
+        common::stderr(&out),
+    );
+}

@@ -81,6 +81,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tracing_subscriber::fmt::MakeWriter;
 
+    // Shared with landlock's tests, which need the same thing and would
+    // otherwise grow a second copy that drifts.
     /// A writer the test can still read after the subscriber has dropped it.
     ///
     /// `Arc<Mutex<Vec<u8>>>` is not itself a `MakeWriter`: the blanket impl for

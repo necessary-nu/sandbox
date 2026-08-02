@@ -100,6 +100,13 @@ const FS_V1: FsAccess = FsAccess::EXECUTE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Abi(u32);
 
+/// The highest Landlock ABI this build knows the rights of.
+///
+/// Bump it with the rights, never on its own: it is what decides whether a
+/// kernel is newer than this build, and saying "we know v9" without knowing
+/// v9's rights would silence the very warning that matters.
+const HIGHEST_KNOWN_ABI: u32 = 6;
+
 impl Abi {
     /// Ask the running kernel which ABI it implements.
     ///
@@ -190,6 +197,28 @@ pub fn narrow_to(
     net: NetAccess,
     enforcement: Enforcement,
 ) -> Result<Enforceable> {
+    // A kernel newer than this build enforces only the rights this build knows
+    // to ask for. Landlock denies what a ruleset declares as *handled*, so a
+    // right added after this was compiled is not restricted at all -- on
+    // exactly the kernels a reader would assume are better protected. Nothing
+    // else reports this: the ruleset is created, every requested right is
+    // granted, and the sandbox looks entirely successful.
+    //
+    // A warning rather than a refusal. Running on a newer kernel is normal and
+    // the restrictions asked for are all in force; what is missing is whatever
+    // was invented since, which the caller did not ask for and cannot name.
+    //
+    // [spec:sandbox:req:landlock.newer-abi-reported]
+    if abi.number() > HIGHEST_KNOWN_ABI {
+        crate::utils::warn(&format!(
+            "The kernel's Landlock ABI is v{}, newer than the v{HIGHEST_KNOWN_ABI} \
+             this build knows. Everything asked for is enforced, but any access \
+             right added after v{HIGHEST_KNOWN_ABI} is not restricted, because a \
+             ruleset only denies the rights it declares as handled.",
+            abi.number(),
+        ));
+    }
+
     let dropped_fs = fs.difference(abi.fs_rights());
     let dropped_net = net.difference(abi.net_rights());
 
@@ -589,6 +618,75 @@ impl Ruleset {
 
 #[cfg(test)]
 mod tests {
+    /// A kernel newer than this build enforces only the rights this build knows
+    /// to ask for -- everything invented since is unhandled, and Landlock only
+    /// denies what a ruleset handles. Nothing else reports it: the ruleset is
+    /// created and every requested right is granted, so the sandbox looks
+    /// entirely successful.
+    //
+    // [spec:sandbox:req:landlock.newer-abi-reported/test]
+    #[test]
+    fn a_kernel_newer_than_this_build_is_reported() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("no panic held the lock").write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl MakeWriter<'_> for Capture {
+            type Writer = Capture;
+            fn make_writer(&self) -> Capture {
+                self.clone()
+            }
+        }
+
+        let captured = |body: &dyn Fn()| {
+            let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(capture.clone())
+                .with_ansi(false)
+                .finish();
+            tracing::subscriber::with_default(subscriber, body);
+            let written = capture.0.lock().expect("no panic held the lock").clone();
+            String::from_utf8(written).expect("diagnostics are UTF-8")
+        };
+
+        // Newer than this build knows: warned about, and still enforced.
+        let newer = Abi(HIGHEST_KNOWN_ABI + 3);
+        let out = captured(&|| {
+            let got = narrow_to(
+                newer,
+                FsAccess::READ_FILE,
+                NetAccess::empty(),
+                Enforcement::Required,
+            )
+            .expect("a newer kernel still enforces what was asked for");
+            assert!(got.fs.contains(FsAccess::READ_FILE));
+        });
+        assert!(out.contains(&format!("v{}", newer.number())), "{out}");
+        assert!(out.contains("not restricted"), "{out}");
+
+        // The highest known version is not newer than itself.
+        let known = Abi(HIGHEST_KNOWN_ABI);
+        let out = captured(&|| {
+            let _ = narrow_to(
+                known,
+                FsAccess::READ_FILE,
+                NetAccess::empty(),
+                Enforcement::Required,
+            );
+        });
+        assert!(!out.contains("newer than"), "{out}");
+    }
+
     use super::*;
 
     /// The mask is computed from the negotiated version, not from what this
