@@ -32,6 +32,12 @@ Linux, and Rust 1.88 or later. Edition 2024 alone would only need 1.85; the
 floor is let-chains. CI builds on exactly 1.88, so this is a checked number
 rather than a guess.
 
+There is no minimum kernel version, deliberately. The base sandbox needs
+nothing newer than Linux 3.19; each hardening control asks the running kernel
+what it can do and refuses loudly if the answer is not enough — `--close-fds`
+wants 5.9, Landlock 5.13, and `--unshare cgroup` 4.6. The man page has the
+table.
+
 ```sh
 cargo install --locked --git https://github.com/necessary-nu/sandbox
 ```

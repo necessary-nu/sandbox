@@ -1667,11 +1667,15 @@ fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
     // [spec:sandbox:req:hardening.no-silent-degradation]
     if let Err(e) = result {
         let enforcement = Enforcement::from_flag(st.opt_not_a_security_boundary);
-        if let Err(e) = hardening::not_applied(
-            enforcement,
-            "--close-fds",
-            &format!("close_range failed: {e}"),
-        ) {
+        // ENOSYS is worth naming rather than passing through as "Function not
+        // implemented", which sends the reader looking for a bug in the
+        // sandbox rather than at their kernel version.
+        let reason = if e.raw_os_error() == Some(libc::ENOSYS) {
+            "the kernel has no close_range(2), which arrived in Linux 5.9".to_owned()
+        } else {
+            format!("close_range failed: {e}")
+        };
+        if let Err(e) = hardening::not_applied(enforcement, "--close-fds", &reason) {
             die(&e.to_string());
         }
     }

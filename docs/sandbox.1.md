@@ -717,8 +717,9 @@ the fact.
 
 The descriptors are closed with `close_range(2)` rather than by reading
 `/proc/self/fd`, so it does not matter what the sandbox has mounted at `/proc`
-or whether it has one at all. If the kernel cannot do it, the sandbox stops
-rather than running the command with the descriptors still open.
+or whether it has one at all. That syscall arrived in Linux 5.9; on an older
+kernel this option says so and the sandbox stops, rather than running the
+command with the descriptors still open.
 
 **`--new-session`**
 
@@ -804,6 +805,32 @@ failure regardless of this option.
 Used as the cwd in the sandbox if `--chdir` has not been explicitly specified
 and the current cwd is not present inside the sandbox. The `--setenv` option
 can be used to override the value that is used here.
+
+## Kernel requirements
+
+There is no single minimum kernel version. The base sandbox — namespaces,
+mounts, `pivot_root`, seccomp — has needed nothing newer than Linux 3.19 for a
+decade. What varies is the optional hardening, and rather than declare a floor
+that would be wrong for most invocations, each control asks the running kernel
+what it can do and says what it got:
+
+| Feature | Needs | If absent |
+|---|---|---|
+| `--unshare cgroup` | 4.6 | Refused, or skipped with `--unshare:try` |
+| `--limit nproc` via `pids.max` | cgroup v2, delegated | Falls back to `RLIMIT_NPROC`, with a warning saying so |
+| `--close-fds` | 5.9 (`close_range`) | Refused, naming the version |
+| `--landlock`, `--landlock-tcp` | 5.13; ABI v4 for ports | Refused, naming the rights that were lost |
+| `--apparmor-profile` | `AppArmor` enabled and the profile loaded | Refused, naming which |
+
+A control the caller asked for and the kernel cannot provide is fatal, because
+these have no observable effect when they work and a sandbox quietly missing
+one is a sandbox you would trust. `--not-a-security-boundary` turns each of
+those refusals into a warning.
+
+A Landlock ABI *newer* than this build knows is warned about rather than
+refused: everything asked for is enforced, but a right added to Landlock since
+this was compiled is not restricted, because a ruleset only denies the rights it
+declares as handled.
 
 ## Exit status
 
