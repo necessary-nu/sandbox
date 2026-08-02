@@ -6,17 +6,17 @@ use crate::{bind_mount, utils};
 use bind_mount::{BindOptions, bind_mount, die_with_bind_result};
 use utils::{
     copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
-    ensure_dir, ensure_file, get_file_mode, get_newroot_path, get_oldroot_path, mkdir_with_parents,
-    path_append, path_bytes, path_child, readlink_malloc,
+    ensure_dir, ensure_file, get_file_mode, get_newroot_path, get_oldroot_path, path_append,
+    path_bytes, path_child, readlink_malloc,
 };
 
 use std::ffi::{CStr, CString, OsStr, c_char};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    Access, Mode, OFlags, access, chmod, fchmod, fstat, lstat, mkdir, symlink, unlink,
+    Access, Mode, OFlags, access, chmod, fchmod, fstat, lstat, mkdir, open, symlink, unlink,
 };
 use rustix::mount::{MountFlags, mount};
 
@@ -648,11 +648,56 @@ fn create_dest_parents(st: &State, i: usize, op_dest: &Path) -> PathBuf {
         parent_mode &= !0o005;
     }
 
-    let d = get_newroot_path(op_dest);
-    mkdir_with_parents(&d, parent_mode, false).unwrap_or_else(|e| {
-        die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()), e)
-    });
-    d
+    dest_path_in_root(st, op_dest, parent_mode)
+}
+
+/// The path an op should act on for its destination, with everything above the
+/// last component already resolved as though the sandbox were the root.
+///
+/// Setup runs before the sandbox becomes the root, so `/newroot/<dest>` is
+/// resolved by the kernel against the *setup* root -- where `/oldroot` is the
+/// host. A symlink inside the sandbox pointing outside it therefore redirects
+/// the operation onto the host, and the path can be absolute and free of `..`
+/// while doing so, which is why inspecting the text does not help.
+///
+/// So the parents are created and resolved scoped, and what comes back names
+/// the resolved directory by descriptor with a single component after it. The
+/// kernel has nothing left to traverse: the one name that remains cannot climb
+/// anywhere, and everything before it was resolved with the sandbox as the
+/// root.
+//
+// [spec:sandbox:req:mount.destination-stays-inside]
+fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> PathBuf {
+    let newroot = rustix::io::retry_on_intr(|| {
+        open(
+            Path::new("/newroot"),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })
+    .unwrap_or_else(|e| die_with_error("Can't open /newroot", io::Error::from(e)));
+
+    let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
+    let parent = utils::mkdir_with_parents_in_root(newroot.as_fd(), rel, parent_mode, false)
+        .unwrap_or_else(|e| {
+            die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()), e)
+        });
+
+    let Some(last) = rel.file_name() else {
+        // The destination is the sandbox root itself, which has no last
+        // component to resolve and no parent to escape through.
+        return get_newroot_path(op_dest);
+    };
+
+    // Named through this process's own /proc, which during setup is the host's
+    // and lives under /oldroot. The descriptor is leaked deliberately: the path
+    // has to stay valid for as long as the op that was handed it, and setup
+    // ends in execve.
+    let fd = parent.into_raw_fd();
+    let mut path = PathBuf::from(format!("/oldroot/proc/self/fd/{fd}"));
+    path.push(last);
+    let _ = st;
+    path
 }
 
 pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {

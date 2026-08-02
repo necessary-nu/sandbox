@@ -32,7 +32,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use rustix::fs::{Dir, Mode, OFlags};
+use rustix::fs::{Dir, Mode, OFlags, ResolveFlags};
 use rustix::io::retry_on_intr;
 use rustix::net::{
     AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer,
@@ -531,55 +531,179 @@ pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> io::Result<()> {
     }
 }
 
-/// Create every missing directory along `pathname`, and the final component
-/// too if `create_last`.
+/// Create every directory along `rel` beneath `root`, resolving as though
+/// `root` were `/`.
+///
+/// The counterpart to [`resolve_in_root`] for the side that has to create what
+/// it names. Each prefix is resolved scoped before the next component is made
+/// under it, so a symlink met on the way is followed only where it leads back
+/// inside the sandbox.
 ///
 /// # Errors
 ///
-/// Returns `EINVAL` for an empty path, or the first [`ensure_dir`] error along
-/// the way.
-pub fn mkdir_with_parents(
-    pathname: &Path,
+/// Returns the error from resolving or creating any component.
+pub fn mkdir_with_parents_in_root(
+    root: BorrowedFd<'_>,
+    rel: &Path,
     mode: libc::mode_t,
     create_last: bool,
-) -> io::Result<()> {
-    // The C code worked on a mutable copy of the path, NUL-terminating it at
-    // the separator it had reached and handing that prefix to ensure_dir();
-    // here the prefix is simply a subslice of the path's bytes.
-    let fn_ = path_bytes(pathname);
-    if fn_.is_empty() {
-        return Err(io::Error::from_raw_os_error(libc::EINVAL));
-    }
+) -> io::Result<OwnedFd> {
+    use std::path::Component;
 
-    let mut p = 0usize;
-    while p < fn_.len() && fn_[p] == b'/' {
-        p += 1;
-    }
+    let names: Vec<&std::ffi::OsStr> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
 
-    loop {
-        while p < fn_.len() && fn_[p] != b'/' {
-            p += 1;
-        }
+    let mut cur: OwnedFd = retry_on_intr(|| {
+        rustix::fs::openat(
+            root,
+            c".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })?;
 
-        let at_end = p >= fn_.len();
+    let make = if create_last {
+        names.len()
+    } else {
+        names.len().saturating_sub(1)
+    };
 
-        if !create_last && at_end {
+    for (i, name) in names.iter().enumerate() {
+        if i >= make {
             break;
         }
-
-        let elem = path_from_bytes(&fn_[..p]);
-        ensure_dir(elem, mode)?;
-
-        if at_end {
-            break;
+        // EEXIST is the ordinary case: most of a destination's parents are
+        // already there. Anything else is the caller's problem to hear about.
+        match retry_on_intr(|| {
+            rustix::fs::mkdirat(cur.as_fd(), *name, Mode::from_bits_truncate(mode))
+        }) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
         }
-        p += 1;
-        while p < fn_.len() && fn_[p] == b'/' {
-            p += 1;
+
+        // Resolved scoped rather than opened with NOFOLLOW: a symlink that
+        // stays inside the sandbox is a legitimate thing to route a
+        // destination through, and one that does not is clamped rather than
+        // followed.
+        cur = resolve_in_root(
+            cur.as_fd(),
+            Path::new(name),
+            OFlags::PATH | OFlags::DIRECTORY,
+        )?;
+    }
+
+    Ok(cur)
+}
+
+/// Resolve `rel` with `root` as the resolution root, creating nothing.
+///
+/// This is the primitive the whole destination side rests on. Setup runs before
+/// the sandbox becomes the root, so a path under `/newroot` is resolved by the
+/// kernel against the *setup* process's root -- where `/oldroot` is the host's
+/// filesystem. A symlink inside the sandbox pointing at `/oldroot/...`, or
+/// climbing out with `..`, therefore redirects the operation onto the host, and
+/// no amount of inspecting the path text catches it: the path can be absolute,
+/// contain no `..`, and still land outside.
+///
+/// `RESOLVE_IN_ROOT` makes the kernel resolve as though `root` were `/`, which
+/// is both the safe reading and the obviously correct one -- a symlink to
+/// `/etc` inside a sandbox means the sandbox's `/etc`, exactly as it would
+/// under `chroot`. Escapes stop being something to detect and become something
+/// that cannot be expressed.
+///
+/// # Errors
+///
+/// Returns the error from `openat2`, or from the fallback walk below.
+pub fn resolve_in_root(root: BorrowedFd<'_>, rel: &Path, oflags: OFlags) -> io::Result<OwnedFd> {
+    // A leading slash would be resolved against `root` anyway under IN_ROOT,
+    // but openat2 rejects an absolute path with a dirfd, so it goes first.
+    let rel = strip_leading_slashes(rel);
+
+    match retry_on_intr(|| {
+        rustix::fs::openat2(
+            root,
+            rel,
+            oflags | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT,
+        )
+    }) {
+        Ok(fd) => Ok(fd),
+        // openat2 arrived in Linux 5.6. Older kernels get the conservative
+        // reading rather than a weaker one: see `resolve_without_symlinks`.
+        Err(e) if e == rustix::io::Errno::NOSYS => resolve_without_symlinks(root, rel, oflags),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What [`resolve_in_root`] does on a kernel without `openat2`: walk the
+/// components, refusing to traverse a symlink at all.
+///
+/// Stricter than `RESOLVE_IN_ROOT`, which follows a symlink that stays inside
+/// the sandbox. That costs a destination routed through a symlink the sandbox
+/// itself created, which is rare, and it costs it loudly -- rather than costing
+/// the guarantee, which is what following symlinks unscoped would do. The
+/// alternative to being strict here is being wrong here.
+fn resolve_without_symlinks(
+    root: BorrowedFd<'_>,
+    rel: &Path,
+    oflags: OFlags,
+) -> io::Result<OwnedFd> {
+    use std::path::Component;
+
+    let mut cur: OwnedFd = retry_on_intr(|| {
+        rustix::fs::openat(
+            root,
+            c".",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })?;
+
+    let mut components: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::Normal(name) => components.push(name),
+            // `..` is clamped at the root, as IN_ROOT clamps it.
+            Component::ParentDir => {
+                components.pop();
+            }
+            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
 
-    Ok(())
+    for (i, name) in components.iter().enumerate() {
+        let last = i + 1 == components.len();
+        let flags = if last {
+            oflags | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        } else {
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+        };
+        cur = retry_on_intr(|| rustix::fs::openat(cur.as_fd(), *name, flags, Mode::empty()))?;
+    }
+
+    Ok(cur)
+}
+
+/// Drop any leading `/` so a path can be used with a directory descriptor.
+fn strip_leading_slashes(path: &Path) -> &Path {
+    let bytes = path_bytes(path);
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b'/' {
+        i += 1;
+    }
+    if i == 0 {
+        path
+    } else if i == bytes.len() {
+        Path::new(".")
+    } else {
+        path_from_bytes(&bytes[i..])
+    }
 }
 
 /// Send this process's pid over a socket, to be read with

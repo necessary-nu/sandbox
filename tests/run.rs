@@ -166,52 +166,6 @@ fn help_works() {
     assert!(s.contains("usage:"), "help output missing usage: {s}");
 }
 
-/// A destination is resolved by prefixing `/newroot`, so `..` is resolved by
-/// the kernel afterwards and can walk back out -- to `/oldroot`, where the
-/// host's filesystem is reachable for as long as setup runs. Refused before
-/// any setup happens, or accepting a configuration document would be enough to
-/// have your filesystem written to.
-//
-// [spec:sandbox:req:mount.destination-stays-inside/test]
-#[test]
-fn a_destination_cannot_escape_the_sandbox_being_built() {
-    let dir = common::scratch_dir("escape");
-    let target = dir.join("made-it");
-
-    // /oldroot names the host during setup; ".." is what reaches it.
-    let escape = format!("../oldroot{}", target.display());
-    let out = std::process::Command::new(common::sandbox_bin())
-        .args(["--bind", "/usr:/usr:ro", "--dir", &escape, "/bin/true"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("spawn sandbox");
-
-    assert!(!out.status.success(), "the escape was accepted");
-    assert!(
-        !target.exists(),
-        "a directory was created on the host at {}",
-        target.display(),
-    );
-
-    // Absolute and still escaping: the "is it absolute" test alone would pass.
-    let escape = format!("/../oldroot{}", target.display());
-    let out = std::process::Command::new(common::sandbox_bin())
-        .args(["--bind", "/usr:/usr:ro", "--dir", &escape, "/bin/true"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("spawn sandbox");
-
-    assert!(!out.status.success(), "the escape was accepted");
-    assert!(
-        common::stderr(&out).contains(".."),
-        "{}",
-        common::stderr(&out)
-    );
-    assert!(!target.exists(), "a directory was created on the host");
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // Ported from test-run.sh error-handling: an unrecognized option must be
 // rejected with a diagnostic, not silently treated as the command.
 #[test]

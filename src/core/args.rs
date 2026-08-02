@@ -2152,6 +2152,12 @@ pub(super) fn parse_args(st: &mut State, args: &[OsString]) -> Result<Vec<OsStri
 /// your filesystem written to. So this is checked once, here, where every way
 /// of describing a sandbox has already converged on the same option stream.
 ///
+/// This is an early diagnostic, not the boundary. The boundary is that
+/// destinations resolve with the sandbox as the root -- see `dest_path_in_root`
+/// -- because a symlink the sandbox itself creates defeats any check made on
+/// the text of a path. What this catches is the obvious mistake, before setup
+/// starts and with a message about the thing the caller wrote.
+///
 /// A destination is a place inside the sandbox, so requiring it to be absolute
 /// and free of `..` costs nothing that has a use. Symlink *targets* are not
 /// destinations and are left alone: `--symlink usr/bin /bin` is relative on
