@@ -316,12 +316,14 @@ Tests
 cargo test -- --test-threads=1
 ```
 
-Use `--test-threads=1`. The suite hangs otherwise, and the reason is the
-`spawn` hazard documented above rather than anything wrong with the sandbox:
-the tests in `tests/config.rs` call `Config::spawn`, which forks, and `cargo
-test` runs them from a multi-threaded harness. Each of those tests passes on
-its own, and the binary passes at one, two and four threads; at eight and above
-it stops. Nothing else is affected — every other test binary is clean in
+Use `--test-threads=1`. It is not a workaround for a flaky test: it is what
+makes `Config::spawn`'s safety precondition true. `tests/config.rs` calls it
+from cargo's harness, which is multi-threaded, and above four threads the
+forked child wedges in a futex before it ever reaches `execve` — holding a lock
+whose owning thread did not survive the fork, exactly as the `spawn`
+documentation above describes. Its monitor then waits in `ppoll` forever.
+
+Each of those tests passes on its own, and every other test binary is clean in
 parallel.
 
 The tests need unprivileged user namespaces to be available on the host.

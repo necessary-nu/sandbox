@@ -37,10 +37,12 @@ jobs:
       run: cargo run --locked --bin sandbox -- --bind /:/ --tmpfs /tmp true
 
     - name: Test
-      # Serial, and not optional. The tests in tests/config.rs call
-      # Config::spawn, which forks; cargo's harness is multi-threaded, and
-      # forking from it is exactly the hazard Config::spawn is unsafe for.
-      # That binary passes at one, two and four threads and hangs at eight.
+      # Serial, and not optional -- this satisfies a safety precondition
+      # rather than working around a flake. Config::spawn is unsafe because
+      # the caller must be single-threaded, and tests/config.rs calls it from
+      # cargo's harness. Above four threads the forked child wedges in a futex
+      # before it ever reaches execve, holding a lock whose owning thread did
+      # not survive the fork; its monitor then waits in ppoll forever.
       run: cargo test --locked -- --test-threads=1
 
     - name: Build the privileged tests
