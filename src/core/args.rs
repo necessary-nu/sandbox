@@ -2106,7 +2106,60 @@ pub(super) fn parse_args(st: &mut State, args: &[OsString]) -> Result<Vec<OsStri
     // ran once parsing finished.
     let cmd = apply_matches(st, &matches)?;
 
+    check_destinations(st)?;
+
     Ok(cmd)
+}
+
+/// Refuse any setup destination that does not stay inside the sandbox.
+///
+/// Destinations are resolved by prefixing `/newroot`, so `..` components are
+/// resolved by the kernel afterwards and can walk back out -- `/oldroot` in
+/// particular, where the host's filesystem is reachable for as long as setup
+/// runs. A `--dir ../oldroot/etc/cron.d` creates that directory on the host,
+/// outside any sandbox, before the command starts.
+///
+/// On the command line that is only a way to do what the caller could do
+/// anyway. It matters because it is not only the command line: a configuration
+/// document is meant to be something you can read and accept without deciding
+/// what it will run, and a `..` destination makes accepting one enough to have
+/// your filesystem written to. So this is checked once, here, where every way
+/// of describing a sandbox has already converged on the same option stream.
+///
+/// A destination is a place inside the sandbox, so requiring it to be absolute
+/// and free of `..` costs nothing that has a use. Symlink *targets* are not
+/// destinations and are left alone: `--symlink usr/bin /bin` is relative on
+/// purpose, and it is interpreted inside the sandbox by the kernel, not here.
+//
+// [spec:sandbox:req:mount.destination-stays-inside]
+fn check_destinations(st: &State) -> Result<()> {
+    for op in &st.ops {
+        // SetHostname reuses `dest` to carry a name rather than a path, as
+        // `SetupOp`'s own field comment records. A hostname is not a place.
+        if op.kind == SetHostname {
+            continue;
+        }
+        let Some(dest) = &op.dest else { continue };
+
+        if !dest.is_absolute() {
+            return Err(Error::new(format!(
+                "{} is not an absolute path: a destination names a place inside the \
+                 sandbox, which always begins at /",
+                dest.display(),
+            )));
+        }
+        if dest
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return Err(Error::new(format!(
+                "{} contains '..': a destination is resolved inside the sandbox being \
+                 built, and '..' can walk back out of it",
+                dest.display(),
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,1 +1,6 @@
 /target
+
+# Security review artefacts. These name unfixed findings with file and line, so
+# they stay local: publishing one to a public repository hands the same list to
+# anyone running the tool. Commit a finding as a fix and a spec rule instead.
+/SECURITY_REVIEW.md

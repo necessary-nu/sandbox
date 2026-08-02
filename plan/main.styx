@@ -9,6 +9,15 @@ children (
     {
         id post-port
         title "Post-port divergence: retire porting scaffolding and establish the project's own identity"
+        children (
+            {
+                id post-port.destinations
+                title "Refuse setup destinations that walk out of the sandbox being built"
+                implements {
+                    main ([spec:sandbox:req:mount.destination-stays-inside])
+                }
+            }
+        )
         log (
             {
                 at 2026-07-24T22:35:29.61579632Z
