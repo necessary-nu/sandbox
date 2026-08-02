@@ -105,3 +105,24 @@ pub fn stdout(o: &Output) -> String {
 pub fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
+
+/// Whether `PR_SET_NO_NEW_PRIVS` is set on this process.
+///
+/// A one-way latch: a library that set it on its caller could never give it
+/// back. Both ways of running a sandbox promise not to, so both test files
+/// check it, which is why it lives here.
+pub fn no_new_privs() -> i32 {
+    // SAFETY: PR_GET_NO_NEW_PRIVS takes no pointers and only reads a flag.
+    unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) }
+}
+
+/// Whether `SIGCHLD` is blocked for this process.
+pub fn sigchld_blocked() -> bool {
+    // SAFETY: both pointers are to locals of the right type; the zeroed
+    // sigset_t is filled in by the query itself.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigprocmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut set);
+        libc::sigismember(&raw const set, libc::SIGCHLD) == 1
+    }
+}

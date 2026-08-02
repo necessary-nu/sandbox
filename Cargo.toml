@@ -22,3 +22,10 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.4"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std", "ansi", "env-filter"] }
+
+# spawn() requires a single-threaded caller, which a libtest harness cannot be.
+# This target runs those tests from its own main instead, so the precondition
+# holds by construction rather than by remembering to pass --test-threads=1.
+[[test]]
+name = "spawn"
+harness = false

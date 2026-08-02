@@ -313,20 +313,21 @@ Tests
 -----
 
 ```sh
-cargo test -- --test-threads=1
+cargo test
 ```
 
-Use `--test-threads=1`. It is not a workaround for a flaky test: it is what
-makes `Config::spawn`'s safety precondition true. `tests/config.rs` calls it
-from cargo's harness, which is multi-threaded, and above four threads the
-forked child wedges in a futex before it ever reaches `execve` — holding a lock
-whose owning thread did not survive the fork, exactly as the `spawn`
-documentation above describes. Its monitor then waits in `ppoll` forever.
+No flags. The tests need unprivileged user namespaces to be available on the
+host, and nothing else.
 
-Each of those tests passes on its own, and every other test binary is clean in
-parallel.
-
-The tests need unprivileged user namespaces to be available on the host.
+One target is unusual and the reason is worth knowing if you add to it.
+`Config::spawn` requires a single-threaded caller, and a libtest harness is a
+thread pool — so a `#[test]` calling it breaks the contract however it is
+written, and serialising with a mutex would not help, since the other threads
+still exist. `tests/spawn.rs` therefore sets `harness = false` and runs those
+four tests from its own `main`. The precondition holds because of how the
+binary is built rather than because of how it is invoked, which is why the rest
+of the suite can run in parallel and why there is no `--test-threads=1` to
+remember.
 
 Limitations
 -----------

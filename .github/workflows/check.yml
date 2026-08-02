@@ -37,13 +37,7 @@ jobs:
       run: cargo run --locked --bin sandbox -- --bind /:/ --tmpfs /tmp true
 
     - name: Test
-      # Serial, and not optional -- this satisfies a safety precondition
-      # rather than working around a flake. Config::spawn is unsafe because
-      # the caller must be single-threaded, and tests/config.rs calls it from
-      # cargo's harness. Above four threads the forked child wedges in a futex
-      # before it ever reaches execve, holding a lock whose owning thread did
-      # not survive the fork; its monitor then waits in ppoll forever.
-      run: cargo test --locked -- --test-threads=1
+      run: cargo test --locked
 
     - name: Build the privileged tests
       # Built as the normal user so the target directory stays writable by it;
