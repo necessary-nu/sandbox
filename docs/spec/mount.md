@@ -34,3 +34,20 @@ still reachable, and has to be, because that is where the sources come from.
 > Refusing is not the same as resolving. Normalising `..` away would silently
 > accept a document written to escape and quietly do something else instead,
 > which is worse than declining to run it.
+
+## The mount table is keyed by id, not indexed by it
+
+> [spec:sandbox:req:mount.table-by-id]
+> The lookup from mount id to parsed line MUST be keyed by the id. It MUST NOT
+> be an array indexed by it.
+>
+> Mount ids are the kernel's, and it does not promise them dense. A namespace
+> that has mounted and unmounted enough has a sparse range, and an array sized
+> by the largest id allocates a slot for every number in between, however few
+> mounts there are. That is proportional to the ids rather than to the work,
+> which is the wrong thing to be proportional to even when it is small.
+>
+> The cost was bounded — one pointer per id, in a namespace the caller already
+> controls — and this is the rule for it anyway, because "bounded" was a
+> property of the ids the kernel happened to hand out rather than anything this
+> code arranged.

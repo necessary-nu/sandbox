@@ -715,6 +715,11 @@ It is not the default because the options above exist precisely so that some
 descriptors do survive, and a caller relying on one has no way to say so after
 the fact.
 
+The descriptors are closed with `close_range(2)` rather than by reading
+`/proc/self/fd`, so it does not matter what the sandbox has mounted at `/proc`
+or whether it has one at all. If the kernel cannot do it, the sandbox stops
+rather than running the command with the descriptors still open.
+
 **`--new-session`**
 
 Create a new terminal session for the sandbox (calls `setsid()`). This

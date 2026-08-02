@@ -17,6 +17,7 @@
 // error that step returned, together as a `BindMountError`; nothing is left
 // behind in a global for the caller to pick up.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_ulong};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -412,13 +413,11 @@ fn extract_path(data: &[u8], start: usize) -> PathBuf {
     path_from_bytes(extract_bytes(data, start)).to_owned()
 }
 
-// Everything the mountinfo buffer yields: one node per line, the index of the
-// line describing the root mount (if it is there at all), and the largest mount
-// id seen, which sizes the id lookup table.
+// Everything the mountinfo buffer yields: one node per line, and the index of
+// the line describing the root mount, if it is there at all.
 struct MountInfoLines {
     lines: Vec<MountInfoLine>,
     root: Option<usize>,
-    max_id: usize,
 }
 
 // Splits the buffer into lines, NUL-terminating each in place as the C did, and
@@ -427,7 +426,6 @@ fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLi
     let n_lines = count_lines(mountinfo);
     let mut lines: Vec<MountInfoLine> = Vec::with_capacity(n_lines);
 
-    let mut max_id: usize = 0;
     let mut line = 0usize;
     let mut i = 0usize;
     let mut root: Option<usize> = None;
@@ -475,13 +473,6 @@ fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLi
         mountinfo[options_end] = 0;
         let opt = extract_cstring(mountinfo, options);
 
-        if id > max_id {
-            max_id = id;
-        }
-        if parent_id > max_id {
-            max_id = parent_id;
-        }
-
         let is_root = path_equal(&mp, root_mount);
 
         lines.push(MountInfoLine {
@@ -502,22 +493,14 @@ fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLi
     }
     assert_eq!(i, n_lines);
 
-    MountInfoLines {
-        lines,
-        root,
-        max_id,
-    }
+    MountInfoLines { lines, root }
 }
 
 fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
     let mut mountinfo = load_file_at(proc_fd, Path::new("self/mountinfo"))
         .unwrap_or_else(|e| die_with_error("Can't open /proc/self/mountinfo", e));
 
-    let MountInfoLines {
-        mut lines,
-        root,
-        max_id,
-    } = parse_mountinfo_lines(&mut mountinfo, root_mount);
+    let MountInfoLines { mut lines, root } = parse_mountinfo_lines(&mut mountinfo, root_mount);
 
     let Some(root) = root else {
         return vec![MountInfo {
@@ -526,10 +509,17 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
         }];
     };
 
-    let mut by_id: Vec<Option<usize>> = vec![None; max_id + 1];
-    for (idx, l) in lines.iter().enumerate() {
-        by_id[l.id] = Some(idx);
-    }
+    // Keyed by mount id rather than indexed by it. The ids are the kernel's and
+    // it does not promise them dense: a namespace that has mounted and
+    // unmounted enough leaves a sparse range, and a table sized by the largest
+    // allocates for every number in between, however few mounts there are.
+    //
+    // [spec:sandbox:req:mount.table-by-id]
+    let by_id: HashMap<usize, usize> = lines
+        .iter()
+        .enumerate()
+        .map(|(idx, l)| (l.id, idx))
+        .collect();
 
     let n = lines.len();
     for this in 0..n {
@@ -540,7 +530,7 @@ fn parse_mountinfo(proc_fd: BorrowedFd<'_>, root_mount: &Path) -> MountTab {
             continue;
         }
 
-        let Some(parent) = by_id[lines[this].parent_id] else {
+        let Some(&parent) = by_id.get(&lines[this].parent_id) else {
             continue;
         };
 
@@ -917,6 +907,43 @@ mod tests {
             e += 1;
         }
         &buf[start..e]
+    }
+
+    /// Mount ids are the kernel's and are not dense. Keyed rather than indexed,
+    /// the table costs what the mounts cost; indexed, it cost what the largest
+    /// id happened to be.
+    //
+    // [spec:sandbox:req:mount.table-by-id/test]
+    #[test]
+    fn sparse_mount_ids_are_looked_up_not_indexed() {
+        // Three mounts with ids far apart, as a long-lived namespace produces.
+        // The parent links are what the lookup resolves, so the tree still has
+        // to come out right.
+        let text = "\
+900001 900000 0:1 / / rw - tmpfs tmpfs rw
+900050 900001 0:2 / /usr ro - tmpfs tmpfs ro
+999999 900001 0:3 / /tmp rw - tmpfs tmpfs rw
+";
+        let mut buf = text.as_bytes().to_vec();
+        let MountInfoLines { lines, root } = parse_mountinfo_lines(&mut buf, Path::new("/"));
+
+        assert_eq!(lines.len(), 3);
+        assert_eq!(root, Some(0), "the root mount was not found");
+
+        // The ids are recorded as given, not renumbered into a dense range.
+        let ids: Vec<usize> = lines.iter().map(|l| l.id).collect();
+        assert_eq!(ids, [900_001, 900_050, 999_999]);
+
+        // And a parent id resolves to the right line through the map.
+        let by_id: HashMap<usize, usize> = lines
+            .iter()
+            .enumerate()
+            .map(|(idx, l)| (l.id, idx))
+            .collect();
+        assert_eq!(by_id.get(&lines[1].parent_id), Some(&0));
+        assert_eq!(by_id.get(&lines[2].parent_id), Some(&0));
+        // The root's own parent is outside this namespace's table.
+        assert_eq!(by_id.get(&lines[0].parent_id), None);
     }
 
     #[test]

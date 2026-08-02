@@ -88,6 +88,18 @@ fn close_fds_closes_what_the_caller_left_open() {
         "the descriptor survived --close-fds",
     );
 
+    // And still closed when the sandbox has no /proc to enumerate through, or
+    // a fresh one mounted over it. Reading /proc/self/fd to decide what to
+    // close would make the control depend on the filesystem the sandbox was
+    // told to build, so `--tmpfs /proc` alone was enough to turn it off.
+    for masked in ["--close-fds --tmpfs /proc", "--close-fds --unshare pid"] {
+        let out = run(masked);
+        assert!(
+            !common::stdout(&out).contains("secret-contents"),
+            "the descriptor survived `{masked}`",
+        );
+    }
+
     // The command's own streams are untouched, or nothing above would work.
     let out = std::process::Command::new(common::sandbox_bin())
         .args([

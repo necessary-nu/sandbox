@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-02T12:34:22.090128531Z
+last_sync_at 2026-08-02T12:43:01.074609993Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -28,6 +28,7 @@ rule_versions (
     {id landlock.apply-order, version 0}
     {id landlock.fs-rights, version 0}
     {id landlock.net-ports, version 0}
+    {id landlock.newer-abi-reported, version 0}
     {id landlock.path-spec, version 0}
     {id landlock.ruleset, version 0}
     {id limits.apply-order, version 0}
@@ -53,6 +54,7 @@ rule_versions (
     {id seccomp.root-emulation-syscalls, version 0}
     {id seccomp.tty-injection, version 0}
     {id seccomp.x32, version 0}
+    {id sync.barriers-fail-closed, version 0}
 )
 
 derived_priorities (
@@ -60,6 +62,7 @@ derived_priorities (
     {id hardening.api, priority 0, derived_at 2026-08-01T22:59:37.906979526Z}
     {id post-port, priority 0, derived_at 2026-08-01T19:01:44.062014749Z}
     {id post-port.destinations, priority 0, derived_at 2026-08-02T11:26:40.684368965Z}
+    {id post-port.fail-closed, priority 0, derived_at 2026-08-02T12:43:01.074609993Z}
     {id post-port.review-findings, priority 0, derived_at 2026-08-02T12:34:22.090128531Z}
 )
 
@@ -246,6 +249,16 @@ impl_evidence (
         {impl_name main, rule mount.destination-stays-inside}
     ), rule_versions_seen (
         {id mount.destination-stays-inside, version 0}
+    )}
+    {id post-port.fail-closed, covered_rules (
+        landlock.newer-abi-reported
+        sync.barriers-fail-closed
+    ), covered_claims (
+        {impl_name main, rule landlock.newer-abi-reported}
+        {impl_name main, rule sync.barriers-fail-closed}
+    ), rule_versions_seen (
+        {id landlock.newer-abi-reported, version 0}
+        {id sync.barriers-fail-closed, version 0}
     )}
     {id post-port.review-findings, covered_rules (
         config.paths-round-trip

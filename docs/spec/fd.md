@@ -41,3 +41,15 @@ why a configuration document may not name one at all.
 > `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--status-fd` — exist because
 > that need is real. Changing the default would break those callers silently,
 > which is the failure mode this rule is about.
+>
+> Closing MUST NOT be decided by reading `/proc/self/fd`, and a failure to close
+> MUST be fatal under `[spec:sandbox:req:hardening.no-silent-degradation]` like
+> any other hardening control.
+>
+> Both halves of that were learned the hard way. The first implementation
+> enumerated descriptors through `/proc/self/fd` and warned-and-continued when
+> it could not read it — so `--tmpfs /proc`, an ordinary thing to write, turned
+> the control off while the sandbox reported success. A control that decides
+> what to close by consulting the filesystem the sandbox was just told to build
+> is a control the sandbox's own configuration can disable. `close_range(2)`
+> asks the kernel and cannot be misdirected.

@@ -33,6 +33,14 @@ children (
                     main ([spec:sandbox:req:sync.barriers-fail-closed] [spec:sandbox:req:landlock.newer-abi-reported])
                 }
             }
+
+            {
+                id post-port.mount-table
+                title "Key the mount table by id, and close descriptors without consulting /proc"
+                implements {
+                    main ([spec:sandbox:req:mount.table-by-id])
+                }
+            }
         )
         log (
             {

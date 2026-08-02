@@ -1587,6 +1587,21 @@ fn apply_landlock(st: &State) {
 }
 
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
+/// `close_range(2)`. Syscall 436 on every architecture, having been added after
+/// the per-architecture tables diverged. Neither libc's Linux bindings nor
+/// rustix expose it, so it is declared here as the Landlock calls are.
+const SYS_CLOSE_RANGE: libc::c_long = 436;
+
+/// Close every descriptor in `first..=last`, inclusive.
+fn close_range(first: u32, last: u32) -> io::Result<()> {
+    // SAFETY: close_range takes three integers and reads no memory.
+    let r = unsafe { libc::syscall(SYS_CLOSE_RANGE, first, last, 0) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Close descriptors the caller left open, so the command does not inherit
 /// them.
 ///
@@ -1595,8 +1610,15 @@ fn apply_landlock(st: &State) {
 /// descriptor is a way around the isolation, not merely an untidy environment.
 ///
 /// Kept: standard streams, the descriptors the caller explicitly asked to have
-/// passed through, and the pipe that tells the monitor setup finished. That
-/// last one is closed by the exec itself, being close-on-exec.
+/// passed through, and the pipe that tells the monitor setup finished.
+///
+/// Done with `close_range` over the gaps between those, rather than by reading
+/// `/proc/self/fd`. By this point the sandbox has built whatever filesystem it
+/// was told to, which may have no `/proc` at all or a fresh tmpfs where one
+/// was: enumerating what to close through a directory the sandbox itself
+/// replaced makes the control depend on the very thing it is meant to be
+/// independent of, and `--tmpfs /proc` was enough to turn it off. `close_range`
+/// asks the kernel and cannot be misdirected.
 ///
 /// Not the default. The options that pass a descriptor through exist because
 /// callers need it, and a caller who needed one closed here has no way to say
@@ -1609,7 +1631,9 @@ fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
         return;
     }
 
-    let keep: Vec<RawFd> = [
+    // Everything above the standard streams that has to survive, in order and
+    // without duplicates, so that what gets closed is the gaps between them.
+    let mut keep: Vec<u32> = [
         st.opt_sync_fd,
         st.opt_block_fd,
         st.opt_userns_block_fd,
@@ -1618,48 +1642,39 @@ fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
         setup_finished_pipe[1],
     ]
     .into_iter()
-    .filter(|fd| *fd >= 0)
+    .filter(|fd| *fd > 2)
+    .filter_map(|fd| u32::try_from(fd).ok())
     .collect();
+    keep.sort_unstable();
+    keep.dedup();
 
-    // Read from /proc/self/fd rather than walking to RLIMIT_NOFILE: the limit
-    // may be enormous, and closing numbers that were never open would be a
-    // long way to do nothing. /proc is still ours here -- this runs before the
-    // handle on it is dropped.
-    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
-        utils::warn("Can't read /proc/self/fd; inherited descriptors were not closed");
-        return;
-    };
-
-    // Read the whole list before closing anything. The iterator holds an open
-    // descriptor on the directory it is reading, and closing that out from
-    // under it fails inside `closedir` -- so the numbers are collected first
-    // and the handle is dropped before a single close happens.
-    let found: Vec<RawFd> = entries
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<RawFd>().ok())
-        })
-        .collect();
-
-    let mut closed = 0usize;
-    for fd in found {
-        // 0, 1 and 2 are the command's own streams.
-        if fd <= 2 || keep.contains(&fd) {
-            continue;
+    let mut first = 3u32;
+    let mut result = Ok(());
+    for kept in keep {
+        if kept > first {
+            result = result.and(close_range(first, kept - 1));
         }
-        // SAFETY: the number came from this process's own /proc/self/fd. The
-        // directory handle that produced it is gone by now, so a number that is
-        // no longer open just returns EBADF, which is why the result is only
-        // counted rather than checked.
-        if unsafe { libc::close(fd) } == 0 {
-            closed += 1;
+        first = kept.saturating_add(1);
+    }
+    result = result.and(close_range(first, u32::MAX));
+
+    // A control the caller asked for and that did not happen is fatal, like
+    // every other one. Warning and carrying on would leave the command holding
+    // exactly the descriptors this was asked to take away while the sandbox
+    // reported success, which is the shape of failure the hardening chapter
+    // exists to rule out -- and which the first version of this function had.
+    //
+    // [spec:sandbox:req:hardening.no-silent-degradation]
+    if let Err(e) = result {
+        let enforcement = Enforcement::from_flag(st.opt_not_a_security_boundary);
+        if let Err(e) = hardening::not_applied(
+            enforcement,
+            "--close-fds",
+            &format!("close_range failed: {e}"),
+        ) {
+            die(&e.to_string());
         }
     }
-
-    tracing::debug!("closed {closed} inherited descriptor(s) before exec");
 }
 
 /// filters, and exec the command. Only returns if `execvp()` somehow does.
