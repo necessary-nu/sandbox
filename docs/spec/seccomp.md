@@ -42,6 +42,30 @@ line, so that the common case needs no external toolchain.
 > allowing whatever those numbers mean in the other ABI. This is the classic
 > way a filter is bypassed, and it is silent.
 
+> [spec:sandbox:req:seccomp.x32]
+> On x86-64 a generated filter MUST additionally deny any call whose
+> `seccomp_data.nr` has `__X32_SYSCALL_BIT` (`0x40000000`) set, before any rule
+> is consulted.
+>
+> The architecture check does not separate x32 from x86-64, because there is
+> nothing there to separate: `syscall_get_arch` reports `AUDIT_ARCH_X86_64` for
+> both, and only the syscall number differs. A filter that checks the audit
+> field and then compares unmarked numbers therefore matches none of the marked
+> ones — so *every* rule in it fails open for a caller that simply sets the bit,
+> whatever the rule was for. It is not a weakness in a particular deny-list; it
+> is the deny-list not being consulted.
+>
+> Denial is the same termination a foreign architecture gets, and for the same
+> reason rather than as a policy choice: the filter's rules are written in
+> native syscall numbers, so about a marked number it has nothing true to say.
+> An errno would imply it had considered the call.
+>
+> This is what [`spec:sandbox:req:seccomp.filter-arch-check`] is for and does
+> not achieve on its own — which is why it is stated separately rather than
+> read into that rule. Nothing about comparing the audit field implies this
+> check exists, and the first version of this filter compared the field and
+> stopped there.
+
 ## The default profile
 
 > [spec:sandbox:req:seccomp.default-denies]

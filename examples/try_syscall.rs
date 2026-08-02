@@ -98,6 +98,38 @@ fn main() {
                 errsv = errno();
                 perror(arg);
             }
+        } else if arg == "ptrace" {
+            // PTRACE_PEEKDATA against pid 0, which is not a tracee: if not
+            // blocked by seccomp this fails with ESRCH, so a denial is
+            // distinguishable from the call being allowed through.
+            if unsafe { libc::syscall(libc::SYS_ptrace, libc::PTRACE_PEEKDATA, 0, 1, 0) } != 0 {
+                errsv = errno();
+                perror(arg);
+            }
+        } else if cfg!(target_arch = "x86_64") && arg == "x32 ptrace" {
+            // The same ptrace an unmarked number would reach, asked for through
+            // x32. The kernel reports AUDIT_ARCH_X86_64 for both, so a filter
+            // that checks only the architecture and then compares unmarked
+            // numbers never matches this, and the call goes through.
+            //
+            // Where the kernel has x32 compiled out this fails with ENOSYS
+            // rather than reaching ptrace -- but seccomp evaluates the call
+            // before the kernel gets that far, so a filter that denies it is
+            // still the thing the test observes.
+            const X32_SYSCALL_BIT: libc::c_long = 0x4000_0000;
+            if unsafe {
+                libc::syscall(
+                    X32_SYSCALL_BIT | libc::SYS_ptrace,
+                    libc::PTRACE_PEEKDATA,
+                    0,
+                    1,
+                    0,
+                )
+            } != 0
+            {
+                errsv = errno();
+                perror(arg);
+            }
         } else if arg == "listen" {
             // If not blocked by seccomp, this will fail with EBADF
             if unsafe { libc::listen(-1, 42) } != 0 {

@@ -216,6 +216,7 @@ const SYS_LISTEN: libc::c_long = libc::SYS_listen;
 const EFAULT: i32 = libc::EFAULT;
 const EBADF: i32 = libc::EBADF;
 const ECONNREFUSED_I: i32 = libc::ECONNREFUSED;
+const EPERM_I: i32 = libc::EPERM;
 
 /// Sanity guard: confirm sandbox can create a user namespace here at all. If it
 /// cannot, the seccomp assertions below would be meaningless. Returns true when
@@ -354,6 +355,32 @@ fn a_generated_filter_is_enforced_by_the_kernel() {
         run_with_seccomp(std::slice::from_ref(&prog), "listen"),
         EBADF,
         "the generated filter must let listen through",
+    );
+}
+
+// x32 shares x86-64's audit architecture and differs only by a bit in the
+// syscall number, so a filter that checks the architecture and then compares
+// unmarked numbers matches none of the marked ones -- and every rule in it
+// fails open for a caller that sets the bit. Denied outright, before the rules.
+//
+// [spec:sandbox:req:seccomp.x32/test]
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn an_x32_call_cannot_walk_past_the_filter() {
+    assert!(sandbox_usable(), "sandbox cannot run in this environment");
+
+    // The unmarked call is denied by the profile, with the errno it chose.
+    let plain = run_with_args(&["--seccomp-profile", "default"], "ptrace");
+    assert_eq!(plain, EPERM_I, "the profile must deny ptrace");
+
+    // The marked one is killed rather than reaching a rule that cannot speak
+    // to it. Anything else -- the errno, or the ENOSYS a kernel with x32
+    // compiled out would return -- would mean the filter never saw it.
+    let marked = run_with_args(&["--seccomp-profile", "default"], "x32 ptrace");
+    assert_eq!(
+        marked,
+        128 + libc::SIGSYS,
+        "an x32-marked syscall reached the rules instead of being denied",
     );
 }
 

@@ -23,6 +23,9 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+// Unsigned "greater than or equal", which is what makes the x32 test a single
+// comparison: every marked number is at or above the marker bit.
+const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 const BPF_ALU: u16 = 0x04;
@@ -100,6 +103,27 @@ compile_error!(
 /// The `AUDIT_ARCH_*` value naming the ABI this binary was built for.
 const NATIVE_AUDIT_ARCH: u32 = ELF_MACHINE | WIDTH_BIT | ENDIAN_BIT;
 
+/// `__X32_SYSCALL_BIT`: the marker distinguishing an x32 syscall from an
+/// x86-64 one.
+///
+/// x86-64 kernels have a second calling convention, x32 -- 64-bit
+/// instructions, 32-bit pointers -- and `syscall_get_arch` reports
+/// `AUDIT_ARCH_X86_64` for it, exactly as for an ordinary 64-bit task. Only
+/// the syscall number differs, by this bit. (`AUDIT_ARCH_X32` exists as a
+/// constant, but nothing on x86 ever reports it to a filter.)
+///
+/// So an architecture check alone does not separate the two, and a rule
+/// comparing an unmarked number matches none of the marked ones: every rule in
+/// the filter silently fails open for a caller that sets the bit. Numbers at or
+/// above it are therefore rejected outright, alongside a foreign architecture
+/// and for the same reason -- the filter cannot say anything true about them.
+#[cfg(target_arch = "x86_64")]
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+/// How many instructions precede the first rule: the architecture load and its
+/// test, plus the x32 load and its test where there is one.
+const PROLOGUE: usize = if cfg!(target_arch = "x86_64") { 4 } else { 2 };
+
 /// What the kernel does with a syscall the filter matched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -139,9 +163,14 @@ pub(crate) fn evaluate(prog: &[libc::sock_filter], data: &[u8; 64]) -> u32 {
         } else if insn.code == (BPF_ALU | BPF_AND | BPF_K) {
             acc &= insn.k;
             0
-        } else {
-            assert_eq!(insn.code, BPF_JMP | BPF_JEQ | BPF_K, "unexpected opcode");
+        } else if insn.code == (BPF_JMP | BPF_JEQ | BPF_K) {
             if acc == insn.k { insn.jt } else { insn.jf }
+        } else {
+            // Not a fall-through default: an opcode this does not model would
+            // otherwise be silently skipped, and a test would pass by walking
+            // past the very instruction it was written to check.
+            assert_eq!(insn.code, BPF_JMP | BPF_JGE | BPF_K, "unexpected opcode");
+            if acc >= insn.k { insn.jt } else { insn.jf }
         };
         at += 1 + usize::from(step);
     }
@@ -324,10 +353,10 @@ impl Filter {
 
         // Each rule assembles into a self-contained block that starts by
         // loading what it needs, so no block has to reason about what an
-        // earlier one left in the accumulator. Two instructions of prologue
-        // come first: the arch load and its comparison.
+        // earlier one left in the accumulator. The prologue comes first: the
+        // arch load and its comparison, and on x86-64 the x32 rejection.
         let mut starts = Vec::with_capacity(self.rules.len());
-        let mut at = 2;
+        let mut at = PROLOGUE;
         for rule in &self.rules {
             starts.push(at);
             at += rule.length();
@@ -342,6 +371,21 @@ impl Filter {
             0,
             reach(1, returns_at + slot(&actions, FOREIGN_ARCH))?,
         ));
+
+        // The architecture matched, which on x86-64 still admits x32. Reject
+        // anything carrying its marker before a single rule is consulted.
+        //
+        // [spec:sandbox:req:seccomp.x32]
+        #[cfg(target_arch = "x86_64")]
+        {
+            prog.push(stmt(BPF_LD | BPF_W | BPF_ABS, NR_OFFSET));
+            prog.push(jump(
+                BPF_JMP | BPF_JGE | BPF_K,
+                X32_SYSCALL_BIT,
+                reach(3, returns_at + slot(&actions, FOREIGN_ARCH))?,
+                0,
+            ));
+        }
 
         for (index, rule) in self.rules.iter().enumerate() {
             let start = starts[index];
@@ -467,7 +511,9 @@ mod tests {
             if insn.code == (BPF_RET | BPF_K) {
                 return insn.k;
             }
-            let step = if insn.code == (BPF_JMP | BPF_JEQ | BPF_K) {
+            let step = if insn.code == (BPF_JMP | BPF_JEQ | BPF_K)
+                || insn.code == (BPF_JMP | BPF_JGE | BPF_K)
+            {
                 if matched(at) { insn.jt } else { insn.jf }
             } else {
                 0
@@ -475,6 +521,34 @@ mod tests {
             at += 1 + usize::from(step);
         }
         panic!("program ran off the end without returning");
+    }
+
+    /// Where the prologue's comparisons sit: the architecture test, and on
+    /// x86-64 the x32 rejection after it.
+    const ARCH_TEST: usize = 1;
+    const X32_TEST: Option<usize> = if cfg!(target_arch = "x86_64") {
+        Some(3)
+    } else {
+        None
+    };
+
+    /// A `matched` predicate describing an ordinary native call -- the
+    /// architecture matches and the x32 marker is absent -- leaving `rule` to
+    /// decide the rest.
+    ///
+    /// Spelled out rather than left to `|_| true`, which since the x32 test
+    /// exists would mean "and it is an x32 call", and would answer a question
+    /// the test was not asking.
+    fn native(rule: impl Fn(usize) -> bool) -> impl Fn(usize) -> bool {
+        move |at| {
+            if at == ARCH_TEST {
+                true
+            } else if X32_TEST == Some(at) {
+                false
+            } else {
+                rule(at)
+            }
+        }
     }
 
     /// A filter that matched on the syscall number alone would deny the numbers
@@ -501,6 +575,51 @@ mod tests {
             first_nr_load > 1,
             "nr was loaded at {first_nr_load}, before the arch comparison",
         );
+    }
+
+    /// x32 carries the same audit architecture as x86-64 and differs only by a
+    /// bit in the syscall number, so the architecture test lets it through. A
+    /// caller that sets the bit would then miss every rule and land on the
+    /// default -- which for a deny-list is "allow".
+    //
+    // [spec:sandbox:req:seccomp.x32/test]
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_x32_syscall_number_is_denied_before_any_rule() {
+        // One syscall this filter has a rule for, and one it does not. Named
+        // rather than written inline: a bare number beside a bitwise or reads
+        // as a bit pattern, and these are ordinary x86-64 syscall numbers.
+        const PTRACE: u32 = 101;
+        const GETPID: u32 = 39;
+
+        let mut filter = Filter::new(Action::Allow);
+        filter.on_syscall(PTRACE, Action::Errno(u16::try_from(libc::EPERM).unwrap()));
+        let prog = filter.build().unwrap();
+
+        let decide = |nr: u32| {
+            let mut data = [0u8; 64];
+            data[0..4].copy_from_slice(&nr.to_ne_bytes());
+            data[4..8].copy_from_slice(&native_audit_arch().to_ne_bytes());
+            evaluate(&prog, &data)
+        };
+
+        // The rule works for the number it names.
+        assert_eq!(
+            decide(PTRACE),
+            Action::Errno(u16::try_from(libc::EPERM).unwrap()).ret_word(),
+        );
+
+        // The same syscall through x32 is denied outright rather than allowed,
+        // and so is one this filter has no rule for: the marker alone settles
+        // it, since a rule written in native numbers cannot speak to a marked
+        // one at all.
+        assert_eq!(decide(X32_SYSCALL_BIT | PTRACE), FOREIGN_ARCH.ret_word());
+        assert_eq!(decide(X32_SYSCALL_BIT | GETPID), FOREIGN_ARCH.ret_word());
+        assert_eq!(decide(X32_SYSCALL_BIT), FOREIGN_ARCH.ret_word());
+
+        // And an ordinary number the filter has no rule for still reaches the
+        // default, so the check has not swallowed everything.
+        assert_eq!(decide(GETPID), Action::Allow.ret_word());
     }
 
     /// A call from another personality is denied outright, without the rules
@@ -530,7 +649,7 @@ mod tests {
         let prog = filter.build().unwrap();
 
         // Arch matches (so [1] falls through), and the rule test matches.
-        assert_eq!(run(&prog, |_| true), Action::Errno(13).ret());
+        assert_eq!(run(&prog, native(|_| true)), Action::Errno(13).ret());
     }
 
     /// Every rule's branch has to land on that rule's own action, which is the
@@ -553,11 +672,11 @@ mod tests {
 
         for (index, (_, expected)) in rules.iter().enumerate() {
             // Plain syscall rules assemble into two instructions each, after
-            // the two-instruction arch prologue, so this rule's comparison is
-            // the second instruction of its own block.
-            let compare_at = 2 + 2 * index + 1;
+            // the prologue, so this rule's comparison is the second
+            // instruction of its own block.
+            let compare_at = PROLOGUE + 2 * index + 1;
             // Arch matches (the comparison at [1]); of the rules, only this one.
-            let reached = run(&prog, |at| at == 1 || at == compare_at);
+            let reached = run(&prog, native(|at| at == compare_at));
             assert_eq!(
                 reached,
                 expected.ret(),
@@ -577,7 +696,7 @@ mod tests {
         let prog = filter.build().unwrap();
 
         // Arch matches at [1]; no rule test matches.
-        assert_eq!(run(&prog, |at| at == 1), Action::Errno(99).ret());
+        assert_eq!(run(&prog, native(|_| false)), Action::Errno(99).ret());
     }
 
     /// An argument rule fires only for its own syscall. A different syscall
@@ -591,11 +710,14 @@ mod tests {
         filter.on_syscall_argument(16, 1, 0x5412, Action::Errno(1));
         let prog = filter.build().unwrap();
 
-        // Arch matches at [1]; the nr comparison at [3] does not; the argument
-        // comparison at [5] would match if it were ever reached.
-        assert_eq!(run(&prog, |at| at == 1 || at == 5), Action::Allow.ret());
+        // Arch matches at [1]; the rule's nr comparison does not; its argument
+        // comparison would match if it were ever reached.
+        let nr_at = PROLOGUE + 1;
+        let arg_at = PROLOGUE + 3;
+        assert_eq!(run(&prog, native(|at| at == arg_at)), Action::Allow.ret());
+        assert_ne!(nr_at, arg_at);
         // Both match: the rule fires.
-        assert_eq!(run(&prog, |_| true), Action::Errno(1).ret());
+        assert_eq!(run(&prog, native(|_| true)), Action::Errno(1).ret());
     }
 
     /// Argument rules sit between plain ones without disturbing either, which
@@ -611,14 +733,15 @@ mod tests {
         filter.on_syscall(20, Action::Errno(3));
         let prog = filter.build().unwrap();
 
-        // Blocks: [2..4) plain, [4..8) argument, [8..10) plain.
-        assert_eq!(run(&prog, |at| at == 1 || at == 3), Action::Errno(1).ret());
+        // After the prologue: [+0..+2) plain, [+2..+6) argument, [+6..+8) plain.
+        let p = PROLOGUE;
+        assert_eq!(run(&prog, native(|at| at == p + 1)), Action::Errno(1).ret());
         assert_eq!(
-            run(&prog, |at| at == 1 || at == 5 || at == 7),
+            run(&prog, native(|at| at == p + 3 || at == p + 5)),
             Action::Errno(2).ret(),
         );
-        assert_eq!(run(&prog, |at| at == 1 || at == 9), Action::Errno(3).ret());
-        assert_eq!(run(&prog, |at| at == 1), Action::Allow.ret());
+        assert_eq!(run(&prog, native(|at| at == p + 7)), Action::Errno(3).ret());
+        assert_eq!(run(&prog, native(|_| false)), Action::Allow.ret());
     }
 
     /// A masked rule narrows the accumulator to the field it is about, so one

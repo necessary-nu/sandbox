@@ -110,7 +110,7 @@ children (
                         title "Build cBPF filter programs in-tree, with the architecture check that makes them sound"
                         priority 0
                         implements {
-                            main ([spec:sandbox:req:seccomp.no-libseccomp] [spec:sandbox:req:seccomp.filter-arch-check])
+                            main ([spec:sandbox:req:seccomp.no-libseccomp] [spec:sandbox:req:seccomp.filter-arch-check] [spec:sandbox:req:seccomp.x32])
                         }
                         log (
                             {
