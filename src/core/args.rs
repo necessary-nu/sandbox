@@ -102,6 +102,7 @@ const USAGE_BODY: &[&str] = &[
     "    --userns-block-fd FD         Block on FD until the user namespace is ready",
     "    --status-fd FD               Write container status to FD as JSON Lines: one document",
     "                                 when the sandbox starts, one when it exits",
+    "    --close-fds                  Close descriptors the caller left open, before exec",
     "    --new-session                Create a new terminal session",
     "    --die-with-parent            Kills with SIGKILL child process (COMMAND) when sandbox or its parent dies.",
     "    --as-pid-1                   Do not install a reaper process with PID=1",
@@ -439,6 +440,12 @@ const OPTS: &[OptSpec] = &[
         modifiers: &[],
     },
     OptSpec {
+        name: "close-fds",
+        arity: 0,
+        short_err: "",
+        modifiers: &[],
+    },
+    OptSpec {
         name: "new-session",
         arity: 0,
         short_err: "",
@@ -754,7 +761,22 @@ fn parse_fd_arg(c: &OsStr) -> Result<RawFd> {
 // --bind-data, --ro-bind-data, --add-seccomp-fd). The options whose fds have to
 // outlive us -- the ones the sandboxed process inherits across the exec, such
 // as --sync-fd, --info-fd or --block-fd -- keep their bare `RawFd` instead.
-fn take_fd_arg(fd: RawFd) -> Result<OwnedFd> {
+fn take_fd_arg(st: &mut State, fd: RawFd) -> Result<OwnedFd> {
+    // A number may only be consumed once. Taking it twice builds two `OwnedFd`
+    // values over one descriptor, which is unsound however it happens to
+    // behave: whichever drops first closes it, and the other is left owning a
+    // number that either fails or -- worse, once the runtime has reused it --
+    // succeeds against something unrelated.
+    //
+    // [spec:sandbox:req:fd.consumed-once]
+    if !st.consumed_fds.insert(fd) {
+        return Err(Error::new(format!(
+            "fd {fd} is given to more than one option that consumes it; each \
+             such option closes the descriptor when it is done, so a number \
+             can only be handed over once",
+        )));
+    }
+
     // Check the descriptor is actually open before taking ownership of it.
     // Closing a descriptor that was never open is an I/O safety violation
     // rather than a recoverable error, so an OwnedFd built over a bad number
@@ -860,7 +882,7 @@ fn config_file_args(path: &std::path::Path) -> Result<Vec<OsString>> {
 
     let mut produced = crate::config::Document::parse(&text, path)?
         .into_config()?
-        .to_args();
+        .to_args()?;
 
     // `to_args` ends with the `--` that separates options from a command. A
     // document has no command, and splicing that terminator in would end option
@@ -939,7 +961,7 @@ fn expand_args(
 
             // The fd came from the command line and we take it over, exactly
             // as the C code did: reading it to EOF and closing it.
-            let the_fd = take_fd_arg(the_fd)?;
+            let the_fd = take_fd_arg(st, the_fd)?;
 
             // st.opt_args_data owns the raw stream the arguments are cut from.
             let data = load_file_data(the_fd.as_fd())
@@ -1148,6 +1170,7 @@ fn try_flag_opt(st: &mut State, name: &str) -> bool {
         "quiet" => st.diagnostics.verbosity.quieter(),
         "disable-userns" => st.opt_disable_userns = true,
         "assert-userns-disabled" => st.opt_assert_userns_disabled = true,
+        "close-fds" => st.opt_close_fds = true,
         "new-session" => st.opt_new_session = true,
         "die-with-parent" => st.opt_die_with_parent = true,
         "as-pid-1" => st.opt_as_pid_1 = true,
@@ -1233,7 +1256,8 @@ fn try_mount_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> 
                 // fd has to stay open until the bind is done; the op owns it
                 // until then.
                 st.ops[op].source = Some(PathBuf::from(format!("/proc/self/fd/{src_fd}")));
-                st.ops[op].fd = Some(take_fd_arg(src_fd)?);
+                let taken = take_fd_arg(st, src_fd)?;
+                st.ops[op].fd = Some(taken);
             } else {
                 st.ops[op].source = Some(PathBuf::from(source));
             }
@@ -1338,7 +1362,8 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             let file_fd = parse_fd_arg(spec.required(0, "descriptor")?)?;
 
             let op = setup_op_new(st, MakeFile);
-            st.ops[op].fd = Some(take_fd_arg(file_fd)?);
+            let taken = take_fd_arg(st, file_fd)?;
+            st.ops[op].fd = Some(taken);
             st.ops[op].dest = Some(PathBuf::from(spec.required(1, "destination")?));
             st.ops[op].perms = mods_perms("file", mods, 0o666)?;
         }
@@ -1354,7 +1379,8 @@ fn try_fs_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
                 MakeBindFile
             };
             let op = setup_op_new(st, kind);
-            st.ops[op].fd = Some(take_fd_arg(file_fd)?);
+            let taken = take_fd_arg(st, file_fd)?;
+            st.ops[op].fd = Some(taken);
             st.ops[op].dest = Some(PathBuf::from(spec.required(1, "destination")?));
             // mkstemp() gives 0600, which is what this has always created.
             st.ops[op].perms = mods_perms("bind-data", mods, 0o600)?;
@@ -1603,7 +1629,7 @@ fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
             // Repeatable: every program given is loaded, and the kernel applies
             // them in turn. seccomp_program_new() reads the fd to EOF and
             // closes it.
-            let the_fd = take_fd_arg(parse_fd_arg(&vals[0])?)?;
+            let the_fd = take_fd_arg(st, parse_fd_arg(&vals[0])?)?;
             seccomp_program_new(st, the_fd);
         }
         "apparmor-profile" => {

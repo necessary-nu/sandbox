@@ -563,6 +563,7 @@ mod tests {
             .into_config()
             .expect("the document describes a sandbox")
             .to_args()
+            .expect("the paths in these tests are expressible")
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -925,6 +926,7 @@ mod tests {
         // Just the terminator that separates options from the command, which
         // every argument vector carries.
         let config = parse("").unwrap().into_config().unwrap();
-        assert_eq!(config.to_args(), vec!["--"], "{:?}", config.to_args());
+        let args = config.to_args().expect("an empty sandbox is expressible");
+        assert_eq!(args, vec!["--"], "{args:?}");
     }
 }

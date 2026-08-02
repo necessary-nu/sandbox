@@ -19,6 +19,7 @@ use std::process::{Command, Output, Stdio};
 /// Run the sandbox described by `cfg`, with nothing added.
 fn run_config(cfg: &Config) -> Output {
     cfg.to_command(sandbox_bin())
+        .expect("the paths in these tests are expressible")
         .stdin(Stdio::null())
         .output()
         .expect("failed to spawn sandbox")

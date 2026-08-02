@@ -121,9 +121,14 @@ impl Config {
     pub unsafe fn spawn(&self) -> io::Result<Sandbox> {
         // Built here, in the parent, because it is pure -- and so that a
         // failure to allocate happens before the fork rather than after it.
-        let mut argv: Vec<OsString> = Vec::with_capacity(self.to_args().len() + 1);
+        // A path this option syntax cannot express is the caller's error, and
+        // is reported here rather than turning into a different sandbox.
+        let options = self
+            .to_args()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut argv: Vec<OsString> = Vec::with_capacity(options.len() + 1);
         argv.push(OsString::from("sandbox"));
-        argv.extend(self.to_args());
+        argv.extend(options);
 
         // Anything still sitting in this process's stdio buffers would be
         // duplicated by the child, which inherits them.

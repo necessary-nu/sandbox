@@ -17,6 +17,14 @@ children (
                     main ([spec:sandbox:req:mount.destination-stays-inside])
                 }
             }
+
+            {
+                id post-port.review-findings
+                title "Close the confirmed review findings: colon paths, descriptor ownership, descriptor inheritance"
+                implements {
+                    main ([spec:sandbox:req:config.paths-round-trip] [spec:sandbox:req:fd.consumed-once] [spec:sandbox:req:fd.inheritance])
+                }
+            }
         )
         log (
             {

@@ -75,6 +75,10 @@ pub(super) struct State {
     // past) the exec, some are handed to the sandboxed process, all of them are
     // compared against the -1 "not given" sentinel, and the fd *number* is part
     // of the interface the caller asked for.
+    /// Close descriptors the caller left open, before the command runs.
+    //
+    // [spec:sandbox:req:fd.inheritance]
+    pub(super) opt_close_fds: bool,
     pub(super) opt_sync_fd: RawFd,
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
@@ -120,6 +124,14 @@ pub(super) struct State {
 
     pub(super) ns_infos: [NsInfo; 6],
     pub(super) ops: Vec<SetupOp>,
+    /// Descriptor numbers already handed to an option that closes them.
+    ///
+    /// Consuming one twice would build two `OwnedFd` values over a single
+    /// descriptor, so the second attempt is refused rather than left to
+    /// whichever drop happens first.
+    //
+    // [spec:sandbox:req:fd.consumed-once]
+    pub(super) consumed_fds: std::collections::HashSet<std::os::fd::RawFd>,
     pub(super) lock_files: Vec<LockFile>,
     pub(super) seccomp_programs: Vec<SeccompProgram>,
 }
@@ -156,6 +168,7 @@ impl State {
             opt_die_with_parent: false,
             opt_sandbox_uid: libc::uid_t::MAX, // (uid_t) -1
             opt_sandbox_gid: libc::gid_t::MAX, // (gid_t) -1
+            opt_close_fds: false,
             opt_sync_fd: -1,
             opt_block_fd: -1,
             opt_userns_block_fd: -1,
@@ -207,6 +220,7 @@ impl State {
                 },
             ],
             ops: Vec::new(),
+            consumed_fds: std::collections::HashSet::new(),
             lock_files: Vec::new(),
             seccomp_programs: Vec::new(),
         }

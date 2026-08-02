@@ -1,0 +1,43 @@
+# File descriptors
+
+Several options name a descriptor by number. The number is the caller's, and
+what it refers to is settled entirely by the process that opened it — which is
+why a configuration document may not name one at all.
+
+## A consumed descriptor is consumed once
+
+> [spec:sandbox:req:fd.consumed-once]
+> A descriptor number given to an option that closes it MUST NOT be given to
+> another such option. The second use MUST be refused before either takes
+> ownership.
+>
+> These options take ownership: the descriptor is closed once the option is
+> done with it. Handing the same number to two of them creates two owners of
+> one descriptor, and whichever finishes first closes it. The other is then
+> holding a number that either fails — the visible case — or, once the runtime
+> has opened something else onto it, succeeds against a file nobody named.
+>
+> That second outcome is why this is refused rather than left to fail on its
+> own. A double close is a defect regardless of what it happens to do on the
+> day, and the failure it produces when it is visible is a diagnostic about the
+> wrong thing.
+
+## What the sandboxed command inherits
+
+> [spec:sandbox:req:fd.inheritance]
+> Descriptors the caller leaves open, other than those the sandbox consumes or
+> is told to pass through, are inherited by the sandboxed command, and this MUST
+> be documented rather than silently relied upon. `--close-fds` MUST be
+> available to close them.
+>
+> This follows from `execve` and is true of every program, but it matters more
+> here: a directory descriptor inherited into the sandbox is a handle on the
+> filesystem the mount namespace was built to replace, and `openat` from it does
+> not consult the mount table the sandbox constructed. The isolation the rest of
+> the tool provides can be undone by a descriptor nobody meant to pass.
+>
+> Closing them is not the default. A caller who needs one to survive has no way
+> to say so after the fact, and the options that do pass descriptors through —
+> `--sync-fd`, `--block-fd`, `--userns-block-fd`, `--status-fd` — exist because
+> that need is real. Changing the default would break those callers silently,
+> which is the failure mode this rule is about.

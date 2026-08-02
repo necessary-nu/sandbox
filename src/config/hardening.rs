@@ -98,6 +98,7 @@ mod tests {
 
     fn args(cfg: &Config) -> Vec<String> {
         cfg.to_args()
+            .expect("the paths in these tests are expressible")
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()

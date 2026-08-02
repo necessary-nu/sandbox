@@ -698,6 +698,23 @@ Members may be added to these objects in future versions, and further objects
 may appear before or after them, so a reader must ignore members and objects
 it does not understand.
 
+**`--close-fds`**
+
+Close file descriptors the caller left open, immediately before running the
+command. The standard streams are kept, as are the descriptors named by
+`--sync-fd`, `--block-fd`, `--userns-block-fd` and `--status-fd`.
+
+Without this, descriptors that are open and not close-on-exec are inherited by
+the sandboxed command, as they are by any program you `exec`. That matters more
+here than elsewhere: a directory descriptor is a handle on the filesystem the
+mount namespace was built to replace, and `openat` from it does not consult the
+mount table the sandbox constructed. A descriptor nobody meant to pass can
+therefore undo the isolation the rest of the options provide.
+
+It is not the default because the options above exist precisely so that some
+descriptors do survive, and a caller relying on one has no way to say so after
+the fact.
+
 **`--new-session`**
 
 Create a new terminal session for the sandbox (calls `setsid()`). This

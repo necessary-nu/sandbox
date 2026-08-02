@@ -29,6 +29,7 @@ use std::process::Command;
 
 mod document;
 mod hardening;
+mod paths;
 mod spawn;
 mod spec;
 
@@ -37,6 +38,7 @@ pub use spawn::Sandbox;
 use spec::Op;
 pub use spec::{Bind, BindOpts, Namespaces, Overlay, Rights, TcpRights, Tmpfs};
 
+use crate::error::Result;
 use crate::limits;
 use crate::seccomp_profile::Profile;
 
@@ -496,8 +498,16 @@ impl Config {
     /// `argv[0]` is not included: this is the option vector, starting at the
     /// first option. Nothing here touches the system -- no descriptor is
     /// opened, duplicated or examined.
-    #[must_use]
-    pub fn to_args(&self) -> Vec<OsString> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a path this option syntax cannot express: one
+    /// containing `:`, which is a field separator here and has no escape. The
+    /// command line refuses such a path too, so this keeps a `Config` from
+    /// expressing something the parser cannot read back the same way.
+    pub fn to_args(&self) -> Result<Vec<OsString>> {
+        self.check_expressible()?;
+
         let mut out: Vec<OsString> = Vec::new();
         self.push_settings(&mut out);
         self.push_ops(&mut out);
@@ -506,7 +516,7 @@ impl Config {
         // dash is still a command.
         out.push(OsString::from("--"));
         out.extend(self.command.iter().cloned());
-        out
+        Ok(out)
     }
 
     /// A [`Command`] that runs this sandbox by invoking a separately installed
@@ -531,11 +541,14 @@ impl Config {
     /// [`spawn`]: Command::spawn
     /// [`output`]: Command::output
     /// [`status`]: Command::status
-    #[must_use]
-    pub fn to_command(&self, program: impl AsRef<OsStr>) -> Command {
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::to_args`].
+    pub fn to_command(&self, program: impl AsRef<OsStr>) -> Result<Command> {
         let mut cmd = Command::new(program);
-        cmd.args(self.to_args());
-        cmd
+        cmd.args(self.to_args()?);
+        Ok(cmd)
     }
 
     /// The order-independent settings. Emitted first purely for readability.
@@ -793,6 +806,7 @@ mod tests {
 
     fn args(cfg: &Config) -> Vec<String> {
         cfg.to_args()
+            .expect("the paths in these tests are expressible")
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -1020,9 +1034,12 @@ mod tests {
 
         let odd = PathBuf::from(OsString::from_vec(b"/inv\xffalid".to_vec()));
         let cfg = Config::new().bind_ro(&odd, &odd);
-        let out = cfg.to_args();
+        let out = cfg
+            .to_args()
+            .expect("a non-UTF-8 path is still expressible");
         // The spec is bytes joined on a byte, so both odd paths survive inside
-        // the one argument.
+        // the one argument. Invalid UTF-8 is not the same as inexpressible:
+        // only a colon is refused, and this path has none.
         assert_eq!(out[1].as_bytes(), b"/inv\xffalid:/inv\xffalid:ro");
     }
 

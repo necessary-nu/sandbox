@@ -1550,6 +1550,81 @@ fn apply_landlock(st: &State) {
 }
 
 /// The tail of the sandbox setup: close what must not leak, apply the seccomp
+/// Close descriptors the caller left open, so the command does not inherit
+/// them.
+///
+/// A descriptor is a handle on a file, and `openat` from a directory one does
+/// not consult the mount table the sandbox just built -- so an inherited
+/// descriptor is a way around the isolation, not merely an untidy environment.
+///
+/// Kept: standard streams, the descriptors the caller explicitly asked to have
+/// passed through, and the pipe that tells the monitor setup finished. That
+/// last one is closed by the exec itself, being close-on-exec.
+///
+/// Not the default. The options that pass a descriptor through exist because
+/// callers need it, and a caller who needed one closed here has no way to say
+/// so afterwards; changing the default would break them silently, which is the
+/// failure this is about.
+//
+// [spec:sandbox:req:fd.inheritance]
+fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
+    if !st.opt_close_fds {
+        return;
+    }
+
+    let keep: Vec<RawFd> = [
+        st.opt_sync_fd,
+        st.opt_block_fd,
+        st.opt_userns_block_fd,
+        st.opt_status_fd,
+        setup_finished_pipe[0],
+        setup_finished_pipe[1],
+    ]
+    .into_iter()
+    .filter(|fd| *fd >= 0)
+    .collect();
+
+    // Read from /proc/self/fd rather than walking to RLIMIT_NOFILE: the limit
+    // may be enormous, and closing numbers that were never open would be a
+    // long way to do nothing. /proc is still ours here -- this runs before the
+    // handle on it is dropped.
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        utils::warn("Can't read /proc/self/fd; inherited descriptors were not closed");
+        return;
+    };
+
+    // Read the whole list before closing anything. The iterator holds an open
+    // descriptor on the directory it is reading, and closing that out from
+    // under it fails inside `closedir` -- so the numbers are collected first
+    // and the handle is dropped before a single close happens.
+    let found: Vec<RawFd> = entries
+        .flatten()
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<RawFd>().ok())
+        })
+        .collect();
+
+    let mut closed = 0usize;
+    for fd in found {
+        // 0, 1 and 2 are the command's own streams.
+        if fd <= 2 || keep.contains(&fd) {
+            continue;
+        }
+        // SAFETY: the number came from this process's own /proc/self/fd. The
+        // directory handle that produced it is gone by now, so a number that is
+        // no longer open just returns EBADF, which is why the result is only
+        // counted rather than checked.
+        if unsafe { libc::close(fd) } == 0 {
+            closed += 1;
+        }
+    }
+
+    tracing::debug!("closed {closed} inherited descriptor(s) before exec");
+}
+
 /// filters, and exec the command. Only returns if `execvp()` somehow does.
 fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &[RawFd; 2]) -> i32 {
     // Dropping our /proc handle closes it.
@@ -1574,6 +1649,8 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     set_ambient_capabilities(st);
 
     apply_resource_limits(st);
+
+    close_inherited_fds(st, *setup_finished_pipe);
 
     request_apparmor_transition(st);
 

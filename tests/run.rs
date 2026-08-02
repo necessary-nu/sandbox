@@ -155,6 +155,17 @@ fn run_with_fd(extra: &[&str], fd: i32, data: &[u8]) -> Output {
 // ---------------------------------------------------------------------------
 
 // Ported from test-run.sh "Help works".
+#[test]
+fn help_works() {
+    let out = Command::new(sandbox_bin())
+        .arg("--help")
+        .output()
+        .expect("spawn sandbox --help");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let s = stdout(&out);
+    assert!(s.contains("usage:"), "help output missing usage: {s}");
+}
+
 /// A destination is resolved by prefixing `/newroot`, so `..` is resolved by
 /// the kernel afterwards and can walk back out -- to `/oldroot`, where the
 /// host's filesystem is reachable for as long as setup runs. Refused before
@@ -199,17 +210,6 @@ fn a_destination_cannot_escape_the_sandbox_being_built() {
     assert!(!target.exists(), "a directory was created on the host");
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn help_works() {
-    let out = Command::new(sandbox_bin())
-        .arg("--help")
-        .output()
-        .expect("spawn sandbox --help");
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let s = stdout(&out);
-    assert!(s.contains("usage:"), "help output missing usage: {s}");
 }
 
 // Ported from test-run.sh error-handling: an unrecognized option must be
