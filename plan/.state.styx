@@ -364,4 +364,9 @@ impl_evidence (
         {id seccomp.composition, version 1}
         {id seccomp.profile-spec, version 0}
     )}
+    {id post-port.exec-log, covered_rules (
+        seccomp.exec-log
+    ), covered_claims (
+        {impl_name main, rule seccomp.exec-log}
+    )}
 )

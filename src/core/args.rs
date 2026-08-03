@@ -102,6 +102,7 @@ const USAGE_BODY: &[&str] = &[
     "    --userns-block-fd FD         Block on FD until the user namespace is ready",
     "    --status-fd FD               Write container status to FD as JSON Lines: one document",
     "                                 when the sandbox starts, one when it exits",
+    "    --log-exec FD                Write one JSON Lines record to FD per program executed",
     "    --close-fds                  Close descriptors the caller left open, before exec",
     "    --new-session                Create a new terminal session",
     "    --die-with-parent            Kills with SIGKILL child process (COMMAND) when sandbox or its parent dies.",
@@ -558,6 +559,12 @@ const OPTS: &[OptSpec] = &[
         name: "status-fd",
         arity: 1,
         short_err: "--status-fd takes an argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "log-exec",
+        arity: 1,
+        short_err: "--log-exec takes an argument",
         modifiers: &[],
     },
     OptSpec {
@@ -1598,33 +1605,38 @@ fn try_env_opt(name: &str, vals: &[OsString]) -> bool {
     true
 }
 
+/// Options naming a descriptor the sandbox only *borrows*.
+///
+/// It reads or writes through the number and never closes it, so the caller
+/// keeps ownership -- which is what separates these from the consuming options
+/// in `try_fd_opt` below, where handing the same number to two of them is
+/// refused. These are also the descriptors `--close-fds` leaves alone, for the
+/// same reason: they exist precisely so that something survives into the
+/// sandbox.
+fn try_borrowed_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
+    let (slot, option) = match name {
+        "sync-fd" => (&mut st.opt_sync_fd, "--sync-fd"),
+        "block-fd" => (&mut st.opt_block_fd, "--block-fd"),
+        "userns-block-fd" => (&mut st.opt_userns_block_fd, "--userns-block-fd"),
+        "status-fd" => (&mut st.opt_status_fd, "--status-fd"),
+        "log-exec" => (&mut st.opt_log_exec_fd, "--log-exec"),
+        _ => return Ok(false),
+    };
+
+    if *slot != -1 {
+        warn_only_last_option(option);
+    }
+    *slot = parse_fd_arg(&vals[0])?;
+    Ok(true)
+}
+
 // Options whose argument is a file descriptor.
 fn try_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
+    if try_borrowed_fd_opt(st, name, vals)? {
+        return Ok(true);
+    }
+
     match name {
-        "sync-fd" => {
-            if st.opt_sync_fd != -1 {
-                warn_only_last_option("--sync-fd");
-            }
-            st.opt_sync_fd = parse_fd_arg(&vals[0])?;
-        }
-        "block-fd" => {
-            if st.opt_block_fd != -1 {
-                warn_only_last_option("--block-fd");
-            }
-            st.opt_block_fd = parse_fd_arg(&vals[0])?;
-        }
-        "userns-block-fd" => {
-            if st.opt_userns_block_fd != -1 {
-                warn_only_last_option("--userns-block-fd");
-            }
-            st.opt_userns_block_fd = parse_fd_arg(&vals[0])?;
-        }
-        "status-fd" => {
-            if st.opt_status_fd != -1 {
-                warn_only_last_option("--status-fd");
-            }
-            st.opt_status_fd = parse_fd_arg(&vals[0])?;
-        }
         "seccomp" => {
             // Repeatable: every program given is loaded, and the kernel applies
             // them in turn. seccomp_program_new() reads the fd to EOF and
@@ -2418,5 +2430,53 @@ mod narrowing_tests {
         assert_eq!(narrow_to_i32(4_294_967_297), None);
         assert_eq!(narrow_to_i32(8_589_934_592), None);
         assert_eq!(narrow_to_i32(i64::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each borrowed-descriptor option writes its own field.
+    ///
+    /// They are handled by one function that picks a slot by name, so a
+    /// mistyped arm would send two options to the same field — and the failure
+    /// would be silent in the worst way: a sandbox that waits on the wrong
+    /// descriptor, or writes its status where its exec log should go.
+    //
+    // [spec:sandbox:req:fd.consumed-once/test]
+    #[test]
+    fn each_borrowed_descriptor_option_has_its_own_slot() {
+        /// An option's name, and how to read the field it should have written.
+        type Slot = (&'static str, fn(&State) -> RawFd);
+
+        let mut st = State::new(crate::log::init());
+        let named: [Slot; 5] = [
+            ("sync-fd", |st| st.opt_sync_fd),
+            ("block-fd", |st| st.opt_block_fd),
+            ("userns-block-fd", |st| st.opt_userns_block_fd),
+            ("status-fd", |st| st.opt_status_fd),
+            ("log-exec", |st| st.opt_log_exec_fd),
+        ];
+
+        // A distinct number for each, so a slot written twice is visible.
+        for (n, (name, _)) in named.iter().enumerate() {
+            let fd = OsString::from((10 + n).to_string());
+            assert!(
+                try_borrowed_fd_opt(&mut st, name, &[fd]).expect("a plain number parses"),
+                "--{name} was not handled here"
+            );
+        }
+
+        for (n, (name, read)) in named.iter().enumerate() {
+            assert_eq!(
+                read(&st),
+                RawFd::try_from(10 + n).unwrap(),
+                "--{name} landed in the wrong field"
+            );
+        }
+
+        // A name this does not own is left for the caller to handle.
+        assert!(!try_borrowed_fd_opt(&mut st, "seccomp", &[OsString::from("3")]).unwrap());
     }
 }

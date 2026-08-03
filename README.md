@@ -178,6 +178,28 @@ It asks the kernel, with `close_range(2)`, rather than listing `/proc/self/fd` â
 a sandbox told to mount a tmpfs over `/proc` would otherwise be able to switch
 the control off by doing exactly what it was asked to do.
 
+### Recording what ran
+
+```sh
+sandbox --bind /:/ --close-fds --log-exec 9 -- make 9> build.json
+```
+
+One JSON line per program executed, anywhere in the sandbox:
+
+```json
+{ "pid": 4213, "found": true, "path": "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1" }
+```
+
+Which answers questions withholding cannot, when both answers are legitimately
+present: a recipe that claims `clang` but runs `cc1`, `as` and `collect2` is
+using gcc, and says so in three lines. `found` separates the programs that ran
+from the ones a `$PATH` search only looked for.
+
+It is a record and not a boundary â€” what is logged is the path a program asked
+for, read out of its memory, which a second thread can rewrite in between.
+Enough to see which toolchain a build reached for; not evidence against a build
+trying to deceive you. What the sandbox *withholds* is what constrains it.
+
 ### Seccomp profiles
 
 Built-in filters, composable with each other and with any program supplied

@@ -6,6 +6,10 @@
 
 mod common;
 
+use common::{sandbox_bin, stderr, stdout};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+
 /// A descriptor number that an option takes ownership of may only be given
 /// once: two owners of one descriptor means whichever finishes first closes
 /// it, and the other acts on a number that may since have been reused.
@@ -167,4 +171,77 @@ fn closing_a_barrier_still_releases_it() {
         "stderr: {}",
         common::stderr(&out),
     );
+}
+
+/// Every program the sandbox runs is recorded, including the ones it only
+/// looked for.
+///
+/// A shell resolving `true` through `$PATH` calls `execve` once per entry and
+/// gets ENOENT for all but one, so a record that could not distinguish an
+/// attempt from an execution would report a handful of programs that never ran.
+/// The notification arrives before the syscall does, so its outcome is not
+/// knowable — but whether the file was there is, and that is what separates
+/// them.
+//
+// [spec:sandbox:req:seccomp.exec-log/test]
+#[test]
+fn every_program_run_in_the_sandbox_is_recorded() {
+    let dir = common::scratch_dir("log-exec");
+    let log = dir.join("exec.json");
+    let file = std::fs::File::create(&log).expect("create the log");
+
+    // The log descriptor is handed over by number, so it is dup2'd into place
+    // in the child and its close-on-exec cleared, as the other fd tests do.
+    let raw = std::os::unix::io::AsRawFd::as_raw_fd(&file);
+    let mut cmd = Command::new(sandbox_bin());
+    cmd.args([
+        "--bind",
+        "/:/:ro",
+        "--dev",
+        "/dev",
+        "--close-fds",
+        "--log-exec",
+        "9",
+    ])
+    .args(["/bin/sh", "-c", "/bin/true; /bin/echo ran"])
+    .stdin(Stdio::null());
+    // SAFETY: the hook only dup2s and clears a flag, both async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(raw, 9) < 0 || libc::fcntl(9, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("spawn sandbox");
+    drop(file);
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "ran");
+
+    let records = std::fs::read_to_string(&log).expect("read the log");
+
+    // The shell itself, and both programs it ran, each found.
+    for path in ["/bin/sh", "/bin/true", "/bin/echo"] {
+        assert!(
+            records
+                .lines()
+                .any(|l| l.contains(&format!("\"path\": \"{path}\""))
+                    && l.contains("\"found\": true")),
+            "{path} is missing from the log:\n{records}"
+        );
+    }
+
+    // Records are one JSON document per line, so a reader gets whole ones as
+    // they happen rather than waiting for the sandbox to finish.
+    for line in records.lines() {
+        assert!(
+            line.starts_with('{') && line.ends_with('}'),
+            "not a record: {line}"
+        );
+        assert!(line.contains("\"pid\":"), "no pid: {line}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

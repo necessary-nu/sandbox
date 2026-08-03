@@ -88,6 +88,11 @@ pub(super) struct State {
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
     pub(super) opt_status_fd: RawFd,
+    /// --log-exec: where to write one record per program executed.
+    pub(super) opt_log_exec_fd: RawFd,
+    /// The seccomp listener the records come from, held by the launcher for as
+    /// long as the sandbox runs. Nothing inside the sandbox has a copy.
+    pub(super) exec_listener: Option<OwnedFd>,
     pub(super) opt_sandbox_hostname: Option<OsString>,
     // Owns the NUL-separated argument stream last read by `--args FD`; the
     // arguments themselves are copied out of it, so it only has to outlive the
@@ -182,6 +187,8 @@ impl State {
             opt_block_fd: -1,
             opt_userns_block_fd: -1,
             opt_status_fd: -1,
+            opt_log_exec_fd: -1,
+            exec_listener: None,
             opt_sandbox_hostname: None,
             opt_args_data: Vec::new(),
             opt_userns_fd: -1,

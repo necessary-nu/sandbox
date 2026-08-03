@@ -133,6 +133,13 @@ pub enum Action {
     Errno(u16),
     /// Kill every thread in the process.
     KillProcess,
+    /// Hand the syscall to whoever holds the listener, and do what they say.
+    ///
+    /// Only meaningful in a filter installed with
+    /// `SECCOMP_FILTER_FLAG_NEW_LISTENER`; without a listener the kernel
+    /// treats it as `SECCOMP_RET_KILL_PROCESS`, which is why nothing may reach
+    /// for this without arranging one.
+    Notify,
 }
 
 /// The `AUDIT_ARCH_*` value naming the ABI this binary was built for, which is
@@ -192,6 +199,8 @@ impl Action {
                 libc::SECCOMP_RET_ERRNO | (u32::from(errno) & libc::SECCOMP_RET_DATA)
             }
             Action::KillProcess => libc::SECCOMP_RET_KILL_PROCESS,
+            // Not in the libc crate.
+            Action::Notify => 0x7fc0_0000,
         }
     }
 }

@@ -615,6 +615,35 @@ the rlimit carries the limit alone.
 
 This option can be used multiple times.
 
+**`--log-exec FD`**
+
+Write a record to *FD* for every program executed anywhere in the sandbox, one
+line of JSON each:
+
+    { "pid": 4213, "found": true, "path": "/usr/libexec/gcc/x86_64-linux-gnu/14/cc1" }
+
+`found` says whether that file was there when the call was made. A program
+looking for `cc` calls `execve` once per `$PATH` entry and gets `ENOENT` for all
+but one, so most records are attempts rather than executions; `found` is what
+separates them. It cannot say whether the execution *succeeded*, because the
+record is made before the syscall runs.
+
+The records come from a seccomp filter answering `SECCOMP_RET_USER_NOTIF`, held
+by the process outside the sandbox. Nothing inside is modified or traced and
+nothing can opt out of it.
+
+*FD* is inherited by the sandboxed command like any other descriptor unless
+`--close-fds` is given, and a command that can write to it can forge records.
+Pass `--close-fds` if the log is meant to be an account of the build rather than
+something the build participates in.
+
+This records what a program *asked* to run, read out of its memory, not what the
+kernel resolved. A process with a second thread can rewrite that memory in
+between. For seeing which toolchain a build reached for -- whether a recipe that
+claims `clang` is running `cc1` and `collect2` -- that is exactly right; as
+evidence against a build that is trying to deceive you, it is not. Withholding
+is what constrains a build; this only says what it did.
+
 **`--seccomp-profile NAME`**
 
 Install a seccomp filter the sandbox builds for itself, selected by name. The
@@ -835,6 +864,7 @@ what it can do and says what it got:
 | `--close-fds` | 5.9 (`close_range`) | Refused, naming the version |
 | `--landlock`, `--landlock-tcp` | 5.13; ABI v4 for ports | Refused, naming the rights that were lost |
 | `--apparmor-profile` | `AppArmor` enabled and the profile loaded | Refused, naming which |
+| `--log-exec` | 5.0 (seccomp user notification), 5.5 to continue a notified call | Refused, naming the version |
 | A destination routed through a symlink | 5.6 (`openat2`) | Stricter: no symlink in a destination is traversed at all |
 
 The last row is not a control anyone asks for, and is listed because it is the

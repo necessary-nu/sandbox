@@ -14,7 +14,7 @@ use utils::{
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_int};
 use std::io;
 use std::mem;
-use std::os::fd::{AsFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -257,7 +257,7 @@ unsafe fn monitor_child(
     // set `sigemptyset` writes below anyway.
     let mut mask: libc::sigset_t = unsafe { mem::zeroed() };
 
-    let mut dont_close: [RawFd; 4] = [-1, -1, -1, -1];
+    let mut dont_close: [RawFd; 6] = [-1, -1, -1, -1, -1, -1];
     let mut j: usize = 0;
 
     // Close all extra fds in the monitoring process. Any passed in fds have been
@@ -272,6 +272,19 @@ unsafe fn monitor_child(
     }
     if setup_finished_fd != -1 {
         dont_close[j] = setup_finished_fd;
+        j += 1;
+    }
+    // The listener and the descriptor its records go to. Closing either would
+    // not merely lose the log: with the listener gone every execve in the
+    // sandbox fails, because a filter that answers USER_NOTIF with nobody
+    // listening denies the call.
+    let exec_listener = st.exec_listener.take();
+    if let Some(listener) = &exec_listener {
+        dont_close[j] = listener.as_raw_fd();
+        j += 1;
+    }
+    if st.opt_log_exec_fd != -1 {
+        dont_close[j] = st.opt_log_exec_fd;
         j += 1;
     }
     assert!(j < dont_close.len());
@@ -314,11 +327,15 @@ unsafe fn monitor_child(
         // close above, so it stays open for the rest of this function.
         Some(unsafe { BorrowedFd::borrow_raw(event_fd) })
     };
-    let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(2);
+    let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(3);
     fds.push(PollFd::from_borrowed_fd(signal_fd.as_fd(), PollFlags::IN));
     if let Some(fd) = event_fd_borrowed {
         fds.push(PollFd::from_borrowed_fd(fd, PollFlags::IN));
     }
+    let listener_at = exec_listener.as_ref().map(|listener| {
+        fds.push(PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN));
+        fds.len() - 1
+    });
 
     loop {
         // No timeout, as the C's -1. The revents the kernel fills in are never
@@ -331,6 +348,19 @@ unsafe fn monitor_child(
             && e != Errno::INTR
         {
             die_with_error("poll", e);
+        }
+
+        // A notification is a process stopped mid-execve, so it is answered
+        // before anything else here: an exit read first would return from this
+        // function with the sandbox still holding a syscall open. Receiving
+        // blocks, so it is done only when poll has said there is something to
+        // receive -- this is the one descriptor here whose revents are read.
+        //
+        // [spec:sandbox:req:seccomp.exec-log]
+        if let (Some(listener), Some(at)) = (&exec_listener, listener_at)
+            && fds[at].revents().contains(PollFlags::IN)
+        {
+            crate::exec_log::record_one(listener.as_fd(), st.opt_log_exec_fd);
         }
 
         // Always read from the eventfd first, if pid 2 died then pid 1 often
@@ -1918,6 +1948,17 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
     // The boundary. Everything above returns errors for the caller to handle;
     // everything below runs in the sandboxed child, where a half-built sandbox
     // must never reach execve, so failures there end the process.
+    // Installed here, in the launcher, and before the clone: seccomp filters
+    // are inherited, so one filter covers the sandbox and everything it forks,
+    // while the listener stays in the process outside. Nothing inside the
+    // sandbox ever holds the descriptor that supervises it, and no descriptor
+    // has to be passed anywhere.
+    //
+    // [spec:sandbox:req:seccomp.exec-log]
+    if st.opt_log_exec_fd != -1 {
+        st.exec_listener = Some(crate::exec_log::install()?);
+    }
+
     // Recorded before the clone so the sandbox side inherits it; assigned only
     // on that side, because writing it here would overwrite the launcher's own
     // expectation with its own pid and make it kill itself at the first check.

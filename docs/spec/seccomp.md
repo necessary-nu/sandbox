@@ -113,6 +113,49 @@ line, so that the common case needs no external toolchain.
 > it is the one shape a filter bypass takes, and there is no fallback path to
 > keep legible.
 
+## Recording what ran
+
+> [spec:sandbox:req:seccomp.exec-log]
+> `--log-exec` MUST record every `execve` and `execveat` made anywhere in the
+> sandbox, on a descriptor the caller supplies, and MUST NOT depend on the
+> sandboxed program cooperating.
+>
+> A filter answering `SECCOMP_RET_USER_NOTIF` turns each execution into a
+> message. The filter is installed by the *launcher*, before it clones the
+> sandbox: filters are inherited, so one covers the sandbox and everything it
+> forks, and the listener stays in the process outside. Nothing inside the
+> sandbox holds the descriptor that supervises it, and none has to be passed
+> across. The launcher never executes anything itself, so it cannot notify
+> itself and then wait for the answer it owes.
+>
+> `execveat` is not an exotic spelling of `execve`. It is what `fexecve` is
+> built on, and a filter watching only `execve` would report a build that used
+> it as having run nothing at all.
+>
+> Receiving MUST be driven by `poll`, one notification per readiness. The
+> interface offers no other way: `SECCOMP_IOCTL_NOTIF_RECV` blocks, and
+> `O_NONBLOCK` does not change that — measured on 6.12, the flag is accepted,
+> reads back as set, and the receive waits regardless. A monitor stuck in that
+> receive would hang the sandbox rather than merely lose a record, because every
+> notification is a process stopped in the middle of `execve`.
+>
+> A record MUST say whether the named file was there. A program looking for `cc`
+> calls `execve` once per `$PATH` entry and gets `ENOENT` for all but one, so
+> most records are attempts rather than executions; eleven records for what was
+> three executions, in the first run of this. The notification arrives before the
+> syscall runs so its outcome is not knowable, but existence is, and it is asked
+> through `/proc/<pid>/root` because the path is the sandbox's rather than the
+> launcher's.
+>
+> **This is a record and MUST NOT be described as a boundary.** What is logged
+> is the path the caller passed, read out of its memory; a process with a second
+> thread can rewrite that memory between the read and the kernel's resolution.
+> That is inherent to inspecting arguments rather than outcomes, and is why
+> `SECCOMP_USER_NOTIF_FLAG_CONTINUE` may not carry a security decision. For
+> seeing which toolchain a build reached for it is exactly right; for deciding
+> whether to trust a build it is not evidence. What the sandbox *withholds*
+> is the enforcement; this is only the account of what happened.
+
 ## Composition and selection
 
 > [spec:sandbox:req:seccomp.composition+1]

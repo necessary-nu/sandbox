@@ -57,6 +57,14 @@ children (
                     main ([spec:sandbox:req:mount.source-pinned])
                 }
             }
+
+            {
+                id post-port.exec-log
+                title "Record every program the sandbox executes, for build provenance"
+                implements {
+                    main ([spec:sandbox:req:seccomp.exec-log])
+                }
+            }
         )
         log (
             {

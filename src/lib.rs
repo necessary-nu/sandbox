@@ -37,6 +37,7 @@ pub mod config;
 /// line and the sandboxed process.
 pub mod core;
 pub mod error;
+pub mod exec_log;
 /// What the sandbox does about a hardening control it was asked for and cannot
 /// apply.
 pub mod hardening;
