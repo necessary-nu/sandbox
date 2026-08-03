@@ -821,6 +821,14 @@ what it can do and says what it got:
 | `--close-fds` | 5.9 (`close_range`) | Refused, naming the version |
 | `--landlock`, `--landlock-tcp` | 5.13; ABI v4 for ports | Refused, naming the rights that were lost |
 | `--apparmor-profile` | `AppArmor` enabled and the profile loaded | Refused, naming which |
+| A destination routed through a symlink | 5.6 (`openat2`) | Stricter: no symlink in a destination is traversed at all |
+
+The last row is not a control anyone asks for, and is listed because it is the
+one place where the base sandbox behaves differently on an older kernel.
+Destinations are resolved with the sandbox as the resolution root; where
+`openat2` is missing, the walk refuses every symlink rather than following one
+unscoped, so what is lost is a destination routed through a symlink the sandbox
+created, and it is lost loudly. That is why it sets no floor.
 
 A control the caller asked for and the kernel cannot provide is fatal, because
 these have no observable effect when they work and a sandbox quietly missing

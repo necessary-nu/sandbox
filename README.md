@@ -33,10 +33,12 @@ floor is let-chains. CI builds on exactly 1.88, so this is a checked number
 rather than a guess.
 
 There is no minimum kernel version, deliberately. The base sandbox needs
-nothing newer than Linux 3.19; each hardening control asks the running kernel
-what it can do and refuses loudly if the answer is not enough — `--close-fds`
-wants 5.9, Landlock 5.13, and `--unshare cgroup` 4.6. The man page has the
-table.
+nothing newer than Linux 3.19, except that resolving a setup destination through
+a symlink the sandbox itself created wants `openat2` and so 5.6 — below that the
+walk refuses to traverse any symlink, which is a stricter answer rather than a
+weaker one. Each hardening control asks the running kernel what it can do and
+refuses loudly if the answer is not enough: `--close-fds` wants 5.9, Landlock
+5.13, `--unshare cgroup` 4.6. The man page has the table.
 
 ```sh
 cargo install --locked --git https://github.com/necessary-nu/sandbox
@@ -136,9 +138,10 @@ sandbox --bind /:/:dev \
 
 Rights are `read`, `write`, `exec` and `dev` for paths, and `bind`/`connect`
 for ports. Naming one path restricts every other: the whole root is bound above
-and only these four are reachable, so `/etc` is readable but not writable and
-`/root` is not there at all. Grant what the program needs and nothing else;
-that is the point of it.
+and only these four are reachable, so `/etc` is readable but not writable, and
+`/root` is still visible but cannot be opened — Landlock denies access rather
+than hiding what it denies. Grant what the program needs and nothing else; that
+is the point of it.
 
 A right may only be granted on a path it applies to. `read` means "read files
 and list directories", and Landlock rejects a directory right on something that
@@ -153,6 +156,27 @@ The ABI is negotiated at run time, and rights the running kernel is too old to
 enforce are reported rather than dropped. The ruleset is applied at the last
 moment before `execve`, after the mount namespace is built and capabilities are
 gone.
+
+### Inherited descriptors
+
+```sh
+sandbox --bind /:/ --close-fds -- /bin/sh
+```
+
+An open descriptor is not a view of the filesystem, so no mount namespace takes
+it away: whatever the caller leaves open and has not marked close-on-exec is
+inherited straight through `execve`, and a directory descriptor inherited that
+way is reachable whatever the sandbox shows. `--close-fds` closes everything
+except the standard streams and the descriptors named by `--sync-fd`,
+`--block-fd`, `--userns-block-fd` and `--status-fd`.
+
+Not the default, deliberately: those four options exist precisely so that some
+descriptors survive, and a caller relying on one has no way to say so after the
+fact.
+
+It asks the kernel, with `close_range(2)`, rather than listing `/proc/self/fd` —
+a sandbox told to mount a tmpfs over `/proc` would otherwise be able to switch
+the control off by doing exactly what it was asked to do.
 
 ### Seccomp profiles
 
