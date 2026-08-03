@@ -97,6 +97,15 @@ still reachable, and has to be, because that is where the sources come from.
 > back from that descriptor rather than resolved a second time, so what a
 > message names and what was pinned cannot disagree.
 >
+> Whether a source *exists* is part of that one resolution and not a question to
+> ask again. `--bind-try` is the only option whose source may be absent, and the
+> first version of this rule let an absent source fall back to being named by
+> path — so a source that appeared between the resolution and the stat was taken
+> by name and mounted by name, which is precisely the window being closed, left
+> open for the one option whose source is expected to come and go. A source that
+> was not there when the sources were resolved is absent for the whole run, and
+> the operation is skipped without creating a destination.
+>
 > A source given as a descriptor is the exception, and not by choice. A mount
 > source has to belong to the mount namespace doing the mounting, and the
 > caller's descriptor was opened before the sandbox unshared its own —

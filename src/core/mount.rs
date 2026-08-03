@@ -6,8 +6,8 @@ use crate::{bind_mount, utils};
 use bind_mount::{BindOptions, bind_mount, die_with_bind_result};
 use utils::{
     copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
-    ensure_dir, ensure_file, get_file_mode, get_newroot_path, get_oldroot_path, path_append,
-    path_bytes, path_child, readlink_malloc,
+    ensure_dir, ensure_file, get_newroot_path, path_append, path_bytes, path_child,
+    readlink_malloc,
 };
 
 use std::ffi::{CStr, CString, OsStr, c_char};
@@ -210,12 +210,18 @@ fn setup_op_overlay(
     // whenever it gets to them, and a name would be resolved afresh there.
     if let Some(op_source) = op_source {
         sb_append(&mut sb, b"upperdir=");
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, op_source)));
+        sb_append_escape_for_mount_options(
+            &mut sb,
+            path_bytes(&overlay_layer_path(st, *i, op_source)),
+        );
         sb_append(&mut sb, b",workdir=");
         *i += 1;
         // The workdir lives in the OverlaySrc op that follows.
         let workdir = st.ops[*i].source.as_deref().unwrap();
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, workdir)));
+        sb_append_escape_for_mount_options(
+            &mut sb,
+            path_bytes(&overlay_layer_path(st, *i, workdir)),
+        );
         sb_append(&mut sb, b",");
     } else if st.ops[*i].kind == TmpOverlayMount {
         sb_append(
@@ -235,7 +241,7 @@ fn setup_op_overlay(
             sb_append(&mut sb, b":");
         }
         let src = st.ops[*i].source.as_deref().unwrap();
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, src)));
+        sb_append_escape_for_mount_options(&mut sb, path_bytes(&overlay_layer_path(st, *i, src)));
         multi_src = true;
     }
 
@@ -659,26 +665,6 @@ fn setup_op_overlay_src(kind: SetupOpType) -> ! {
     die(&format!("Unexpected type {}", kind as i32));
 }
 
-// The source under /oldroot has to exist unless the op tolerates its absence;
-// `None` means "skip this op".
-fn resolve_op_source_mode(st: &State, i: usize, source: &Path, op_source: &Path) -> Option<u32> {
-    let mode = match get_file_mode(source) {
-        Ok(mode) => mode,
-        Err(e) => {
-            if st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
-                && e.raw_os_error() == Some(libc::ENOENT)
-            {
-                return None; // Ignore and move on
-            }
-            die_with_error(
-                &format!("Can't get type of source {}", op_source.display()),
-                e,
-            );
-        }
-    };
-    Some(mode)
-}
-
 // Create the parent directories of the op's destination under /newroot.
 #[allow(
     clippy::verbose_bit_mask,
@@ -746,20 +732,43 @@ fn path_through_fd(fd: RawFd) -> PathBuf {
     PathBuf::from(format!("/oldroot/proc/self/fd/{fd}"))
 }
 
-/// The path an op should act on for its source.
+/// An overlay layer's path: the descriptor it was pinned to, named through
+/// `/proc`.
 ///
-/// A pinned source is named by its descriptor, so the stat that decides what
-/// the destination should be and the mount that follows both act on the object
-/// the path named when it was resolved, rather than on whatever answers to that
-/// path by the time each one runs. The unpinned case is a `--bind-try` whose
-/// source was absent, which fails the stat below and is skipped.
+/// A layer must be pinned. No overlay source tolerates absence, so one that
+/// could not be opened died when the sources were resolved and never reached
+/// here -- unlike a `--bind-try`, which [`setup_newroot`] skips.
 //
 // [spec:sandbox:req:mount.source-pinned]
-fn source_path(st: &State, i: usize, op_source: &Path) -> PathBuf {
-    match &st.ops[i].source_fd {
-        Some(fd) => path_through_fd(fd.as_raw_fd()),
-        None => get_oldroot_path(op_source),
-    }
+fn overlay_layer_path(st: &State, i: usize, op_source: &Path) -> PathBuf {
+    let fd = st.ops[i].source_fd.as_ref().unwrap_or_else(|| {
+        die(&format!(
+            "Overlay layer {} was never resolved",
+            op_source.display()
+        ))
+    });
+    path_through_fd(fd.as_raw_fd())
+}
+
+/// The type of the object a source was pinned to.
+///
+/// `fstat`, not `stat`: the descriptor is the source now, and asking a path
+/// again is the thing being avoided. It cannot answer `ENOENT` -- the
+/// descriptor holds the object open whether or not the name still leads there.
+//
+// [spec:sandbox:req:mount.source-pinned]
+fn pinned_source_mode(st: &State, i: usize, op_source: &Path) -> u32 {
+    let fd = st.ops[i]
+        .source_fd
+        .as_ref()
+        .expect("the caller skipped the op when there was no pin");
+    let buf = fstat(fd.as_fd()).unwrap_or_else(|e| {
+        die_with_error(
+            &format!("Can't get type of source {}", op_source.display()),
+            e,
+        )
+    });
+    (buf.st_mode & libc::S_IFMT) as u32
 }
 
 /// The path an op should act on for a destination that must already exist,
@@ -800,6 +809,9 @@ fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> P
     path
 }
 
+// Walk the ops in order and build the sandbox filesystem out of them.
+//
+// [spec:sandbox:req:mount.source-pinned]
 pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
     let mut tmp_overlay_idx: i32 = 0;
 
@@ -817,12 +829,21 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
         if let Some(op_source) = op_source.as_deref()
             && st.ops[i].kind != MakeSymlink
         {
-            let s = source_path(st, i, op_source);
-            let Some(mode) = resolve_op_source_mode(st, i, &s, op_source) else {
+            // A source is named by the descriptor it was pinned to. No pin
+            // means a --bind-try whose source was not there when the sources
+            // were resolved: whether a source exists belongs to that one
+            // resolution, and looking again would answer a question already
+            // asked -- about a path, which is what this avoids. So the op is
+            // skipped, destination and all.
+            let Some(s) = st.ops[i]
+                .source_fd
+                .as_ref()
+                .map(|fd| path_through_fd(fd.as_raw_fd()))
+            else {
                 i += 1;
                 continue; // Ignore and move on
             };
-            source_mode = mode;
+            source_mode = pinned_source_mode(st, i, op_source);
             source = Some(s);
         }
 

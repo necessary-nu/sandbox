@@ -299,3 +299,56 @@ fn a_source_that_cannot_be_opened_is_still_bindable() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The one source that may be absent is a `--bind-try`'s, and *that* decision
+/// belongs to the same single resolution. It used to fall back to the path
+/// when there was no pin: a source that appeared between the resolution and
+/// the stat was then taken by name and mounted by name, which is the window
+/// this rule closes, reopened for the one option whose source is expected to
+/// come and go.
+///
+/// So a source that was not there when the sources were resolved is absent for
+/// the whole run. Either outcome is fine here — mounted, or skipped and no
+/// destination created — and neither may be a failure.
+//
+// [spec:sandbox:req:mount.source-pinned/test]
+#[test]
+fn a_bind_try_source_that_appears_late_is_not_taken_by_name() {
+    let dir = common::scratch_dir("try-appears");
+    let good = dir.join("good");
+    let hidden = dir.join("hidden");
+    std::fs::create_dir(&good).expect("create the source");
+    std::fs::write(good.join("GOOD"), b"").expect("mark the source");
+
+    // The name comes and goes; only the pin decides which run sees it.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (stop, good, hidden) = (Arc::clone(&stop), good.clone(), hidden.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::rename(&good, &hidden).expect("hide the source");
+                std::fs::rename(&hidden, &good).expect("restore the source");
+            }
+        })
+    };
+
+    for round in 0..40 {
+        let out = Command::new(sandbox_bin())
+            .args(["--bind", "/:/:ro", "--tmpfs", "/tmp", "--bind"])
+            .arg(format!("{}:/tmp/x:try", good.display()))
+            .args(["/bin/sh", "-c", "ls /tmp/x 2>/dev/null; echo DONE"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn sandbox");
+
+        assert!(
+            out.status.success() && stdout(&out).contains("DONE"),
+            "round {round}: a source absent at resolution was taken by name: {}",
+            stderr(&out)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("the flipping thread");
+    let _ = std::fs::remove_dir_all(&dir);
+}
