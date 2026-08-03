@@ -92,6 +92,21 @@ impl Hierarchy {
         )
     }
 
+    /// The thread-group ids of the processes in this cgroup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from reading `cgroup.procs`. Not knowing who is here
+    /// is not the same as nobody being here, and the caller is about to decide
+    /// whether it may change this cgroup on that basis.
+    fn occupants(&self) -> io::Result<Vec<u32>> {
+        let listing = fs::read_to_string(self.own_dir().join("cgroup.procs"))?;
+        Ok(listing
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect())
+    }
+
     /// Whether this cgroup still has child cgroups.
     ///
     /// Asked before putting `cgroup.subtree_control` back: a second sandbox
@@ -265,6 +280,33 @@ pub fn prepare(hierarchy: &Hierarchy, name: &str, max: u64) -> Result<Cgroup> {
         )));
     }
 
+    // A cgroup may hold processes or give its children a limit, never both, so
+    // the limited cgroup can only be made if this one can be emptied -- and the
+    // only process here the sandbox may move is its own. Asked before anything
+    // is changed, because the answer is usually no: a sandbox started from a
+    // shell shares that shell's cgroup with the shell and everything else in
+    // the session.
+    let occupants = hierarchy.occupants().map_err(|e| {
+        Error::with_source(
+            format!(
+                "can't tell what else is in this sandbox's cgroup ({})",
+                hierarchy.own.display()
+            ),
+            e,
+        )
+    })?;
+    let others = occupants.len() - usize::from(occupants.contains(&std::process::id()));
+    if others > 0 {
+        return Err(Error::new(format!(
+            "this sandbox's cgroup ({}) holds {others} other process{}, and a cgroup \
+             that holds processes cannot give its children a limit. Run the sandbox \
+             in a cgroup of its own -- a systemd service or scope, a container, or a \
+             CI job -- to have this one",
+            hierarchy.own.display(),
+            if others == 1 { "" } else { "es" },
+        )));
+    }
+
     // Delegated but not yet passed down is the ordinary state of the leaf
     // scope a process is started in, and is the sandbox's to fix rather than
     // to give up over -- but not to leave changed, so what it turns on is
@@ -367,6 +409,12 @@ mod tests {
             fs::create_dir_all(&leaf).expect("create the fake hierarchy");
             fs::write(leaf.join("cgroup.controllers"), controllers).expect("write controllers");
             fs::write(leaf.join("cgroup.subtree_control"), "").expect("write subtree_control");
+            // This process, alone, is the case where the cgroup can be had.
+            fs::write(
+                leaf.join("cgroup.procs"),
+                format!("{}\n", std::process::id()),
+            )
+            .expect("write cgroup.procs");
             FakeHierarchy { root }
         }
 
@@ -395,6 +443,41 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// A shared cgroup is refused before anything is changed.
+    ///
+    /// The kernel does not report this as a failed write. Enabling the
+    /// controller on a populated cgroup succeeds; the children are what become
+    /// `domain invalid`, so the refusal arrives later and elsewhere, as
+    /// `EOPNOTSUPP` from moving a process in. Asking first is what makes the
+    /// diagnosis possible, and what keeps the caller's cgroup unchanged when
+    /// the answer is no.
+    //
+    // [spec:sandbox:req:limits.cgroup-delegation+1/test]
+    #[test]
+    fn a_cgroup_shared_with_anything_else_is_refused_untouched() {
+        let fake = FakeHierarchy::new("shared", "pids");
+        let control = fake.leaf().join("cgroup.subtree_control");
+        fs::write(
+            fake.leaf().join("cgroup.procs"),
+            format!("{}\n999999\n", std::process::id()),
+        )
+        .expect("a second occupant");
+
+        let e = prepare(&fake.hierarchy(), "sandbox-1", 64).unwrap_err();
+        assert!(e.to_string().contains("holds 1 other process"), "{e}");
+        assert!(e.to_string().contains("cgroup of its own"), "{e}");
+
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "",
+            "the caller's cgroup was changed by a limit that was never applied"
+        );
+        assert!(
+            !fake.leaf().join("sandbox-1").exists(),
+            "a cgroup directory was left behind by a refusal"
+        );
     }
 
     /// What the sandbox turned on, the sandbox turns off again.

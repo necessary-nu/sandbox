@@ -58,11 +58,36 @@ system provides.
 > in the leaf scope a process is started in. Reading the second would report
 > every ordinary systemd user session as undelegated.
 >
+> The sandbox MUST also determine that no process other than itself is in that
+> cgroup, and MUST refuse before changing anything when one is.
+>
+> This is the restriction the paragraph below used to describe as a write that
+> "can fail": a cgroup may hold processes or give its children a limit, never
+> both. It does not surface as a failed write. Enabling the controller on a
+> populated cgroup *succeeds*, and it is the children that are then born
+> `domain invalid`, so the failure arrives later, at the unrelated-looking step
+> of moving a process in, as `EOPNOTSUPP`. Treating that as "the kernel said no
+> to something we tried" hid what it means, which is that the sandbox is sharing
+> a cgroup and can never have this limit there.
+>
+> A sandbox started from a shell shares that shell's cgroup with the shell and
+> with everything else in the session, so this is the ordinary case rather than
+> the exceptional one — measured here at six other processes in an interactive
+> session. The only process in that cgroup the sandbox may move is its own, so
+> the cgroup cannot be emptied and the answer cannot change. Saying so, and
+> naming what would give a different answer — a systemd service or scope, a
+> container, a CI job — is worth more than reporting the errno of whichever
+> step happened to fail.
+>
+> Asking first is also what keeps the refusal free of side effects. Enabling the
+> controller and then discovering the limit is unreachable leaves the caller's
+> cgroup distributing `pids` to children that cannot hold processes, which is a
+> change to the host made by a control that did nothing; see
+> `[spec:sandbox:req:limits.cgroup-cleanup]`.
+>
 > Where the controller is delegated but not yet enabled for children, the
 > sandbox MUST enable it by writing to `cgroup.subtree_control` rather than
-> treating it as unavailable. That write can fail — cgroup v2 restricts which
-> cgroups may both hold processes and distribute resources — and a failure is
-> the same "not applied" as the controller being absent.
+> treating it as unavailable.
 >
 > Unprivileged cgroup manipulation depends on a delegated subtree. A systemd
 > user session provides one; a container, a cron job, or an init system that

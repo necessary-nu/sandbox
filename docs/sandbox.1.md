@@ -594,9 +594,17 @@ cannot raise back what was taken away.
 
 `nproc` additionally places the sandbox in a cgroup v2 `pids` subtree where one
 can be had, because `RLIMIT_NPROC` is counted per uid within the user namespace
-and so is evaded by a sandbox that maps more than one. Where the cgroup cannot
-be had -- the controller is not delegated, or the cgroup the sandbox was started
-in cannot both hold processes and distribute resources -- `sandbox` says so and
+and so is evaded by a sandbox that maps more than one.
+
+A cgroup can be had only where `sandbox` has one to itself. cgroup v2 lets a
+cgroup hold processes or give its children a limit, never both, and the only
+process in its own cgroup that `sandbox` may move is itself -- so a sandbox
+started from a shell, sharing that shell's cgroup with the shell and everything
+else in the session, cannot have one. Running it as a systemd service or scope,
+in a container, or as a CI job gives it a cgroup of its own and with it the
+stronger limit.
+
+Where the cgroup cannot be had, `sandbox` says which of the reasons applies and
 the rlimit carries the limit alone.
 
 This option can be used multiple times.
@@ -817,7 +825,7 @@ what it can do and says what it got:
 | Feature | Needs | If absent |
 |---|---|---|
 | `--unshare cgroup` | 4.6 | Refused, or skipped with `--unshare:try` |
-| `--limit nproc` via `pids.max` | cgroup v2, delegated | Falls back to `RLIMIT_NPROC`, with a warning saying so |
+| `--limit nproc` via `pids.max` | cgroup v2, delegated, and a cgroup holding nothing else | Falls back to `RLIMIT_NPROC`, with a warning saying which |
 | `--close-fds` | 5.9 (`close_range`) | Refused, naming the version |
 | `--landlock`, `--landlock-tcp` | 5.13; ABI v4 for ports | Refused, naming the rights that were lost |
 | `--apparmor-profile` | `AppArmor` enabled and the profile loaded | Refused, naming which |
