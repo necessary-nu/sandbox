@@ -83,19 +83,50 @@ impl Hierarchy {
             format!("+{controller}"),
         )
     }
+
+    /// Stop distributing `controller` to this cgroup's children again.
+    fn disable_for_children(&self, controller: &str) -> io::Result<()> {
+        fs::write(
+            self.own_dir().join("cgroup.subtree_control"),
+            format!("-{controller}"),
+        )
+    }
+
+    /// Whether this cgroup still has child cgroups.
+    ///
+    /// Asked before putting `cgroup.subtree_control` back: a second sandbox
+    /// running under the same cgroup found the controller already enabled, so it
+    /// recorded nothing to restore and is relying on this one not to take it
+    /// away underneath it.
+    fn has_children(&self) -> bool {
+        fs::read_dir(self.own_dir()).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        })
+    }
 }
 
-/// A cgroup the sandbox created, removed when this is dropped.
+/// A cgroup the sandbox created, undone when this is dropped.
 ///
-/// Removal is a `rmdir` of an empty directory, so it succeeds once the
-/// processes inside have exited and is a no-op the kernel refuses otherwise.
 /// Tying it to the value's lifetime is what covers the paths where the sandbox
 /// gives up after having created it: nothing else knows the directory exists.
+///
+/// Undoing it is two things, not one. The directory is removed, which the kernel
+/// refuses while any process is still inside — so this waits for the cgroup to
+/// empty rather than trying once and moving on. And if this sandbox was what
+/// enabled the controller for the parent's children, that is put back, because
+/// a cgroup that distributes resources may not also hold processes: leaving it
+/// on turns every later child cgroup of the caller's own cgroup into a
+/// `domain invalid` one that nothing can be moved into. That outlives the
+/// sandbox and is not the sandbox's to leave behind.
 //
 // [spec:sandbox:req:limits.cgroup-cleanup]
 #[derive(Debug)]
 pub struct Cgroup {
     path: PathBuf,
+    hierarchy: Hierarchy,
+    enabled_controller: bool,
 }
 
 impl Cgroup {
@@ -124,12 +155,59 @@ impl Cgroup {
     }
 }
 
+/// How long to wait for the sandbox's processes to leave the cgroup.
+///
+/// The monitor returns as soon as it has the sandboxed command's exit status,
+/// which is written by the sandbox's own pid 1 partway through *its* wait loop
+/// — so when this runs, that process, and anything it is still reaping, is
+/// ordinarily alive for a few microseconds more. Waiting is what makes the
+/// removal mean what the rule says; a bound is what stops a process that never
+/// exits from holding the launcher open forever.
+const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl Cgroup {
+    /// Whether any process is still in this cgroup.
+    ///
+    /// `cgroup.events` carries a `populated` key, which is the kernel's own
+    /// answer and stays right for descendants too; counting `cgroup.procs`
+    /// would miss a process in a child cgroup.
+    fn populated(&self) -> bool {
+        fs::read_to_string(self.path.join("cgroup.events")).is_ok_and(|events| {
+            events
+                .lines()
+                .any(|line| line.split_whitespace().eq(["populated", "1"]))
+        })
+    }
+}
+
 impl Drop for Cgroup {
     fn drop(&mut self) {
-        // A cgroup that still holds processes cannot be removed, and there is
-        // nothing useful to say about that here: the monitor removes it once
-        // the sandbox has exited, and a leftover directory is inert.
-        let _ = fs::remove_dir(&self.path);
+        let deadline = std::time::Instant::now() + REMOVE_TIMEOUT;
+        while self.populated() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // ENOENT means something already removed it, which is not a failure.
+        match fs::remove_dir(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => utils::warn(&format!(
+                "Can't remove the cgroup {}: {e}. It will stay until something removes it.",
+                self.path.display()
+            )),
+        }
+
+        if self.enabled_controller
+            && !self.hierarchy.has_children()
+            && let Err(e) = self.hierarchy.disable_for_children(PIDS)
+        {
+            utils::warn(&format!(
+                "Can't stop distributing the {PIDS} controller to the children of {}: {e}. \
+                 Child cgroups created there will be refused any process until it is turned \
+                 off with `echo -{PIDS} > cgroup.subtree_control`.",
+                self.hierarchy.own_dir().display()
+            ));
+        }
     }
 }
 
@@ -189,21 +267,30 @@ pub fn prepare(hierarchy: &Hierarchy, name: &str, max: u64) -> Result<Cgroup> {
 
     // Delegated but not yet passed down is the ordinary state of the leaf
     // scope a process is started in, and is the sandbox's to fix rather than
-    // to give up over.
-    if !hierarchy.enabled_for_children(PIDS)
-        && let Err(e) = hierarchy.enable_for_children(PIDS)
-    {
-        return Err(Error::with_source(
-            format!("the {PIDS} controller could not be enabled for child cgroups"),
-            e,
-        ));
+    // to give up over -- but not to leave changed, so what it turns on is
+    // recorded before anything else can fail.
+    let mut enabled_controller = false;
+    if !hierarchy.enabled_for_children(PIDS) {
+        hierarchy.enable_for_children(PIDS).map_err(|e| {
+            Error::with_source(
+                format!("the {PIDS} controller could not be enabled for child cgroups"),
+                e,
+            )
+        })?;
+        enabled_controller = true;
     }
 
+    // Owned from here on, so every path out of this function undoes what was
+    // done -- which is why this is built before the directory it names exists.
     let path = hierarchy.own_dir().join(name);
-    fs::create_dir(&path)
-        .map_err(|e| Error::with_source(format!("Can't create {}", path.display()), e))?;
-    // Owned from here on, so every path out of this function removes it.
-    let cgroup = Cgroup { path };
+    let cgroup = Cgroup {
+        path,
+        hierarchy: hierarchy.clone(),
+        enabled_controller,
+    };
+
+    fs::create_dir(cgroup.path())
+        .map_err(|e| Error::with_source(format!("Can't create {}", cgroup.path().display()), e))?;
 
     cgroup.set_process_limit(max).map_err(|e| {
         Error::with_source(
@@ -293,12 +380,92 @@ mod tests {
         fn leaf(&self) -> PathBuf {
             self.root.join("user.slice").join("leaf.scope")
         }
+
+        /// Real cgroupfs keeps a cgroup's interface files out of the way of
+        /// `rmdir`; an ordinary directory does not, so the stand-ins are
+        /// cleared to leave the removal about the cgroup itself.
+        fn clear_stand_ins(path: &Path) {
+            for entry in fs::read_dir(path).expect("the cgroup is readable") {
+                fs::remove_file(entry.expect("an entry").path()).expect("clear the stand-in");
+            }
+        }
     }
 
     impl Drop for FakeHierarchy {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// What the sandbox turned on, the sandbox turns off again.
+    ///
+    /// Enabling a controller for a cgroup's children is not a private change:
+    /// cgroup v2 will not let a cgroup both distribute resources and hold
+    /// processes, so leaving it on makes every later child cgroup of the
+    /// caller's own cgroup one that nothing can be moved into. Measured on a
+    /// real hierarchy before this was fixed: one run of `--limit nproc` that
+    /// *failed* to use the cgroup left `subtree_control` reading `pids`, and a
+    /// child cgroup created afterwards was `domain invalid`.
+    //
+    // [spec:sandbox:req:limits.cgroup-cleanup/test]
+    #[test]
+    fn the_controller_is_turned_off_again_if_we_turned_it_on() {
+        let fake = FakeHierarchy::new("restore", "pids");
+        let control = fake.leaf().join("cgroup.subtree_control");
+
+        let made = prepare(&fake.hierarchy(), "sandbox-1", 64).expect("prepare the cgroup");
+        FakeHierarchy::clear_stand_ins(made.path());
+        drop(made);
+
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "-pids",
+            "the controller this sandbox enabled was left on"
+        );
+    }
+
+    /// And what it found already on, it leaves on. Turning off a controller the
+    /// caller enabled for its own reasons would be the same defect pointed the
+    /// other way.
+    //
+    // [spec:sandbox:req:limits.cgroup-cleanup/test]
+    #[test]
+    fn a_controller_that_was_already_on_is_left_alone() {
+        let fake = FakeHierarchy::new("keep", "pids");
+        let control = fake.leaf().join("cgroup.subtree_control");
+        fs::write(&control, "pids").expect("enable it beforehand");
+
+        let made = prepare(&fake.hierarchy(), "sandbox-1", 64).expect("prepare the cgroup");
+        FakeHierarchy::clear_stand_ins(made.path());
+        drop(made);
+
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "pids",
+            "a controller the caller had already enabled was turned off"
+        );
+    }
+
+    /// A second sandbox under the same cgroup found the controller already on,
+    /// so it recorded nothing to restore and is relying on this one not to take
+    /// it away underneath it. Any remaining child cgroup says so.
+    //
+    // [spec:sandbox:req:limits.cgroup-cleanup/test]
+    #[test]
+    fn the_controller_stays_while_another_cgroup_still_needs_it() {
+        let fake = FakeHierarchy::new("sibling", "pids");
+        let control = fake.leaf().join("cgroup.subtree_control");
+
+        let first = prepare(&fake.hierarchy(), "sandbox-1", 64).expect("prepare the first");
+        FakeHierarchy::clear_stand_ins(first.path());
+        fs::create_dir(fake.leaf().join("sandbox-2")).expect("a second sandbox's cgroup");
+        drop(first);
+
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "+pids",
+            "the controller was withdrawn while another cgroup still needed it"
+        );
     }
 
     /// The unified hierarchy is the `0::` line, whatever else the file lists.

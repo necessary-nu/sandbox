@@ -80,11 +80,38 @@ system provides.
 > [spec:sandbox:req:limits.cgroup-cleanup]
 > The cgroup the sandbox created MUST be removed once the sandboxed processes
 > have exited, including on the paths where the sandbox exits because of a
-> failure after creating it.
+> failure after creating it. Anything the sandbox turned on to create it MUST be
+> turned off again.
 >
 > An abandoned cgroup directory cannot be removed by anything that does not
 > know it existed, and one per invocation accumulates for the lifetime of the
 > session.
+>
+> **"Once they have exited" is the whole of the first sentence, and the first
+> implementation removed it earlier than that.** The monitor returns as soon as
+> it has the sandboxed command's exit status — which the sandbox's own pid 1
+> writes to an eventfd partway through *its* wait loop, before it has finished
+> reaping and exited. So the removal ran while the cgroup still held processes,
+> the kernel refused it with `EBUSY`, and the refusal went into a discarded
+> result. Removal therefore waits for the cgroup to report itself unpopulated,
+> bounded so that a process which never exits cannot hold the launcher open, and
+> says so if it gives up.
+>
+> The second sentence is the one that damaged the host. Creating the cgroup
+> needs the `pids` controller distributed to the parent's children, which the
+> sandbox enables when it is not already on — and never turned off again. cgroup
+> v2 does not let a cgroup both distribute resources and hold processes, so
+> leaving it on makes every later child cgroup of the caller's own cgroup a
+> `domain invalid` one that no process can be moved into. Measured on a real
+> hierarchy: `subtree_control` empty and child cgroups working before a run;
+> `pids` and `domain invalid` after a single run that *failed* to use the cgroup
+> at all and fell back to `RLIMIT_NPROC`. A hardening control that cannot be
+> applied must not leave the host worse than it found it.
+>
+> Turned off only where this sandbox turned it on, and only where no child
+> cgroup remains: a second sandbox under the same parent found the controller
+> already enabled, recorded nothing to restore, and is relying on the first not
+> to withdraw it.
 
 ## Surface
 
