@@ -8,7 +8,11 @@
 mod common;
 
 use common::{sandbox_bin, stderr, stdout};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A destination is resolved by prefixing `/newroot`, so `..` is resolved by
 /// the kernel afterwards and can walk back out -- to `/oldroot`, where the
@@ -192,4 +196,106 @@ fn chmod_still_works_inside_the_sandbox() {
 
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "755");
+}
+
+/// A source is resolved once, and everything afterwards names what it resolved
+/// to rather than walking the path again.
+///
+/// Setup stats the source to decide whether the destination should be a
+/// directory or a file, and then mounts it. While those were two separate
+/// resolutions of one path, a party able to replace a component between them
+/// could make them disagree — and, more to the point, could redirect the mount
+/// onto something the sandbox was never asked for.
+///
+/// The disagreement is the half of it observable from outside: a destination
+/// created as a directory for a source that has since become a regular file
+/// fails to mount. Two resolutions produce that within a handful of runs; one
+/// cannot produce it at all, whichever of the two objects the name meant at the
+/// moment it was resolved.
+//
+// [spec:sandbox:req:mount.source-pinned/test]
+#[test]
+fn a_bind_source_is_pinned_when_it_is_resolved() {
+    let dir = common::scratch_dir("source-swap");
+    let good = dir.join("good");
+    let evil = dir.join("evil");
+    std::fs::create_dir(&good).expect("create the directory source");
+    std::fs::write(good.join("GOOD"), b"").expect("mark the directory source");
+    std::fs::write(&evil, b"").expect("create the file source");
+
+    // Exchanged rather than renamed in a pair, so the name the sandbox was
+    // given always exists and always resolves; only what it resolves to
+    // alternates.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (stop, good, evil) = (Arc::clone(&stop), good.clone(), evil.clone());
+        std::thread::spawn(move || {
+            let good = CString::new(good.as_os_str().as_bytes()).unwrap();
+            let evil = CString::new(evil.as_os_str().as_bytes()).unwrap();
+            while !stop.load(Ordering::Relaxed) {
+                // SAFETY: two NUL-terminated paths that outlive the call.
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        good.as_ptr(),
+                        libc::AT_FDCWD,
+                        evil.as_ptr(),
+                        libc::RENAME_EXCHANGE,
+                    )
+                };
+                assert_eq!(rc, 0, "RENAME_EXCHANGE failed");
+            }
+        })
+    };
+
+    for round in 0..40 {
+        let out = Command::new(sandbox_bin())
+            .args(["--bind", "/:/:ro", "--tmpfs", "/tmp", "--bind"])
+            .arg(format!("{}:/tmp/x", good.display()))
+            .args(["/bin/ls", "/tmp/x"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn sandbox");
+
+        // The directory source lists its marker; the file source lists itself.
+        let seen = stdout(&out);
+        let seen = seen.trim();
+        assert!(
+            out.status.success() && (seen == "GOOD" || seen == "/tmp/x"),
+            "round {round}: the stat and the mount saw different sources: {}",
+            stderr(&out)
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("the flipping thread");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pinning a source must not mean opening it. A socket cannot be opened at all
+/// — `open(2)` answers ENXIO — and a fifo with no writer blocks until one
+/// arrives, so a source descriptor taken with anything but `O_PATH` turns a
+/// bind of either into a failure or a hang. Nothing about a bind needs the file
+/// to be readable; the descriptor is there to name it and for nothing else.
+//
+// [spec:sandbox:req:mount.source-pinned/test]
+#[test]
+fn a_source_that_cannot_be_opened_is_still_bindable() {
+    let dir = common::scratch_dir("source-socket");
+    let sock = dir.join("sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock).expect("bind a unix socket");
+
+    let out = Command::new(sandbox_bin())
+        .args(["--bind", "/:/:ro", "--tmpfs", "/tmp", "--bind"])
+        .arg(format!("{}:/tmp/s", sock.display()))
+        .args(["/bin/sh", "-c", "test -S /tmp/s && echo SOCKET"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "SOCKET");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

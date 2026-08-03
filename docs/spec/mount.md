@@ -65,6 +65,49 @@ still reachable, and has to be, because that is where the sources come from.
 > sandbox-created symlink, loudly, rather than losing the guarantee; it does not
 > make 5.6 a minimum, because the reduced behaviour is still correct.
 
+## A source is resolved once
+
+> [spec:sandbox:req:mount.source-pinned]
+> A bind or overlay source MUST be resolved once, before setup, and every
+> operation on it afterwards MUST name the object it resolved to rather than
+> the path that named it.
+>
+> Sources are the other half of setup, and the half that reaches the host: a
+> destination is a place inside the sandbox, a source is a place outside it.
+> They were resolved with `realpath()` before setup and then carried on as
+> text, so every use afterwards was a fresh walk of the same path — the stat
+> that decides whether the destination should be a directory or a file, the
+> mount itself, each layer named in an overlay's option string — with nothing
+> tying any of those walks to the one that came before.
+>
+> A party who can replace a component of a source path between two of those
+> walks decides what gets mounted. Demonstrated by exchanging a directory and a
+> regular file at the source's name while sandboxes start: 27 runs in 60 created
+> the destination as one of the two and mounted the other onto it, which is that
+> window seen from the outside. On an ordinary host the writer of a source
+> directory is the trusted party, which is why this is Low; a source under
+> `/tmp`, under a home directory, or anywhere else a sandboxed workload can
+> reach is where it is not.
+>
+> So a source is opened once, with `O_PATH`, in the mount namespace the mounts
+> will happen in, and everything after that names `/proc/self/fd/N`. `O_PATH`
+> because the file is not being read, only named: an ordinary open of a fifo
+> source would block waiting for a writer and of a socket would fail outright,
+> and neither has anything to do with binding it. The canonical path is read
+> back from that descriptor rather than resolved a second time, so what a
+> message names and what was pinned cannot disagree.
+>
+> A source given as a descriptor is the exception, and not by choice. A mount
+> source has to belong to the mount namespace doing the mounting, and the
+> caller's descriptor was opened before the sandbox unshared its own —
+> `mount(2)` answers `EINVAL` for it whether it is used directly or reopened
+> through `/proc/self/fd`, because either way it carries the mount it was opened
+> against. Such a source has to be named and opened again, which is one
+> resolution that cannot be removed. It is what the stat compare after the mount
+> has always been for; the difference is that the compare was previously racing
+> a third walk of the path, and now decides between the caller's descriptor and
+> what was actually mounted.
+
 ## The mount table is keyed by id, not indexed by it
 
 > [spec:sandbox:req:mount.table-by-id]

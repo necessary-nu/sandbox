@@ -49,6 +49,14 @@ children (
                     main ([spec:sandbox:req:lifecycle.die-with-parent-race])
                 }
             }
+
+            {
+                id post-port.source-pinned
+                title "Pin a bind or overlay source when it is resolved, so nothing walks the path again"
+                implements {
+                    main ([spec:sandbox:req:mount.source-pinned])
+                }
+            }
         )
         log (
             {

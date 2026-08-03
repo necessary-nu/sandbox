@@ -12,7 +12,7 @@ use utils::{
 
 use std::ffi::{CStr, CString, OsStr, c_char};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
@@ -28,7 +28,20 @@ use super::state::SetupOpType::{
 };
 use super::state::{SetupOpFlags, SetupOpType, State};
 
-fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path) {
+/// `src` and `dest` are what the kernel is given, `shown` the pair of names to
+/// put in a message if it refuses.
+///
+/// They are not the same thing any more. A source is named by the descriptor it
+/// was pinned to and a destination by the one it resolved to inside the
+/// sandbox, so both arrive here as `/proc/self/fd/N` paths, which name the right
+/// files and tell a reader nothing.
+fn setup_op_bind_mount(
+    st: &State,
+    options: BindOptions,
+    src: &Path,
+    dest: &Path,
+    shown: (&Path, &Path),
+) {
     let mut failing_path: Option<PathBuf> = None;
 
     // We always bind directories recursively, otherwise this would let us
@@ -45,7 +58,11 @@ fn setup_op_bind_mount(st: &State, options: BindOptions, src: &Path, dest: &Path
         die_with_bind_result(
             &e,
             failing_path.as_deref(),
-            &format!("Can't bind mount {} on {}", src.display(), dest.display()),
+            &format!(
+                "Can't bind mount {} on {}",
+                shown.0.display(),
+                shown.1.display()
+            ),
         );
     }
 
@@ -63,7 +80,7 @@ fn octal_hash(v: u32) -> String {
     }
 }
 
-fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
+fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, op_dest: &Path, dest: &Path) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die(&format!(
@@ -87,7 +104,7 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, dest: &Path) {
         MountFlags::NOSUID | MountFlags::NODEV,
         opt_label.as_deref(),
     ) {
-        die_with_mount_error(&format!("Can't mount tmpfs on {}", dest.display()), e);
+        die_with_mount_error(&format!("Can't mount tmpfs on {}", op_dest.display()), e);
     }
 }
 
@@ -127,6 +144,7 @@ fn setup_op_bind(
     st: &mut State,
     i: usize,
     source_mode: u32,
+    op_source: &Path,
     op_dest: &Path,
     source: &Path,
     dest: &Path,
@@ -154,7 +172,7 @@ fn setup_op_bind(
         bind_flags |= BindOptions::DEVICES;
     }
 
-    setup_op_bind_mount(st, bind_flags, source, dest);
+    setup_op_bind_mount(st, bind_flags, source, dest, (op_source, op_dest));
 
     // Taken out of the op here, so that it is closed by dropping it at the end
     // of this block -- where the C code closed it -- and cleared either way.
@@ -163,7 +181,7 @@ fn setup_op_bind(
         let fd_st = fstat(op_fd.as_fd())
             .unwrap_or_else(|e| die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()), e));
         let mount_st = lstat(dest).unwrap_or_else(|e| {
-            die_with_error(&format!("Can't stat mount at {}", dest.display()), e)
+            die_with_error(&format!("Can't stat mount at {}", op_dest.display()), e)
         });
 
         if fd_st.st_ino != mount_st.st_ino || fd_st.st_dev != mount_st.st_dev {
@@ -187,14 +205,17 @@ fn setup_op_overlay(
     ensure_dir(dest, 0o755)
         .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
+    // Each layer is named by the descriptor it was pinned to, for the reason
+    // every other source is: the kernel resolves these option paths itself,
+    // whenever it gets to them, and a name would be resolved afresh there.
     if let Some(op_source) = op_source {
-        sb_append(&mut sb, b"upperdir=/oldroot");
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(op_source));
-        sb_append(&mut sb, b",workdir=/oldroot");
+        sb_append(&mut sb, b"upperdir=");
+        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, op_source)));
+        sb_append(&mut sb, b",workdir=");
         *i += 1;
         // The workdir lives in the OverlaySrc op that follows.
         let workdir = st.ops[*i].source.as_deref().unwrap();
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(workdir));
+        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, workdir)));
         sb_append(&mut sb, b",");
     } else if st.ops[*i].kind == TmpOverlayMount {
         sb_append(
@@ -207,14 +228,14 @@ fn setup_op_overlay(
         *tmp_overlay_idx += 1;
     }
 
-    sb_append(&mut sb, b"lowerdir=/oldroot");
+    sb_append(&mut sb, b"lowerdir=");
     while *i + 1 < st.ops.len() && st.ops[*i + 1].kind == OverlaySrc {
         *i += 1;
         if multi_src {
-            sb_append(&mut sb, b":/oldroot");
+            sb_append(&mut sb, b":");
         }
         let src = st.ops[*i].source.as_deref().unwrap();
-        sb_append_escape_for_mount_options(&mut sb, path_bytes(src));
+        sb_append_escape_for_mount_options(&mut sb, path_bytes(&source_path(st, *i, src)));
         multi_src = true;
     }
 
@@ -242,14 +263,14 @@ fn setup_op_overlay(
             die(&format!(
                 "Can't make overlay mount on {} with options {}: \
                  Overlay directories may not overlap",
-                dest.display(),
+                op_dest.display(),
                 opts
             ));
         }
         die_with_mount_error(
             &format!(
                 "Can't make overlay mount on {} with options {}",
-                dest.display(),
+                op_dest.display(),
                 opts
             ),
             e,
@@ -257,7 +278,7 @@ fn setup_op_overlay(
     }
 }
 
-fn setup_op_remount_ro(st: &State, dest: &Path) {
+fn setup_op_remount_ro(st: &State, op_dest: &Path, dest: &Path) {
     let mut failing_path: Option<PathBuf> = None;
 
     let bind_result = bind_mount(
@@ -272,7 +293,7 @@ fn setup_op_remount_ro(st: &State, dest: &Path) {
         die_with_bind_result(
             &e,
             failing_path.as_deref(),
-            &format!("Can't remount readonly on {}", dest.display()),
+            &format!("Can't remount readonly on {}", op_dest.display()),
         );
     }
 
@@ -292,17 +313,24 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
             MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
             None::<&CStr>,
         ) {
-            die_with_mount_error(&format!("Can't mount proc on {}", dest.display()), e);
+            die_with_mount_error(&format!("Can't mount proc on {}", op_dest.display()), e);
         }
     } else {
         // Use system procfs, as we share pid namespace anyway
-        setup_op_bind_mount(st, BindOptions::empty(), Path::new("oldroot/proc"), dest);
+        setup_op_bind_mount(
+            st,
+            BindOptions::empty(),
+            Path::new("oldroot/proc"),
+            dest,
+            (Path::new("/proc"), op_dest),
+        );
     }
 
     // Cover weird old subdirs of /proc that could be problematic.
     let cover_proc_dirs: [&[u8]; 4] = [b"sys", b"sysrq-trigger", b"irq", b"bus"];
     for name in cover_proc_dirs {
         let subdir = path_child(dest, name);
+        let shown = path_child(op_dest, name);
         if let Err(e) = access(&subdir, Access::WRITE_OK) {
             // The file is already read-only or doesn't exist.
             if matches!(
@@ -312,10 +340,16 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
                 continue;
             }
 
-            die_with_error(&format!("Can't access {}", subdir.display()), e);
+            die_with_error(&format!("Can't access {}", shown.display()), e);
         }
 
-        setup_op_bind_mount(st, BindOptions::READONLY, &subdir, &subdir);
+        setup_op_bind_mount(
+            st,
+            BindOptions::READONLY,
+            &subdir,
+            &subdir,
+            (&shown, &shown),
+        );
     }
 }
 
@@ -323,12 +357,14 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
     ensure_dir(dest, 0o755)
         .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
-    setup_op_tmpfs_mount(st, 0o755, 0, dest);
+    setup_op_tmpfs_mount(st, 0o755, 0, op_dest, dest);
 
     let devnodes: [&[u8]; 6] = [b"null", b"zero", b"full", b"random", b"urandom", b"tty"];
     for node in devnodes {
         let node_dest = path_child(dest, node);
         let node_src = path_child(Path::new("/oldroot/dev"), node);
+        let shown_src = path_child(Path::new("/dev"), node);
+        let shown_dest = path_child(op_dest, node);
         create_file(&node_dest, 0o444, None).unwrap_or_else(|e| {
             die_with_error(
                 &format!(
@@ -339,7 +375,13 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
                 e,
             )
         });
-        setup_op_bind_mount(st, BindOptions::DEVICES, &node_src, &node_dest);
+        setup_op_bind_mount(
+            st,
+            BindOptions::DEVICES,
+            &node_src,
+            &node_dest,
+            (&shown_src, &shown_dest),
+        );
     }
 
     let stdionodes: [&[u8]; 3] = [b"stdin", b"stdout", b"stderr"];
@@ -416,7 +458,13 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
             die_with_error(&format!("creating {}/console", op_dest.display()), e)
         });
 
-        setup_op_bind_mount(st, BindOptions::DEVICES, &src_tty_dev, &dest_console);
+        setup_op_bind_mount(
+            st,
+            BindOptions::DEVICES,
+            &src_tty_dev,
+            &dest_console,
+            (host_tty_dev, &path_append(op_dest, b"/console")),
+        );
     }
 }
 
@@ -426,7 +474,7 @@ fn setup_op_tmpfs(st: &State, perms: u32, size: usize, op_dest: &Path, dest: &Pa
     ensure_dir(dest, 0o755)
         .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
-    setup_op_tmpfs_mount(st, perms, size, dest);
+    setup_op_tmpfs_mount(st, perms, size, op_dest, dest);
 }
 
 fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
@@ -440,7 +488,7 @@ fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
         MountFlags::empty(),
         None::<&CStr>,
     ) {
-        die_with_mount_error(&format!("Can't mount mqueue on {}", dest.display()), e);
+        die_with_mount_error(&format!("Can't mount mqueue on {}", op_dest.display()), e);
     }
 }
 
@@ -548,6 +596,7 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
         },
         tempfile,
         dest,
+        (tempfile, op_dest),
     );
 
     // Remove the file so the app can't get to it in any other way.
@@ -686,11 +735,31 @@ fn newroot_fd() -> OwnedFd {
 ///
 /// During setup that is the host's, mounted under `/oldroot` -- the sandbox may
 /// have been told to put something else at `/proc`, or nothing, and this must
-/// not depend on which. The descriptor is leaked deliberately: the path has to
-/// stay valid for as long as whatever was handed it, and setup ends in
-/// `execve`.
-fn path_through_fd(fd: OwnedFd) -> PathBuf {
-    PathBuf::from(format!("/oldroot/proc/self/fd/{}", fd.into_raw_fd()))
+/// not depend on which.
+///
+/// The path names the descriptor, so it is worth only as much as the
+/// descriptor's remaining lifetime. A source is named by a descriptor the op
+/// holds until `close_ops_fd`; a destination is named by one that is leaked
+/// deliberately at the call site with `into_raw_fd`, because nothing survives
+/// there to hold it and setup ends in `execve`.
+fn path_through_fd(fd: RawFd) -> PathBuf {
+    PathBuf::from(format!("/oldroot/proc/self/fd/{fd}"))
+}
+
+/// The path an op should act on for its source.
+///
+/// A pinned source is named by its descriptor, so the stat that decides what
+/// the destination should be and the mount that follows both act on the object
+/// the path named when it was resolved, rather than on whatever answers to that
+/// path by the time each one runs. The unpinned case is a `--bind-try` whose
+/// source was absent, which fails the stat below and is skipped.
+//
+// [spec:sandbox:req:mount.source-pinned]
+fn source_path(st: &State, i: usize, op_source: &Path) -> PathBuf {
+    match &st.ops[i].source_fd {
+        Some(fd) => path_through_fd(fd.as_raw_fd()),
+        None => get_oldroot_path(op_source),
+    }
 }
 
 /// The path an op should act on for a destination that must already exist,
@@ -708,7 +777,7 @@ fn existing_dest_in_root(op_dest: &Path) -> PathBuf {
     let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
     let resolved = utils::resolve_in_root(newroot.as_fd(), rel, OFlags::PATH)
         .unwrap_or_else(|e| die_with_error(&format!("Can't resolve {}", op_dest.display()), e));
-    path_through_fd(resolved)
+    path_through_fd(resolved.into_raw_fd())
 }
 
 fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> PathBuf {
@@ -725,7 +794,7 @@ fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> P
         return get_newroot_path(op_dest);
     };
 
-    let mut path = path_through_fd(parent);
+    let mut path = path_through_fd(parent.into_raw_fd());
     path.push(last);
     let _ = st;
     path
@@ -748,7 +817,7 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
         if let Some(op_source) = op_source.as_deref()
             && st.ops[i].kind != MakeSymlink
         {
-            let s = get_oldroot_path(op_source);
+            let s = source_path(st, i, op_source);
             let Some(mode) = resolve_op_source_mode(st, i, &s, op_source) else {
                 i += 1;
                 continue; // Ignore and move on
@@ -768,6 +837,7 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 st,
                 i,
                 source_mode,
+                op_source.as_deref().unwrap(),
                 op_dest.as_deref().unwrap(),
                 source.as_deref().unwrap(),
                 dest.as_deref().unwrap(),
@@ -782,7 +852,9 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
                 dest.as_deref().unwrap(),
             ),
 
-            RemountRoNoRecursive => setup_op_remount_ro(st, dest.as_deref().unwrap()),
+            RemountRoNoRecursive => {
+                setup_op_remount_ro(st, op_dest.as_deref().unwrap(), dest.as_deref().unwrap());
+            }
 
             MountProc => setup_op_proc(
                 st,
@@ -846,25 +918,41 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
 pub(super) fn close_ops_fd(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
-        // Dropping the op's descriptor closes it.
+        // Dropping the op's descriptors closes them. The pinned source is done
+        // with too: every mount that named it has been made.
         st.ops[i].fd = None;
+        st.ops[i].source_fd = None;
         i += 1;
     }
 }
 
-// We need to resolve relative symlinks in the sandbox before we chroot.
+/// Resolve every source once, here, and hold on to what each one resolved to.
+///
+/// Runs in the sandbox's own mount namespace, before the chroot, and while the
+/// sources are still reachable by the names the caller gave them.
+///
+/// Descriptor-sourced binds are the one shape that cannot be pinned in one
+/// step, and the reason is not a shortcut: a mount source has to live in the
+/// namespace doing the mounting, and the caller's descriptor was opened before
+/// this process unshared its own. Measured, not reasoned -- `mount(2)` returns
+/// `EINVAL` for such a descriptor whether it is used directly or reopened
+/// through `/proc/self/fd`, because either way it carries the mount it was
+/// opened against. Naming it and opening the name is the only way across, so
+/// that is one resolution the sandbox cannot avoid; it is what the stat compare
+/// at the end of [`setup_op_bind`] is there to catch.
+//
+// [spec:sandbox:req:mount.source-pinned]
 pub(super) fn resolve_symlinks_in_ops(st: &mut State) {
     let mut i = 0usize;
     while i < st.ops.len() {
         match st.ops[i].kind {
             RoBindMount | DevBindMount | BindMount | OverlaySrc | OverlayMount => {
                 let old_source = st.ops[i].source.clone().unwrap();
-                // canonicalize() is realpath(path, NULL) underneath, so the
-                // resolution and the error it reports are the same; it just
-                // owns the buffer instead of handing us one to free.
-                match std::fs::canonicalize(&old_source) {
+                match pin_source(&old_source, st.ops[i].fd.is_some()) {
                     Err(e) => {
-                        // On failure the source is left as it was.
+                        // On failure the source is left as it was, unpinned:
+                        // setup skips the op when the stat of its source fails
+                        // for the same reason.
                         if !(st.ops[i].flags.contains(SetupOpFlags::ALLOW_NOTEXIST)
                             && e.raw_os_error() == Some(libc::ENOENT))
                         {
@@ -874,13 +962,52 @@ pub(super) fn resolve_symlinks_in_ops(st: &mut State) {
                             );
                         }
                     }
-                    Ok(resolved) => st.ops[i].source = Some(resolved),
+                    Ok((resolved, fd)) => {
+                        st.ops[i].source = Some(resolved);
+                        st.ops[i].source_fd = Some(fd);
+                    }
                 }
             }
             _ => {}
         }
         i += 1;
     }
+}
+
+/// Open a source, and read back the path it turned out to be.
+///
+/// `O_PATH` because a source is not being read here, only named, and because
+/// the alternative opens whatever it names: a fifo source would block waiting
+/// for a writer, and a device source would be opened as a device.
+///
+/// The path comes back *from the descriptor* rather than from a second walk, so
+/// what gets reported and what got pinned cannot disagree. This replaces a
+/// `canonicalize()` that produced only a path, leaving it to be resolved again
+/// by the mount and by everything else that came after it.
+///
+/// `from_fd` reverses the two steps for the one source that has to be named:
+/// there the caller's descriptor is what exists and a path in this namespace is
+/// what is needed. `canonicalize()` is `realpath(path, NULL)` underneath, so it
+/// reads that name exactly as the C did -- including refusing a source that has
+/// since been unlinked, which `/proc` would otherwise report with a
+/// `" (deleted)"` suffix.
+///
+/// `/proc` is this process's own here: `pivot_root` has not happened yet, so
+/// none of this goes through `/oldroot`.
+fn pin_source(source: &Path, from_fd: bool) -> io::Result<(PathBuf, OwnedFd)> {
+    let open_path = |p: &Path| {
+        rustix::io::retry_on_intr(|| open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
+    };
+
+    if from_fd {
+        let named = std::fs::canonicalize(source)?;
+        let fd = open_path(&named)?;
+        return Ok((named, fd));
+    }
+
+    let fd = open_path(source)?;
+    let resolved = readlink_malloc(Path::new(&format!("/proc/self/fd/{}", fd.as_raw_fd())))?;
+    Ok((resolved, fd))
 }
 
 #[cfg(test)]

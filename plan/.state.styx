@@ -1,6 +1,6 @@
 schema_version 7
 
-last_sync_at 2026-08-02T12:45:51.036361624Z
+last_sync_at 2026-08-03T11:57:37.67970612Z
 
 rule_versions (
     {id apparmor.confinement, version 0}
@@ -31,6 +31,7 @@ rule_versions (
     {id landlock.newer-abi-reported, version 0}
     {id landlock.path-spec, version 0}
     {id landlock.ruleset, version 0}
+    {id lifecycle.die-with-parent-race, version 0}
     {id limits.apply-order, version 0}
     {id limits.cgroup-cleanup, version 0}
     {id limits.cgroup-delegation, version 1}
@@ -40,6 +41,7 @@ rule_versions (
     {id limits.rlimit-set, version 0}
     {id limits.spec, version 0}
     {id mount.destination-stays-inside, version 0}
+    {id mount.source-pinned, version 0}
     {id mount.table-by-id, version 0}
     {id seccomp.argument-mask, version 0}
     {id seccomp.composition, version 1}
@@ -63,9 +65,11 @@ derived_priorities (
     {id hardening.api, priority 0, derived_at 2026-08-01T22:59:37.906979526Z}
     {id post-port, priority 0, derived_at 2026-08-01T19:01:44.062014749Z}
     {id post-port.destinations, priority 0, derived_at 2026-08-02T11:26:40.684368965Z}
+    {id post-port.die-with-parent, priority 0, derived_at 2026-08-03T11:51:54.929255439Z}
     {id post-port.fail-closed, priority 0, derived_at 2026-08-02T12:43:01.074609993Z}
     {id post-port.mount-table, priority 0, derived_at 2026-08-02T12:45:51.036361624Z}
     {id post-port.review-findings, priority 0, derived_at 2026-08-02T12:34:22.090128531Z}
+    {id post-port.source-pinned, priority 0, derived_at 2026-08-03T11:52:00.999441763Z}
 )
 
 impl_evidence (
@@ -252,6 +256,14 @@ impl_evidence (
     ), rule_versions_seen (
         {id mount.destination-stays-inside, version 0}
     )}
+    {id post-port.die-with-parent, covered_rules (
+        lifecycle.die-with-parent-race
+    ), covered_claims (
+        {impl_name main, rule lifecycle.die-with-parent-race}
+    ), rule_versions_seen (
+        {id lifecycle.die-with-parent-race, version 0}
+        {id mount.destination-stays-inside, version 0}
+    )}
     {id post-port.fail-closed, covered_rules (
         landlock.newer-abi-reported
         sync.barriers-fail-closed
@@ -282,6 +294,13 @@ impl_evidence (
         {id config.paths-round-trip, version 0}
         {id fd.consumed-once, version 0}
         {id fd.inheritance, version 0}
+    )}
+    {id post-port.source-pinned, covered_rules (
+        mount.source-pinned
+    ), covered_claims (
+        {impl_name main, rule mount.source-pinned}
+    ), rule_versions_seen (
+        {id mount.source-pinned, version 0}
     )}
     {id root-emulation.mask, covered_rules (
         seccomp.argument-mask

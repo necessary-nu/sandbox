@@ -326,6 +326,11 @@ pub(super) struct SetupOp {
     // from the command line, owned until the op that consumes it closes it (or
     // close_ops_fd does, before the exec).
     pub(super) fd: Option<OwnedFd>,
+    // What the source resolved to when the ops were resolved, held open so that
+    // everything afterwards names the object rather than walking the path
+    // again. Set by resolve_symlinks_in_ops for the ops that have a source to
+    // pin; `None` for the rest, and for a --bind-try whose source is absent.
+    pub(super) source_fd: Option<OwnedFd>,
     pub(super) flags: SetupOpFlags,
     pub(super) perms: u32,
     pub(super) size: usize, // number of bytes, zero means unset/default
@@ -338,6 +343,7 @@ pub(super) fn setup_op_new(st: &mut State, kind: SetupOpType) -> usize {
         source: None,
         dest: None,
         fd: None,
+        source_fd: None,
         flags: SetupOpFlags::empty(),
         perms: 0,
         size: 0,
