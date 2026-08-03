@@ -8,6 +8,41 @@ each of those specifications does not have to restate it.
 
 ## Failure is not degradation
 
+> [spec:sandbox:req:hardening.preflight]
+> A control the caller named that the running kernel cannot provide MUST be
+> refused before the sandbox is built, wherever that is knowable by asking.
+>
+> "There is no minimum kernel version" holds only because each control says so
+> when it cannot be had. It says nothing about *when*, and most of them said it
+> last: Landlock and the `AppArmor` transition are applied once the sandbox
+> exists, `--close-fds` just before the exec. That placement is right — it is
+> when they must take effect — and it is the wrong place to find out they are
+> impossible. Measured: a run naming a profile that could not work reported a
+> child pid and a mount namespace on its status descriptor, built every
+> namespace and mount, and refused at the end. A caller invoking the sandbox once
+> per package pays for the whole thing to be told no.
+>
+> A late refusal can also arrive somewhere that distorts it. That same run said
+> "Read-only file system", because a transition is requested by *writing* to
+> `/proc/self/attr` and the sandbox's `/proc` was a read-only bind — so the
+> message described the sandbox rather than the request, and the profile named
+> was never the problem.
+>
+> The checks MUST be pure queries: Landlock's ABI version, a `close_range` over a
+> range no descriptor can occupy, the loaded profile listing. Nothing is created
+> and nothing is enabled, so a preflight that runs on every invocation costs
+> nothing and cannot itself be the thing that fails.
+>
+> A check that cannot answer MUST say nothing. The profile listing is
+> root-readable on an ordinary system, so an unreadable one is a question this
+> cannot settle rather than a profile that is absent; refusing on it would turn
+> working configurations into errors for every unprivileged caller. The late
+> application remains the thing that decides.
+>
+> Under `--not-a-security-boundary` there is nothing to fail fast about, since
+> none of these is fatal, and the sites that step over a control already report
+> it. The preflight MUST stay quiet there rather than reporting everything twice.
+
 > [spec:sandbox:req:hardening.no-silent-degradation]
 > A hardening control that the caller asked for and that the sandbox cannot
 > apply MUST be fatal: the sandbox MUST report the reason and exit non-zero

@@ -369,4 +369,9 @@ impl_evidence (
     ), covered_claims (
         {impl_name main, rule seccomp.exec-log}
     )}
+    {id post-port.preflight, covered_rules (
+        hardening.preflight
+    ), covered_claims (
+        {impl_name main, rule hardening.preflight}
+    )}
 )

@@ -65,6 +65,14 @@ children (
                     main ([spec:sandbox:req:seccomp.exec-log])
                 }
             }
+
+            {
+                id post-port.preflight
+                title "Refuse a control the kernel cannot provide before building the sandbox, not after"
+                implements {
+                    main ([spec:sandbox:req:hardening.preflight])
+                }
+            }
         )
         log (
             {

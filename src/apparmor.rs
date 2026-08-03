@@ -28,6 +28,9 @@ const CURRENT: &str = "/proc/self/attr/apparmor/current";
 /// Where a transition is requested.
 const EXEC: &str = "/proc/self/attr/apparmor/exec";
 
+/// Every profile the kernel has loaded, one per line as `name (mode)`.
+const PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
+
 /// Ask the kernel to transition into `profile` at the next `execve`.
 ///
 /// The value is written in one `write(2)`, as the attribute files require. Two
@@ -112,6 +115,44 @@ impl Confinement {
     }
 }
 
+/// Why a transition into `name` cannot work, where that is knowable before the
+/// sandbox is built.
+///
+/// `None` means "nothing here rules it out", which is not the same as "it will
+/// work". The profile listing is root-readable on most systems, so an
+/// unreadable one is a question this cannot answer rather than a profile that
+/// is not there -- and refusing on that would turn a working configuration into
+/// an error for anyone not running as root. The transition itself remains the
+/// thing that decides; this only catches the cases it would decide badly, late,
+/// and from inside a sandbox that distorts the reason.
+//
+// [spec:sandbox:req:hardening.preflight]
+#[must_use]
+pub fn transition_refusal(name: &OsStr) -> Option<String> {
+    if !Confinement::current().is_enabled() {
+        return Some("AppArmor is not loaded in the running kernel".to_owned());
+    }
+
+    let listing = fs::read_to_string(PROFILES).ok()?;
+    let wanted = name.to_string_lossy();
+
+    (!profile_listed(&listing, &wanted)).then(|| {
+        format!("no AppArmor profile named {wanted} is loaded; the sandbox will not load one")
+    })
+}
+
+/// Whether `name` appears in a profile listing.
+///
+/// Each line is `name (mode)`, and a profile name may itself contain spaces and
+/// parentheses -- they are paths, and a path may contain any byte but NUL -- so
+/// the mode is taken from the *end* rather than the name from the beginning.
+fn profile_listed(listing: &str, name: &str) -> bool {
+    listing
+        .lines()
+        .filter_map(|line| line.trim_end().rsplit_once(" ("))
+        .any(|(listed, _)| listed == name)
+}
+
 /// What can truthfully be said about an `EPERM` refusal to create a user
 /// namespace.
 ///
@@ -166,6 +207,40 @@ fn profile_in(contents: &str) -> Option<&str> {
         None
     } else {
         Some(name)
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::profile_listed;
+
+    /// A profile is found by its name, and a name is whatever precedes the
+    /// mode. Profile names are paths, so one may contain the very characters
+    /// that separate the columns -- reading the name from the left would find
+    /// the wrong profile, or none.
+    //
+    // [spec:sandbox:req:hardening.preflight/test]
+    #[test]
+    fn a_profile_is_recognised_by_the_name_before_its_mode() {
+        let listing = "/usr/bin/man (enforce)\nsandbox (enforce)\nlibreoffice (complain)\n";
+        assert!(profile_listed(listing, "sandbox"));
+        assert!(profile_listed(listing, "/usr/bin/man"));
+        assert!(!profile_listed(listing, "no-such-profile"));
+
+        // Substrings are not matches, in either direction.
+        assert!(!profile_listed(listing, "sand"));
+        assert!(!profile_listed(listing, "sandbox-extra"));
+
+        // A name with the separator in it: the mode is still the last field.
+        let odd = "/opt/a (b) c (enforce)\n";
+        assert!(profile_listed(odd, "/opt/a (b) c"));
+
+        // Nothing loaded is not the same as a malformed line being a match.
+        assert!(!profile_listed("", "sandbox"));
+        assert!(!profile_listed(
+            "garbage-with-no-mode\n",
+            "garbage-with-no-mode"
+        ));
     }
 }
 

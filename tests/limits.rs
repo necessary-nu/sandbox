@@ -111,3 +111,31 @@ fn a_malformed_specification_is_refused() {
         "the error must name the limits that exist: {stderr}",
     );
 }
+
+/// The preflight must not refuse what the kernel can actually do.
+///
+/// It probes for `close_range` by asking to close a range no descriptor can be
+/// in, and asks Landlock its ABI version. Both are pure queries, and a probe
+/// that misread its own answer would refuse every run on a kernel that was
+/// perfectly capable — a far worse failure than the late refusal it replaces,
+/// because it would be universal rather than conditional.
+//
+// [spec:sandbox:req:hardening.preflight/test]
+#[test]
+fn the_preflight_passes_what_this_kernel_provides() {
+    let out = Command::new(sandbox_bin())
+        .args(["--bind", "/:/:ro", "--dev", "/dev", "--close-fds"])
+        .args(["--landlock", "/usr:read:exec"])
+        .args(["--landlock", "/lib:read"])
+        .args(["/bin/echo", "PREFLIGHT-OK"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(
+        out.status.success(),
+        "the preflight refused a configuration this kernel supports: {}",
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out).trim(), "PREFLIGHT-OK");
+}

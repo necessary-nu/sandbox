@@ -1619,9 +1619,25 @@ fn request_apparmor_transition(st: &State) {
     if Confinement::current().is_enabled()
         && let Err(e) = apparmor::transition_on_exec(profile)
     {
+        // Two quite different failures arrive here wearing the same disguise,
+        // and neither errno says what to do about it. A transition is requested
+        // by *writing* to /proc/self/attr, so a sandbox whose /proc is a
+        // read-only bind cannot make one whatever profile was named -- which is
+        // reported as "Read-only file system" and reads like a problem with the
+        // profile.
+        let hint = match e.raw_os_error() {
+            Some(libc::EROFS) => {
+                ". A transition is requested by writing to /proc/self/attr, so the sandbox \
+                 needs a writable /proc: add --proc /proc"
+            }
+            Some(libc::ENOENT) => {
+                ". No profile of that name is loaded, and the sandbox does not load one"
+            }
+            _ => "",
+        };
         die_with_error(
             &format!(
-                "Can't request an AppArmor transition to {}",
+                "Can't request an AppArmor transition to {}{hint}",
                 profile.to_string_lossy(),
             ),
             e,
@@ -1696,6 +1712,67 @@ fn close_range(first: u32, last: u32) -> io::Result<()> {
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+/// Ask, before anything is built, whether the controls the caller named can be
+/// provided at all.
+///
+/// Each of these is applied at the last possible moment -- Landlock and the
+/// `AppArmor` transition once the sandbox exists, `--close-fds` just before the
+/// exec -- which is right, because that is when they have to take effect. It is
+/// the wrong place to discover they are impossible. A doomed run otherwise
+/// builds every namespace and mount first and refuses at the end, having
+/// reported a child pid and a mount namespace on the way; for a caller invoking
+/// this once per package that is the cost of the whole sandbox, paid to be told
+/// no.
+///
+/// A late refusal can also arrive in a context that distorts it. A missing
+/// `AppArmor` profile reported itself as "Read-only file system", because by
+/// then the transition is writing to `/proc/self/attr` inside a sandbox whose
+/// root is a read-only bind: the message described the sandbox rather than the
+/// problem.
+///
+/// Everything here is a pure query -- nothing is created, nothing is enabled --
+/// and a check that cannot tell says nothing rather than guessing.
+//
+// [spec:sandbox:req:hardening.preflight]
+fn preflight(st: &State) -> SetupResult<()> {
+    // Under --not-a-security-boundary none of these is fatal, and the sites
+    // that apply them already say so when they step over one. There is nothing
+    // to fail fast about, and repeating the warning here would only say
+    // everything twice.
+    if st.opt_not_a_security_boundary {
+        return Ok(());
+    }
+
+    if (!st.landlock_paths.is_empty() || !st.landlock_ports.is_empty())
+        && landlock::Abi::current().is_none()
+    {
+        landlock::unavailable(Enforcement::Required).map_err(|e| Error::new(e.to_string()))?;
+    }
+
+    if st.opt_close_fds {
+        // A range no descriptor can be in, so this closes nothing and asks only
+        // whether the syscall is there.
+        if let Err(e) = close_range(u32::MAX, u32::MAX)
+            && e.raw_os_error() == Some(libc::ENOSYS)
+        {
+            return Err(Error::new(
+                "--close-fds needs close_range(2), which arrived in Linux 5.9",
+            ));
+        }
+    }
+
+    if let Some(profile) = &st.opt_apparmor_profile
+        && let Some(why) = apparmor::transition_refusal(profile)
+    {
+        return Err(Error::new(format!(
+            "Can't transition into the AppArmor profile {}: {why}",
+            profile.to_string_lossy()
+        )));
+    }
+
     Ok(())
 }
 
@@ -1943,6 +2020,8 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
 
     let intermediate_pids_sockets = prepare_intermediate_pids(st);
 
+    preflight(st)?;
+
     prepare_sandbox_cgroup(st);
 
     // The boundary. Everything above returns errors for the caller to handle;
@@ -2024,4 +2103,35 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
     }
 
     Ok(exec_sandbox_command(st, &cmd, &setup_finished_pipe))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The preflight's `close_range` probe must close nothing.
+    ///
+    /// It runs on every invocation that asks for `--close-fds`, before the
+    /// sandbox exists, and its whole purpose is to ask whether the syscall is
+    /// there. A range that could contain a live descriptor would make the
+    /// question destroy the thing it was asked about — and it would do so in the
+    /// launcher, taking the caller's descriptors with it.
+    //
+    // [spec:sandbox:req:hardening.preflight/test]
+    #[test]
+    fn the_close_range_probe_closes_nothing() {
+        let file = std::fs::File::open("/proc/self/status").expect("open something to lose");
+
+        match close_range(u32::MAX, u32::MAX) {
+            Ok(()) => {}
+            // A kernel without the syscall, which is the answer being sought.
+            Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENOSYS), "{e}"),
+        }
+
+        let mut byte = [0u8; 1];
+        assert!(
+            rustix::io::read(file.as_fd(), &mut byte).is_ok(),
+            "the probe closed a live descriptor"
+        );
+    }
 }

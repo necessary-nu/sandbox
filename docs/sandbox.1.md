@@ -879,6 +879,14 @@ these have no observable effect when they work and a sandbox quietly missing
 one is a sandbox you would trust. `--not-a-security-boundary` turns each of
 those refusals into a warning.
 
+Where it can be settled by asking, the refusal happens before the sandbox is
+built rather than at the moment the control would have been applied: Landlock's
+ABI version, `close_range`, and whether `AppArmor` is loaded are all pure
+queries. A caller running `sandbox` once per build is told no in the first
+millisecond instead of after every namespace and mount has been made. Whether a
+*named* profile is loaded is only readable as root, so unprivileged callers
+still learn that at transition time.
+
 A Landlock ABI *newer* than this build knows is warned about rather than
 refused: everything asked for is enforced, but a right added to Landlock since
 this was compiled is not restricted, because a ruleset only denies the rights it
