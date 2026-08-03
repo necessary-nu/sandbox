@@ -42,17 +42,39 @@ monitor and the sandboxed child over the credentials it must not run without.
 > outliving the thing that was supposed to bound its lifetime. That is a small
 > window, and the one that opens under load, which is when it matters.
 >
-> The parent MUST be read before arming and again after, and a change MUST be
-> treated as the death that the signal will now never report.
+> After arming, the process MUST compare `getppid()` against the pid its parent
+> recorded before forking it, and MUST treat a mismatch as the death the signal
+> will now never report.
 >
-> Checking after arming is what makes it work: a parent that dies before the
-> second read has already been reparented by then, and one that dies after it
-> has the signal armed. The remaining sliver — a parent already gone before the
-> first read — cannot be closed this way, and is not what the window is about.
+> **Reading `getppid()` before arming and comparing it against a read after is
+> not enough, and the first version of this rule required exactly that.** Move
+> the parent's death to before the first read: the process has already been
+> reparented, so both reads return the reaper, the two agree, and the check
+> passes — with the signal armed against a process that is alive and effectively
+> immortal. That form detects only a death landing in the few instructions
+> between the two reads and misses every earlier one, which is the larger part of
+> the window and the part that opens under load. Measured, with a parent killed
+> while the sandbox is still setting up: missed in 25 runs out of 25, and caught
+> in 22 of 25 once the expectation is recorded rather than read.
 >
-> The comparison is against what *this* process saw a moment ago, not against a
-> pid recorded before the fork. This is armed in three processes with three
-> different parents: the launcher's is whoever ran `sandbox`, the sandbox's is
-> the monitor. Recording one pid before the fork got the relationship wrong for
-> two of the three and killed every sandbox that asked for the option, which the
-> existing `die_with_parent_kills_child` test caught immediately.
+> A recorded pid cannot go stale, because the parent writes it before the fork
+> and the child inherits it through the fork's copy of memory. It MUST be held in
+> a local across the fork and assigned only on the child's side. A process that
+> writes it into shared state before forking overwrites its own expectation with
+> its own pid and kills itself at its next check — which is what happened on the
+> first attempt at this rule, caught immediately by `die_with_parent_kills_child`.
+>
+> Two configurations leave no nameable parent, and the check MUST be pointed at
+> the current `getppid()` in both rather than firing on it. An intermediate
+> fork's parent exits by design, so the kernel has already reparented the child;
+> and a fork into a new pid namespace leaves the parent unnumbered there, which
+> is why `getppid()` answers 0 in it. In neither can `PR_SET_PDEATHSIG` mean what
+> the option says, because it watches the immediate parent and the monitor is no
+> longer that. This is what the option has always done in those configurations;
+> what is new is that the code says so instead of comparing two zeroes and
+> calling it a check.
+>
+> The launcher is the one process no fork of ours created, so its expectation can
+> only be read, at the earliest instruction available. A caller that dies before
+> the sandbox's first instruction is undetectable by anything the sandbox can
+> do.

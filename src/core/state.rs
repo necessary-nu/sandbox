@@ -39,6 +39,11 @@ pub(super) struct NsInfo {
     reason = "each bool is an independent --option; grouping them would only obscure which flag is which"
 )]
 pub(super) struct State {
+    // The pid this process expects `getppid()` to return, for
+    // `--die-with-parent`. Recorded by a parent before it forks, so the child
+    // inherits a value that cannot be stale; the launcher, which no fork of
+    // ours created, can only read it at startup. See handle_die_with_parent.
+    pub(super) expected_parent: libc::pid_t,
     // Kept to avoid getuid(), since the uid/gid changes at runtime.
     pub(super) real_uid: libc::uid_t,
     pub(super) real_gid: libc::gid_t,
@@ -166,6 +171,10 @@ impl State {
             opt_needs_devpts: false,
             opt_new_session: false,
             opt_die_with_parent: false,
+            // As early as this process can ask. Nothing recorded it for us:
+            // whoever ran the sandbox did not cooperate in being watched.
+            // SAFETY: getppid() takes no arguments and cannot fail.
+            expected_parent: unsafe { libc::getppid() },
             opt_sandbox_uid: libc::uid_t::MAX, // (uid_t) -1
             opt_sandbox_gid: libc::gid_t::MAX, // (gid_t) -1
             opt_close_fds: false,

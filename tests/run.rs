@@ -576,12 +576,37 @@ fn exec_failure_errors() {
 // accepted and the sandbox still runs to completion (both with and without
 // --unshare pid). The full parent-death propagation is exercised by
 // die_with_parent_kills_child below.
+//
+// The namespace combinations matter more than they look. The check after
+// arming compares against a pid the parent recorded before forking, and two
+// configurations leave nothing nameable to compare with: a new pid namespace,
+// where the parent is unnumbered, and an intermediate fork whose parent exits
+// on purpose. Getting either wrong kills every sandbox that asked for the
+// option -- which is what the first attempt at that check did.
+//
+// [spec:sandbox:req:lifecycle.die-with-parent-race/test]
 #[test]
 fn die_with_parent_accepted() {
-    let out = run(&["--die-with-parent", "true"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
-    let out = run(&["--die-with-parent", "--unshare", "pid", "true"]);
-    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    for args in [
+        &["--die-with-parent", "true"][..],
+        &["--die-with-parent", "--unshare", "pid", "true"][..],
+        &["--die-with-parent", "--unshare", "all", "true"][..],
+        &[
+            "--die-with-parent",
+            "--unshare",
+            "pid",
+            "--as-pid-1",
+            "true",
+        ][..],
+    ] {
+        let out = run(args);
+        assert!(
+            out.status.success(),
+            "{args:?} exited {:?}: {}",
+            out.status.code(),
+            stderr(&out)
+        );
+    }
 }
 
 // Ported from test-run.sh "die with parent": when the process that spawned

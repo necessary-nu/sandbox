@@ -73,19 +73,20 @@ fn handle_die_with_parent(st: &State) {
         return;
     }
 
-    // SAFETY: getppid() takes no arguments and cannot fail.
-    let before = unsafe { libc::getppid() };
-
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes no pointers; it only arms a signal
     // for the calling process.
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
         die_with_error("prctl", io::Error::last_os_error());
     }
 
-    // SAFETY: as above.
-    let after = unsafe { libc::getppid() };
-
-    if before != after {
+    // Against the pid recorded before this process was forked, not against one
+    // read a moment ago. A parent that died before any read of getppid() would
+    // leave two reads agreeing on the reaper, which is alive and effectively
+    // immortal: the signal is armed, the sandbox reports success, and nothing
+    // will ever fire it. A recorded pid cannot go stale that way.
+    //
+    // SAFETY: getppid() takes no arguments and cannot fail.
+    if unsafe { libc::getppid() } != st.expected_parent {
         // Not `die`: this is not a failure to report but the requested
         // behaviour arriving by another route, and a diagnostic would only
         // puzzle a caller who asked for exactly this.
@@ -986,7 +987,26 @@ fn run_monitor_parent(
 
 /// --pidns: join the passed-in pid namespace and fork the intermediate children
 /// needed to actually land in it, then message the real pid to the monitor.
-fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, OwnedFd)>) {
+/// Give up on naming the parent, where a fork left nothing nameable behind.
+///
+/// Two cases reach here, and neither is a shortcut. An intermediate fork's
+/// parent exits on purpose, so the kernel has already reparented this process
+/// to a reaper; and a fork into a new pid namespace leaves the parent
+/// unnumbered there, which is why `getppid()` answers 0 in it.
+///
+/// `--die-with-parent` cannot mean what it says in either -- `PR_SET_PDEATHSIG`
+/// watches the immediate parent, and after a reparenting the monitor is no
+/// longer that -- so the check is pointed at whatever the kernel produced
+/// rather than firing on it. This is what the option has always done in these
+/// configurations; the difference is that it now says so.
+//
+// [spec:sandbox:req:lifecycle.die-with-parent-race]
+fn forget_expected_parent(st: &mut State) {
+    // SAFETY: getppid() takes no arguments and cannot fail.
+    st.expected_parent = unsafe { libc::getppid() };
+}
+
+fn join_pidns_and_fork(st: &mut State, intermediate_pids_sockets: Option<(OwnedFd, OwnedFd)>) {
     if st.opt_pidns_fd != -1 {
         // SAFETY: opt_pidns_fd was handed to us by --pidns and stays open.
         let pidns_fd = unsafe { BorrowedFd::borrow_raw(st.opt_pidns_fd) };
@@ -996,6 +1016,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, O
 
         // fork to get the passed in pid ns
         fork_intermediate_child();
+        forget_expected_parent(st);
 
         // We might both have --pidns *and* --unshare pid.
         if st.opt_unshare_pid {
@@ -1007,6 +1028,7 @@ fn join_pidns_and_fork(st: &State, intermediate_pids_sockets: Option<(OwnedFd, O
 
             // fork to get the new pid ns
             fork_intermediate_child();
+            forget_expected_parent(st);
         }
 
         // Message the actual pid to the monitor. This process owns its copy of
@@ -1409,6 +1431,11 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
     {
         // We have to have a pid 1 in the pid namespace to reap zombies, or
         // to own sync_fd / lock_files.
+        // As at the clone: recorded before the fork, assigned only in the
+        // child, so that the process staying behind as pid 1 keeps expecting
+        // the parent it actually has.
+        // SAFETY: getpid() takes no arguments and cannot fail.
+        let pid1_pid = unsafe { libc::getpid() };
         // SAFETY: a plain fork(); both branches are handled below and the
         // child only runs async-signal-safe work before its own exec/exit.
         let pid1 = unsafe { libc::fork() };
@@ -1445,6 +1472,9 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
             // event_fd is ours (we return its result directly).
             return Some(unsafe { do_init(st, event_fd, pid1) });
         }
+
+        // The child, whose parent is the process just left behind as pid 1.
+        st.expected_parent = pid1_pid;
     }
 
     None
@@ -1888,6 +1918,11 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
     // The boundary. Everything above returns errors for the caller to handle;
     // everything below runs in the sandboxed child, where a half-built sandbox
     // must never reach execve, so failures there end the process.
+    // Recorded before the clone so the sandbox side inherits it; assigned only
+    // on that side, because writing it here would overwrite the launcher's own
+    // expectation with its own pid and make it kill itself at the first check.
+    // SAFETY: getpid() takes no arguments and cannot fail.
+    let launcher_pid = unsafe { libc::getpid() };
     let pid = clone_sandbox_process(st, clone_flags)?;
 
     // In C, ns_uid/ns_gid are assigned here and again in the child branch
@@ -1903,6 +1938,16 @@ fn run_sandbox(argv: &[OsString], diagnostics: crate::log::Diagnostics) -> Setup
             event_fd,
             setup_finished_pipe,
         ));
+    }
+
+    if clone_flags & libc::CLONE_NEWPID as c_int == 0 {
+        st.expected_parent = launcher_pid;
+    } else {
+        // A new pid namespace makes the recorded pid meaningless rather than
+        // wrong: the launcher is not numbered in the namespace the sandbox side
+        // now lives in, and `getppid()` there answers 0 for exactly that
+        // reason. Nothing nameable to expect, so nothing to compare.
+        forget_expected_parent(st);
     }
 
     join_pidns_and_fork(st, intermediate_pids_sockets);
