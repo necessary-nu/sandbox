@@ -604,6 +604,12 @@ else in the session, cannot have one. Running it as a systemd service or scope,
 in a container, or as a CI job gives it a cgroup of its own and with it the
 stronger limit.
 
+Where it can, `sandbox` moves its own launcher process into a `sandbox-leader`
+cgroup alongside the sandbox's, because the cgroup it was started in has to be
+empty before it can carry a limit for its children. Both are removed when the
+sandbox exits. A sandbox that leaves processes running keeps its cgroup, and
+says so.
+
 Where the cgroup cannot be had, `sandbox` says which of the reasons applies and
 the rlimit carries the limit alone.
 

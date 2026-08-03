@@ -28,6 +28,15 @@ const UNIFIED_ROOT: &str = "/sys/fs/cgroup";
 /// The controller a process limit needs.
 const PIDS: &str = "pids";
 
+/// Where the launcher stands while the sandbox's cgroup exists.
+///
+/// A cgroup may hold processes or give its children a limit, never both, so the
+/// launcher has to be somewhere other than the cgroup it is about to enable the
+/// controller on. It cannot stand in the sandbox's own cgroup either: a cgroup
+/// holding processes cannot be removed, and the launcher is what removes it.
+/// Hence a third one, holding nothing but launchers.
+const LEADER: &str = "sandbox-leader";
+
 /// The cgroup this process is in, and the hierarchy it belongs to.
 #[derive(Debug, Clone)]
 pub struct Hierarchy {
@@ -107,18 +116,38 @@ impl Hierarchy {
             .collect())
     }
 
-    /// Whether this cgroup still has child cgroups.
+    /// Whether this cgroup has child cgroups other than `ignoring`.
     ///
     /// Asked before putting `cgroup.subtree_control` back: a second sandbox
     /// running under the same cgroup found the controller already enabled, so it
     /// recorded nothing to restore and is relying on this one not to take it
-    /// away underneath it.
-    fn has_children(&self) -> bool {
+    /// away underneath it. The leader cgroup is not such a claim -- it is where
+    /// the launchers stand, and it needs nothing distributed to it.
+    fn has_children_besides(&self, ignoring: &str) -> bool {
         fs::read_dir(self.own_dir()).is_ok_and(|entries| {
             entries
                 .flatten()
-                .any(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name() != ignoring)
         })
+    }
+
+    /// Move a process into this cgroup itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing `cgroup.procs`.
+    fn admit_here(&self, pid: u32) -> io::Result<()> {
+        fs::write(self.own_dir().join("cgroup.procs"), pid.to_string())
+    }
+
+    /// The processes here other than this one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from reading `cgroup.procs`.
+    fn other_occupants(&self) -> io::Result<usize> {
+        let here = self.occupants()?;
+        Ok(here.len() - usize::from(here.contains(&std::process::id())))
     }
 }
 
@@ -142,6 +171,8 @@ pub struct Cgroup {
     path: PathBuf,
     hierarchy: Hierarchy,
     enabled_controller: bool,
+    /// Where the launcher stood while this existed, if it had to step aside.
+    leader: Option<PathBuf>,
 }
 
 impl Cgroup {
@@ -178,7 +209,11 @@ impl Cgroup {
 /// ordinarily alive for a few microseconds more. Waiting is what makes the
 /// removal mean what the rule says; a bound is what stops a process that never
 /// exits from holding the launcher open forever.
-const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+///
+/// Long enough for an ordinary teardown, where what remains is the sandbox's own
+/// pid 1 finishing its reaping; short enough that a sandbox which deliberately
+/// leaves something running does not feel hung on the way out.
+const REMOVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Cgroup {
     /// Whether any process is still in this cgroup.
@@ -206,22 +241,52 @@ impl Drop for Cgroup {
         match fs::remove_dir(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => utils::warn(&format!(
-                "Can't remove the cgroup {}: {e}. It will stay until something removes it.",
-                self.path.display()
-            )),
+            Err(e) => {
+                // Still populated after the wait means the sandbox left
+                // something running. The controller stays on for as long as
+                // this cgroup does, because withdrawing it from a cgroup that
+                // still holds processes would stop enforcing the limit on
+                // exactly those processes.
+                utils::warn(&format!(
+                    "Can't remove the cgroup {}: {e}. The sandbox left processes running, so \
+                     it and the {PIDS} distribution stay until they exit and something removes \
+                     it with `rmdir`.",
+                    self.path.display()
+                ));
+                return;
+            }
         }
 
-        if self.enabled_controller
-            && !self.hierarchy.has_children()
-            && let Err(e) = self.hierarchy.disable_for_children(PIDS)
+        // Put the controller back, if this sandbox is what turned it on and
+        // nothing else still needs it. The leader is not such a claim: it holds
+        // launchers and needs nothing distributed to it.
+        let mut distributing = true;
+        if self.enabled_controller && !self.hierarchy.has_children_besides(LEADER) {
+            match self.hierarchy.disable_for_children(PIDS) {
+                Ok(()) => distributing = false,
+                Err(e) => utils::warn(&format!(
+                    "Can't stop distributing the {PIDS} controller to the children of {}: {e}. \
+                     Child cgroups created there will be refused any process until it is turned \
+                     off with `echo -{PIDS} > cgroup.subtree_control`.",
+                    self.hierarchy.own_dir().display()
+                )),
+            }
+        } else if !self.enabled_controller {
+            // Another sandbox turned it on and is still using it.
+            distributing = true;
+        }
+
+        // Step back out of the leader and remove it. Only possible once the
+        // parent has stopped distributing -- the same rule that made stepping
+        // aside necessary, read in the other direction. Where it is still
+        // distributing, this process is about to exit anyway and the last
+        // sandbox out does the tidying.
+        if let Some(leader) = self.leader.take()
+            && !distributing
+            && self.hierarchy.admit_here(std::process::id()).is_ok()
         {
-            utils::warn(&format!(
-                "Can't stop distributing the {PIDS} controller to the children of {}: {e}. \
-                 Child cgroups created there will be refused any process until it is turned \
-                 off with `echo -{PIDS} > cgroup.subtree_control`.",
-                self.hierarchy.own_dir().display()
-            ));
+            // EBUSY means another launcher is still standing there.
+            let _ = fs::remove_dir(&leader);
         }
     }
 }
@@ -307,11 +372,53 @@ pub fn prepare(hierarchy: &Hierarchy, name: &str, max: u64) -> Result<Cgroup> {
         )));
     }
 
-    // Delegated but not yet passed down is the ordinary state of the leaf
-    // scope a process is started in, and is the sandbox's to fix rather than
-    // to give up over -- but not to leave changed, so what it turns on is
-    // recorded before anything else can fail.
-    let mut enabled_controller = false;
+    // Step aside, before anything is enabled. The order is the whole of it: a
+    // cgroup that is distributing to its children makes every one of them a
+    // cgroup nothing may be moved into -- including the one the launcher would
+    // step into. Enabling first locks the launcher out of its own way out, and
+    // is why this control has never worked.
+    let leader = hierarchy.own_dir().join(LEADER);
+    // Shared with any other sandbox under the same cgroup, so an existing one
+    // is the ordinary case rather than a collision.
+    if let Err(e) = fs::create_dir(&leader)
+        && e.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(Error::with_source(
+            format!("Can't create {}", leader.display()),
+            e,
+        ));
+    }
+    let leader_cgroup = Hierarchy {
+        root: hierarchy.root.clone(),
+        own: hierarchy.own.join(LEADER),
+    };
+    if let Err(e) = leader_cgroup.admit_here(std::process::id()) {
+        let _ = fs::remove_dir(&leader);
+        return Err(Error::with_source(
+            format!("Can't step aside into {}", leader.display()),
+            e,
+        ));
+    }
+
+    // Owned from here on, so every path out of this function undoes what was
+    // done -- which is why this is built before the directory it names exists.
+    let mut cgroup = Cgroup {
+        path: hierarchy.own_dir().join(name),
+        hierarchy: hierarchy.clone(),
+        enabled_controller: false,
+        leader: Some(leader),
+    };
+
+    // Asked again, now that this process has left: anything that arrived in
+    // between would make the cgroup below one that can hold no processes, and
+    // the answer would arrive as EOPNOTSUPP from somewhere else entirely.
+    if hierarchy.other_occupants().unwrap_or(1) > 0 {
+        return Err(Error::new(format!(
+            "another process entered this sandbox's cgroup ({}) while it was being set up",
+            hierarchy.own.display()
+        )));
+    }
+
     if !hierarchy.enabled_for_children(PIDS) {
         hierarchy.enable_for_children(PIDS).map_err(|e| {
             Error::with_source(
@@ -319,17 +426,8 @@ pub fn prepare(hierarchy: &Hierarchy, name: &str, max: u64) -> Result<Cgroup> {
                 e,
             )
         })?;
-        enabled_controller = true;
+        cgroup.enabled_controller = true;
     }
-
-    // Owned from here on, so every path out of this function undoes what was
-    // done -- which is why this is built before the directory it names exists.
-    let path = hierarchy.own_dir().join(name);
-    let cgroup = Cgroup {
-        path,
-        hierarchy: hierarchy.clone(),
-        enabled_controller,
-    };
 
     fs::create_dir(cgroup.path())
         .map_err(|e| Error::with_source(format!("Can't create {}", cgroup.path().display()), e))?;
@@ -443,6 +541,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    /// The launcher steps aside before the controller is enabled, and steps
+    /// back when it is done.
+    ///
+    /// The order is the whole of it. A cgroup that distributes to its children
+    /// makes every one of them a cgroup nothing may be moved into — including
+    /// the one the launcher was going to step into. Enabling first locks the
+    /// launcher out of its own way out, which is why this control had never once
+    /// been applied: every run failed at the unrelated-looking step of moving a
+    /// process in, and fell back to the rlimit.
+    //
+    // [spec:sandbox:req:limits.pids-max/test]
+    #[test]
+    fn the_launcher_steps_aside_before_the_controller_is_enabled() {
+        let fake = FakeHierarchy::new("stepaside", "pids");
+        let leader = fake.leaf().join(LEADER);
+        let control = fake.leaf().join("cgroup.subtree_control");
+
+        let made = prepare(&fake.hierarchy(), "sandbox-1", 64).expect("prepare the cgroup");
+
+        // Stood aside, and did so before turning anything on: the fake records
+        // each write, so a leader holding this process is the evidence that it
+        // was joinable, which it would not have been the other way round.
+        assert_eq!(
+            fs::read_to_string(leader.join("cgroup.procs")).expect("read the leader"),
+            std::process::id().to_string(),
+        );
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "+pids"
+        );
+
+        FakeHierarchy::clear_stand_ins(made.path());
+        FakeHierarchy::clear_stand_ins(&leader);
+        drop(made);
+
+        // Stepped back, put the controller away, and took the leader with it.
+        assert_eq!(
+            fs::read_to_string(&control).expect("read subtree_control"),
+            "-pids"
+        );
+        assert!(!leader.exists(), "the leader cgroup outlived the sandbox");
     }
 
     /// A shared cgroup is refused before anything is changed.

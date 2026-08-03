@@ -41,6 +41,29 @@ system provides.
 > sandbox configuration that maps more than one uid, and it is charged against
 > a count the sandbox does not exclusively own. `pids.max` counts the cgroup's
 > own processes and cannot be evaded from inside it.
+>
+> To make the cgroup, the launcher MUST first move itself into a sibling cgroup,
+> and MUST do so before enabling the controller.
+>
+> The order is not a detail; it is why this had never once worked. A cgroup may
+> hold processes or give its children a limit, never both — so the launcher's own
+> cgroup has to be empty before the controller is enabled on it, and the launcher
+> is in it. Enabling first does not fail: it makes every child of that cgroup a
+> `domain invalid` one that no process may enter, *including the sibling the
+> launcher was about to step into*. The launcher locks itself out of its own way
+> out, and the only sign is an `EOPNOTSUPP` later, from the unrelated-looking
+> step of moving the sandbox in. Measured before this rule: every invocation on
+> every host fell back to `RLIMIT_NPROC`. After it: `pids.max=16`,
+> `pids.current=15`, and the sandboxed shell refused its 17th fork.
+>
+> A sibling rather than the sandbox's own cgroup, because a cgroup holding
+> processes cannot be removed and the launcher is what removes it. One sibling
+> serves every launcher under the same parent, and the last one out takes it
+> with it.
+>
+> Undoing it is the same rule read backwards: the controller has to be
+> withdrawn before the launcher can step back, because a cgroup that is
+> distributing may not hold processes either.
 
 ## Cgroups
 
