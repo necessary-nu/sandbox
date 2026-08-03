@@ -588,6 +588,16 @@ fn die_with_parent_accepted() {
 // sandbox is killed, `--die-with-parent` causes the sandboxed child to die too.
 // We start sandbox running `sleep`, kill *sandbox's parent* wrapper, and confirm
 // the sandboxed sleep no longer exists.
+//
+// This covers the option working, which includes the getppid comparison that
+// closes the arming race being harmless when the parent is alive -- the arm
+// where it fires needs the parent to exit inside a window of a few
+// instructions, which is not something a test can be made to hit on demand.
+// What this does catch, and did, is getting the comparison wrong: a version
+// that compared against a pid recorded before the fork killed every sandbox
+// that asked for the option, and failed here immediately.
+//
+// [spec:sandbox:req:lifecycle.die-with-parent-race/test]
 #[test]
 fn die_with_parent_kills_child() {
     // Intermediary shell that execs sandbox; killing this shell's process (which

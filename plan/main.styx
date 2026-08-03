@@ -41,6 +41,14 @@ children (
                     main ([spec:sandbox:req:mount.table-by-id])
                 }
             }
+
+            {
+                id post-port.die-with-parent
+                title "Close the arming window in --die-with-parent, and scope the chmod destination"
+                implements {
+                    main ([spec:sandbox:req:lifecycle.die-with-parent-race])
+                }
+            }
         )
         log (
             {

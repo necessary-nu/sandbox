@@ -123,3 +123,73 @@ fn a_destination_may_still_follow_a_symlink_inside_the_sandbox() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "/data/real/inner");
 }
+
+/// An operation that does not *create* its destination still has to resolve it
+/// safely. `--chmod` carries NO_CREATE_DEST, which used to mean it skipped
+/// destination handling altogether and rebuilt an ordinary pathname -- so it
+/// followed a final symlink wherever it led, including onto the host.
+//
+// [spec:sandbox:req:mount.destination-stays-inside/test]
+#[test]
+fn chmod_cannot_follow_a_symlink_out_of_the_sandbox() {
+    let dir = common::scratch_dir("chmod-escape");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"").unwrap();
+    std::fs::set_permissions(&victim, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .expect("set the mode to start from");
+
+    let out = Command::new(sandbox_bin())
+        .args(["--bind", "/usr:/usr:ro"])
+        .arg("--symlink")
+        .arg(format!("../oldroot{}:/escape", victim.display()))
+        .args(["--chmod", "0777:/escape", "/bin/true"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(!out.status.success(), "the escape was accepted");
+
+    let mode = std::fs::metadata(&victim)
+        .expect("the victim still exists")
+        .permissions();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&mode) & 0o7777;
+    assert_eq!(mode, 0o600, "the host file's mode was changed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And chmod still reaches what it should, including through a symlink that
+/// stays inside the sandbox.
+//
+// [spec:sandbox:req:mount.destination-stays-inside/test]
+#[test]
+fn chmod_still_works_inside_the_sandbox() {
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/usr:/usr:ro",
+            "--symlink",
+            "usr/bin:/bin",
+            "--symlink",
+            "usr/lib:/lib",
+            "--symlink",
+            "usr/lib64:/lib64",
+            "--tmpfs",
+            "/d",
+            "--dir",
+            "/d/x",
+            "--symlink",
+            "d/x:/link",
+            "--chmod",
+            "0755:/link",
+            "/bin/sh",
+            "-c",
+            "stat -c %a /d/x",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "755");
+}

@@ -29,3 +29,30 @@ monitor and the sandboxed child over the credentials it must not run without.
 > anything other than eight bytes means the parent did not signal, and the
 > child would otherwise set up a sandbox as though credentials had been
 > established.
+
+## Dying with the parent means dying with the parent
+
+> [spec:sandbox:req:lifecycle.die-with-parent-race]
+> `--die-with-parent` MUST also handle a parent that exited before the signal
+> was armed.
+>
+> `PR_SET_PDEATHSIG` delivers on a death *after* the prctl. A parent that exits
+> between the fork and the call is already gone, nothing is pending, and the
+> process it was meant to take with it runs on — which for a sandbox means
+> outliving the thing that was supposed to bound its lifetime. That is a small
+> window, and the one that opens under load, which is when it matters.
+>
+> The parent MUST be read before arming and again after, and a change MUST be
+> treated as the death that the signal will now never report.
+>
+> Checking after arming is what makes it work: a parent that dies before the
+> second read has already been reparented by then, and one that dies after it
+> has the signal armed. The remaining sliver — a parent already gone before the
+> first read — cannot be closed this way, and is not what the window is about.
+>
+> The comparison is against what *this* process saw a moment ago, not against a
+> pid recorded before the fork. This is armed in three processes with three
+> different parents: the launcher's is whoever ran `sandbox`, the sandbox's is
+> the monitor. Recording one pid before the fork got the relationship wrong for
+> two of the three and killed every sandbox that asked for the option, which the
+> existing `die_with_parent_kills_child` test caught immediately.

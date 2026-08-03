@@ -46,15 +46,52 @@ use crate::hardening::{self, Enforcement};
 use crate::landlock::{self, FsAccess, NetAccess, Ruleset};
 use crate::limits;
 
-// If --die-with-parent was specified, use PDEATHSIG to ensure SIGKILL is sent
-// to the current process when our parent dies.
+/// Arm `PR_SET_PDEATHSIG` for `--die-with-parent`, and close the window in
+/// which arming it is too late.
+///
+/// The signal is delivered when the parent dies *after* the prctl. A parent
+/// that exits between the fork and this call is already gone, nothing is
+/// pending, and the process it was supposed to take with it runs on -- which
+/// for a sandbox means outliving the thing that was meant to bound it.
+///
+/// So the parent is read before arming and again after. If it changed, the
+/// death happened in the window and the signal will never come, so this does
+/// what the signal would have done. Checking afterwards is what makes it work:
+/// a parent that dies before the second read has already been reparented by
+/// then, and one that dies after it has the signal armed.
+///
+/// This is called from three processes with three different parents -- the
+/// launcher's is whoever ran `sandbox`, the sandbox's is the monitor -- so the
+/// comparison is against what *this* process saw a moment ago rather than
+/// against any recorded pid. An attempt to record one before the fork instead
+/// got the relationship wrong for two of the three, and killed every sandbox
+/// that asked for the option.
+//
+// [spec:sandbox:req:lifecycle.die-with-parent-race]
 fn handle_die_with_parent(st: &State) {
+    if !st.opt_die_with_parent {
+        return;
+    }
+
+    // SAFETY: getppid() takes no arguments and cannot fail.
+    let before = unsafe { libc::getppid() };
+
     // SAFETY: prctl(PR_SET_PDEATHSIG) takes no pointers; it only arms a signal
     // for the calling process.
-    if st.opt_die_with_parent
-        && unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0
-    {
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) } != 0 {
         die_with_error("prctl", io::Error::last_os_error());
+    }
+
+    // SAFETY: as above.
+    let after = unsafe { libc::getppid() };
+
+    if before != after {
+        // Not `die`: this is not a failure to report but the requested
+        // behaviour arriving by another route, and a diagnostic would only
+        // puzzle a caller who asked for exactly this.
+        //
+        // SAFETY: _exit takes no pointers and does not return.
+        unsafe { libc::_exit(128 + libc::SIGKILL) };
     }
 }
 

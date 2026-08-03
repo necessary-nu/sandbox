@@ -452,9 +452,13 @@ fn setup_op_make_dir(perms: u32, op_dest: &Path, dest: &Path) {
 }
 
 fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
-    // We used NO_CREATE_DEST so we have to use get_newroot_path().
+    // NO_CREATE_DEST, so there is no prepared destination to use -- but the
+    // path still has to be resolved with the sandbox as the root, or chmod
+    // follows a final symlink out of it.
+    //
+    // [spec:sandbox:req:mount.destination-stays-inside]
     assert!(dest.is_none());
-    let d = get_newroot_path(op_dest);
+    let d = existing_dest_in_root(op_dest);
     assert!(perms <= 0o7777);
 
     if let Err(e) = chmod(&d, Mode::from_bits_retain(perms)) {
@@ -667,16 +671,48 @@ fn create_dest_parents(st: &State, i: usize, op_dest: &Path) -> PathBuf {
 /// root.
 //
 // [spec:sandbox:req:mount.destination-stays-inside]
-fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> PathBuf {
-    let newroot = rustix::io::retry_on_intr(|| {
+fn newroot_fd() -> OwnedFd {
+    rustix::io::retry_on_intr(|| {
         open(
             Path::new("/newroot"),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )
     })
-    .unwrap_or_else(|e| die_with_error("Can't open /newroot", io::Error::from(e)));
+    .unwrap_or_else(|e| die_with_error("Can't open /newroot", io::Error::from(e)))
+}
 
+/// Name what `fd` refers to as a path, through this process's own `/proc`.
+///
+/// During setup that is the host's, mounted under `/oldroot` -- the sandbox may
+/// have been told to put something else at `/proc`, or nothing, and this must
+/// not depend on which. The descriptor is leaked deliberately: the path has to
+/// stay valid for as long as whatever was handed it, and setup ends in
+/// `execve`.
+fn path_through_fd(fd: OwnedFd) -> PathBuf {
+    PathBuf::from(format!("/oldroot/proc/self/fd/{}", fd.into_raw_fd()))
+}
+
+/// The path an op should act on for a destination that must already exist,
+/// resolved with the sandbox as the root and creating nothing.
+///
+/// `--chmod` is the one operation in this shape. It carries `NO_CREATE_DEST`,
+/// which used to mean it skipped destination handling altogether and rebuilt
+/// `/newroot/<dest>` as an ordinary pathname -- so `chmod` followed a final
+/// symlink wherever it led, including out of the sandbox and onto the host.
+/// Not creating the destination is not a reason to resolve it unsafely.
+//
+// [spec:sandbox:req:mount.destination-stays-inside]
+fn existing_dest_in_root(op_dest: &Path) -> PathBuf {
+    let newroot = newroot_fd();
+    let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
+    let resolved = utils::resolve_in_root(newroot.as_fd(), rel, OFlags::PATH)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't resolve {}", op_dest.display()), e));
+    path_through_fd(resolved)
+}
+
+fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> PathBuf {
+    let newroot = newroot_fd();
     let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
     let parent = utils::mkdir_with_parents_in_root(newroot.as_fd(), rel, parent_mode, false)
         .unwrap_or_else(|e| {
@@ -689,12 +725,7 @@ fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> P
         return get_newroot_path(op_dest);
     };
 
-    // Named through this process's own /proc, which during setup is the host's
-    // and lives under /oldroot. The descriptor is leaked deliberately: the path
-    // has to stay valid for as long as the op that was handed it, and setup
-    // ends in execve.
-    let fd = parent.into_raw_fd();
-    let mut path = PathBuf::from(format!("/oldroot/proc/self/fd/{fd}"));
+    let mut path = path_through_fd(parent);
     path.push(last);
     let _ = st;
     path
