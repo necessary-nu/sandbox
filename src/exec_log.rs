@@ -47,9 +47,15 @@ const RESP_CONTINUE: u32 = 1;
 // `libc::Ioctl` and not a fixed width: the request argument is `c_ulong` on
 // glibc and `c_int` on musl, so a constant typed either way compiles on one
 // libc and not the other. The alias is the type the call actually takes.
-const NOTIF_RECV: libc::Ioctl = 0xc050_2100;
-const NOTIF_SEND: libc::Ioctl = 0xc018_2101;
-const NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102;
+//
+// Written as a `u32` bit pattern and cast, because the encoding puts the
+// direction in the top two bits and `0xc000_0000` is not a positive `i32`.
+// The cast is the same thirty-two bits either way: zero-extended where the
+// request is unsigned and wide, negative where it is a signed int, and the
+// kernel reads the bits.
+const NOTIF_RECV: libc::Ioctl = 0xc050_2100_u32 as libc::Ioctl;
+const NOTIF_SEND: libc::Ioctl = 0xc018_2101_u32 as libc::Ioctl;
+const NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102_u32 as libc::Ioctl;
 
 /// `struct seccomp_data`, the 64 bytes a filter sees.
 #[repr(C)]
