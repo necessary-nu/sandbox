@@ -44,9 +44,12 @@ const RESP_CONTINUE: u32 = 1;
 
 // The three ioctls a listener answers, spelled out because the libc crate does
 // not carry them. `_IOC(dir, '!', nr, size)`, as <linux/seccomp.h> builds them.
-const NOTIF_RECV: libc::c_ulong = 0xc050_2100;
-const NOTIF_SEND: libc::c_ulong = 0xc018_2101;
-const NOTIF_ID_VALID: libc::c_ulong = 0x4008_2102;
+// `libc::Ioctl` and not a fixed width: the request argument is `c_ulong` on
+// glibc and `c_int` on musl, so a constant typed either way compiles on one
+// libc and not the other. The alias is the type the call actually takes.
+const NOTIF_RECV: libc::Ioctl = 0xc050_2100;
+const NOTIF_SEND: libc::Ioctl = 0xc018_2101;
+const NOTIF_ID_VALID: libc::Ioctl = 0x4008_2102;
 
 /// `struct seccomp_data`, the 64 bytes a filter sees.
 #[repr(C)]
