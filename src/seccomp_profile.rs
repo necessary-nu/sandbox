@@ -184,12 +184,35 @@ fn refused_syscalls() -> Vec<libc::c_long> {
     // the target which has nothing to add does not end up with a `mut` binding
     // it never uses.
     #[cfg(not(any(target_arch = "s390x", target_arch = "riscv64")))]
-    let also: &[libc::c_long] = &[libc::SYS_kexec_file_load];
+    let also: &[libc::c_long] = &[KEXEC_FILE_LOAD];
     #[cfg(any(target_arch = "s390x", target_arch = "riscv64"))]
     let also: &[libc::c_long] = &[];
 
     base.iter().chain(also.iter()).copied().collect()
 }
+
+/// `kexec_file_load`, named here for the target whose libc does not name it.
+///
+/// libc binds this syscall for most targets and not for musl on aarch64, which
+/// defines `SYS_kexec_load` and stops. The kernel has had it on arm64 since
+/// 4.11: it is 294 in `include/uapi/asm-generic/unistd.h`, which is the table
+/// arm64 takes through `asm/unistd_64.h`.
+///
+/// Written out rather than dropped on that target, and the difference matters
+/// more than a build fix. This list is what the profile *denies*, and it sits
+/// beside `init_module`, `finit_module`, `delete_module` and `kexec_load` under
+/// "loading code into the kernel, and replacing it". Adding aarch64 to the
+/// exclusion above would compile, and would ship a sandbox that lets the one
+/// architecture load a kernel image the others are refused — a hole shaped
+/// exactly like a missing binding, and invisible in the source that has it.
+#[cfg(target_arch = "aarch64")]
+const KEXEC_FILE_LOAD: libc::c_long = 294;
+#[cfg(not(any(
+    target_arch = "aarch64",
+    target_arch = "s390x",
+    target_arch = "riscv64"
+)))]
+const KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
 
 /// The syscalls the default profile reports as absent.
 //
