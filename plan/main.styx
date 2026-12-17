@@ -9,6 +9,7 @@ children (
     {
         id post-port
         title "Post-port divergence: retire porting scaffolding and establish the project's own identity"
+        kind @chore
         children (
             {
                 id post-port.destinations
@@ -87,6 +88,7 @@ children (
     {
         id hardening
         title "Hardening controls beyond bwrap's surface: Landlock, seccomp profiles, resource limits"
+        kind @feat
         children (
             {
                 id hardening.landlock
@@ -333,6 +335,7 @@ children (
     {
         id apparmor
         title "AppArmor: the LSM actually loaded on the distributions this targets"
+        kind @feat
         children (
             {
                 id apparmor.detect
@@ -410,6 +413,7 @@ children (
     {
         id root-emulation
         title "Root emulation: telling package managers what they want to hear so unprivileged builds finish"
+        kind @feat
         children (
             {
                 id root-emulation.mask
@@ -451,6 +455,7 @@ children (
     {
         id config-file
         title "Describe a sandbox in a file, for the command lines that have grown past reading"
+        kind @feat
         children (
             {
                 id config-file.schema
@@ -523,6 +528,58 @@ children (
                     main ([spec:sandbox:req:config-file.every-other-option] [spec:sandbox:syn:config-file.hardening-shape])
                 }
                 deps (hardening.api)
+            }
+        )
+    }
+
+    {
+        id upstream-sync
+        title "Adopt post-fork bubblewrap security and CLI improvements"
+        kind @feat
+        children (
+            {
+                id upstream-sync.dest-pin
+                title "Pin destination nodes with O_PATH | O_NOFOLLOW and block magic links"
+                kind @fix
+                implements {
+                    main ([spec:sandbox:req:mount.destination-pinned])
+                }
+                log (
+                    {
+                        at 2026-12-17T18:57:05.42171Z
+                        author "brendan@necessary.nu"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
+            }
+
+            {
+                id upstream-sync.mount-setattr
+                title "Apply bind-mount flags recursively with mount_setattr and ENOSYS fallback"
+                kind @perf
+                implements {
+                    main ([spec:sandbox:req:mount.setattr-recursive])
+                }
+                deps (upstream-sync.dest-pin)
+            }
+
+            {
+                id upstream-sync.sync-fd
+                title "Allow repeatable --sync-fd across CLI, lifecycle, and Config API"
+                kind @feat
+                implements {
+                    main ([spec:sandbox:req:fd.multiple-sync-fd])
+                }
+            }
+
+            {
+                id upstream-sync.umask
+                title "Add --umask option to CLI, Config API, and TOML configuration files"
+                kind @feat
+                implements {
+                    main ([spec:sandbox:req:lifecycle.umask])
+                }
             }
         )
     }

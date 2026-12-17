@@ -57,11 +57,12 @@ const USAGE_BODY: &[&str] = &[
     "    --gid GID                    Custom gid in the sandbox (requires --unshare user or --userns)",
     "    --hostname NAME              Custom hostname in the sandbox (requires --unshare uts)",
     "    --chdir DIR                  Change directory to DIR",
+    "    --umask OCTAL                Set the initial umask of the sandboxed command (0000..=0777)",
     "    --clearenv                   Unset all environment variables",
     "    --setenv VAR VALUE           Set an environment variable",
     "    --unsetenv VAR               Unset an environment variable",
     "    --lock-file DEST             Take a lock on DEST while sandbox is running",
-    "    --sync-fd FD                 Keep this fd open while sandbox is running",
+    "    --sync-fd FD                 Keep this fd open while sandbox is running (repeatable)",
     "    --bind SRC:DEST[:OPTS]       Bind mount the host path SRC on DEST. OPTS is a comma-",
     "                                 separated list of:",
     "                                   ro    mount read-only",
@@ -481,6 +482,12 @@ const OPTS: &[OptSpec] = &[
         name: "chdir",
         arity: 1,
         short_err: "--chdir takes one argument",
+        modifiers: &[],
+    },
+    OptSpec {
+        name: "umask",
+        arity: 1,
+        short_err: "--umask takes an argument",
         modifiers: &[],
     },
     OptSpec {
@@ -1613,9 +1620,14 @@ fn try_env_opt(name: &str, vals: &[OsString]) -> bool {
 /// refused. These are also the descriptors `--close-fds` leaves alone, for the
 /// same reason: they exist precisely so that something survives into the
 /// sandbox.
+// [spec:sandbox:req:fd.multiple-sync-fd]
 fn try_borrowed_fd_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
+    if name == "sync-fd" {
+        st.opt_sync_fds.push(parse_fd_arg(&vals[0])?);
+        return Ok(true);
+    }
+
     let (slot, option) = match name {
-        "sync-fd" => (&mut st.opt_sync_fd, "--sync-fd"),
         "block-fd" => (&mut st.opt_block_fd, "--block-fd"),
         "userns-block-fd" => (&mut st.opt_userns_block_fd, "--userns-block-fd"),
         "status-fd" => (&mut st.opt_status_fd, "--status-fd"),
@@ -1755,6 +1767,23 @@ fn try_id_opt(st: &mut State, name: &str, vals: &[OsString]) -> Result<bool> {
                 warn_only_last_option("--chdir");
             }
             st.opt_chdir_path = Some(path(0));
+        }
+        // [spec:sandbox:req:lifecycle.umask]
+        "umask" => {
+            let val = &vals[0];
+            let bytes = val.as_bytes();
+            let (mask, ok, overflow) = strtoul_full(val, 8);
+            if overflow
+                || !bytes.first().is_some_and(|b| (b'0'..=b'7').contains(b))
+                || !ok
+                || mask > 0o777
+            {
+                return Err(Error::new("--umask takes an octal argument <= 0777"));
+            }
+            if st.opt_umask.is_some() {
+                warn_only_last_option("--umask");
+            }
+            st.opt_umask = Some(u32::try_from(mask).expect("bounded by 0777 above"));
         }
         "exec-label" => {
             if st.opt_exec_label.is_some() {
@@ -2452,7 +2481,9 @@ mod tests {
 
         let mut st = State::new(crate::log::init());
         let named: [Slot; 5] = [
-            ("sync-fd", |st| st.opt_sync_fd),
+            ("sync-fd", |st| {
+                st.opt_sync_fds.first().copied().unwrap_or(-1)
+            }),
             ("block-fd", |st| st.opt_block_fd),
             ("userns-block-fd", |st| st.opt_userns_block_fd),
             ("status-fd", |st| st.opt_status_fd),
@@ -2475,6 +2506,10 @@ mod tests {
                 "--{name} landed in the wrong field"
             );
         }
+
+        // Repeating --sync-fd appends rather than overwriting.
+        assert!(try_borrowed_fd_opt(&mut st, "sync-fd", &[OsString::from("20")]).unwrap());
+        assert_eq!(st.opt_sync_fds, vec![10, 20]);
 
         // A name this does not own is left for the caller to handle.
         assert!(!try_borrowed_fd_opt(&mut st, "seccomp", &[OsString::from("3")]).unwrap());

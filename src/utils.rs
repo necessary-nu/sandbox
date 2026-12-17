@@ -347,11 +347,10 @@ pub fn write_file_at(dfd: BorrowedFd<'_>, path: &Path, content: Option<&[u8]>) -
 /// Returns the `open(2)` error, or the write error from [`write_to_fd`]
 /// (including `ENOSPC` on a short write).
 pub fn create_file(path: &Path, mode: libc::mode_t, content: Option<&[u8]>) -> io::Result<()> {
-    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let fd = retry_on_intr(|| {
         rustix::fs::open(
             path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
             Mode::from_bits_retain(mode as _),
         )
     })?;
@@ -425,11 +424,10 @@ pub fn copy_file(src_path: &Path, dst_path: &Path, mode: libc::mode_t) -> io::Re
         rustix::fs::open(src_path, OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())
     })?;
 
-    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode).
     let dfd = retry_on_intr(|| {
         rustix::fs::open(
             dst_path,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
             Mode::from_bits_retain(mode as _),
         )
     })?;
@@ -542,6 +540,7 @@ pub fn ensure_dir(path: &Path, mode: libc::mode_t) -> io::Result<()> {
 /// # Errors
 ///
 /// Returns the error from resolving or creating any component.
+// [spec:sandbox:req:mount.destination-pinned]
 pub fn mkdir_with_parents_in_root(
     root: BorrowedFd<'_>,
     rel: &Path,
@@ -573,28 +572,29 @@ pub fn mkdir_with_parents_in_root(
         names.len().saturating_sub(1)
     };
 
+    let mut prefix = PathBuf::new();
     for (i, name) in names.iter().enumerate() {
         if i >= make {
             break;
         }
-        // EEXIST is the ordinary case: most of a destination's parents are
-        // already there. Anything else is the caller's problem to hear about.
-        match retry_on_intr(|| {
-            rustix::fs::mkdirat(cur.as_fd(), *name, Mode::from_bits_truncate(mode))
-        }) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
-        }
+        prefix.push(name);
 
-        // Resolved scoped rather than opened with NOFOLLOW: a symlink that
-        // stays inside the sandbox is a legitimate thing to route a
-        // destination through, and one that does not is clamped rather than
-        // followed.
-        cur = resolve_in_root(
-            cur.as_fd(),
-            Path::new(name),
-            OFlags::PATH | OFlags::DIRECTORY,
-        )?;
+        // Probe before creating so an existing parent on a read-only mount
+        // does not fail with EROFS from mkdirat; resolve against `root` so
+        // an absolute symlink inside the sandbox stays rooted at `/newroot`.
+        cur = match resolve_in_root(root, &prefix, OFlags::PATH | OFlags::DIRECTORY) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                match retry_on_intr(|| {
+                    rustix::fs::mkdirat(cur.as_fd(), *name, Mode::from_bits_truncate(mode))
+                }) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                resolve_in_root(root, &prefix, OFlags::PATH | OFlags::DIRECTORY)?
+            }
+            Err(e) => return Err(e),
+        };
     }
 
     Ok(cur)
@@ -619,18 +619,21 @@ pub fn mkdir_with_parents_in_root(
 /// # Errors
 ///
 /// Returns the error from `openat2`, or from the fallback walk below.
+// [spec:sandbox:req:mount.destination-pinned]
 pub fn resolve_in_root(root: BorrowedFd<'_>, rel: &Path, oflags: OFlags) -> io::Result<OwnedFd> {
     // A leading slash would be resolved against `root` anyway under IN_ROOT,
     // but openat2 rejects an absolute path with a dirfd, so it goes first.
     let rel = strip_leading_slashes(rel);
 
+    // NO_MAGICLINKS prevents jumping out of `root` through /proc/self/fd/N or
+    // similar procfs magic links once /proc is mounted inside the sandbox.
     match retry_on_intr(|| {
         rustix::fs::openat2(
             root,
             rel,
             oflags | OFlags::CLOEXEC,
             Mode::empty(),
-            ResolveFlags::IN_ROOT,
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
         )
     }) {
         Ok(fd) => Ok(fd),
@@ -697,10 +700,10 @@ fn strip_leading_slashes(path: &Path) -> &Path {
     while i < bytes.len() && bytes[i] == b'/' {
         i += 1;
     }
-    if i == 0 {
-        path
-    } else if i == bytes.len() {
+    if i == bytes.len() {
         Path::new(".")
+    } else if i == 0 {
+        path
     } else {
         path_from_bytes(&bytes[i..])
     }
@@ -971,5 +974,86 @@ mod tests {
             error_message(&io::Error::from_raw_os_error(libc::ENOENT)),
             "No such file or directory"
         );
+    }
+
+    // [spec:sandbox:req:mount.destination-pinned/test]
+    #[test]
+    fn resolve_in_root_blocks_magic_links() -> Result<(), String> {
+        struct Observed {
+            nested_dir_exists: bool,
+            magic_link_err: Option<i32>,
+            empty_rel_ok: bool,
+        }
+
+        fn produce() -> Observed {
+            let base = env::temp_dir().join(format!("sandbox-resolve-in-root-{}", process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(base.join("data/real")).expect("create data/real");
+            std::fs::create_dir_all(base.join("sub")).expect("create sub");
+            std::os::unix::fs::symlink("/data/real", base.join("sub/link"))
+                .expect("create absolute symlink");
+
+            let root_fd = rustix::fs::open(
+                &base,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open temp root");
+
+            let _parent = mkdir_with_parents_in_root(
+                root_fd.as_fd(),
+                Path::new("sub/link/inner/leaf"),
+                0o755,
+                false,
+            )
+            .expect("create parents through root-relative symlink");
+            let nested_dir_exists = base.join("data/real/inner").is_dir();
+
+            let empty_rel_ok =
+                resolve_in_root(root_fd.as_fd(), Path::new(""), OFlags::PATH).is_ok();
+
+            let slash_fd = rustix::fs::open(
+                Path::new("/"),
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open /");
+            let magic_link_err =
+                resolve_in_root(slash_fd.as_fd(), Path::new("proc/self/fd/0"), OFlags::PATH)
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+
+            let _ = std::fs::remove_dir_all(&base);
+            Observed {
+                nested_dir_exists,
+                magic_link_err,
+                empty_rel_ok,
+            }
+        }
+
+        fn verify(
+            Observed {
+                nested_dir_exists,
+                magic_link_err,
+                empty_rel_ok,
+            }: Observed,
+        ) -> Result<(), String> {
+            if !nested_dir_exists {
+                return Err(
+                    "intermediate absolute symlink did not resolve against sandbox root".to_owned(),
+                );
+            }
+            if !empty_rel_ok {
+                return Err("empty relative path did not resolve to root".to_owned());
+            }
+            if magic_link_err != Some(libc::ELOOP) {
+                return Err(format!(
+                    "expected ELOOP for /proc/self/fd/0 magic link, got {magic_link_err:?}"
+                ));
+            }
+            Ok(())
+        }
+
+        verify(produce())
     }
 }

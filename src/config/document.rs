@@ -68,6 +68,7 @@ struct Settings {
     gid: Option<u32>,
     hostname: Option<String>,
     chdir: Option<PathBuf>,
+    umask: Option<u32>,
     argv0: Option<String>,
     #[serde(default)]
     new_session: bool,
@@ -295,6 +296,12 @@ impl Document {
         }
         if let Some(dir) = settings.chdir {
             config = config.chdir(dir);
+        }
+        if let Some(mask) = settings.umask {
+            if mask > 0o777 {
+                return Err(at(&Error::new("umask: value must be at most 0o777")));
+            }
+            config = config.umask(mask);
         }
         if let Some(argv0) = settings.argv0 {
             config = config.argv0(argv0);
@@ -928,5 +935,44 @@ mod tests {
         let config = parse("").unwrap().into_config().unwrap();
         let args = config.to_args().expect("an empty sandbox is expressible");
         assert_eq!(args, vec!["--"], "{args:?}");
+    }
+
+    // [spec:sandbox:req:lifecycle.umask/test]
+    #[test]
+    fn a_document_can_set_and_validate_umask() -> std::result::Result<(), String> {
+        struct Observed {
+            valid_args: Vec<String>,
+            invalid_err: Option<String>,
+        }
+
+        fn produce() -> Observed {
+            let valid_args = args_of("[sandbox]\numask = 0o077\n");
+            let invalid_err = Document::parse("[sandbox]\numask = 0o1000\n", Path::new("web.toml"))
+                .expect("the document parses")
+                .into_config()
+                .err()
+                .map(|e| e.to_string());
+            Observed {
+                valid_args,
+                invalid_err,
+            }
+        }
+
+        fn verify(
+            Observed {
+                valid_args,
+                invalid_err,
+            }: Observed,
+        ) -> std::result::Result<(), String> {
+            if !valid_args.windows(2).any(|w| w == ["--umask", "0077"]) {
+                return Err(format!("missing --umask 0077 in {valid_args:?}"));
+            }
+            match invalid_err {
+                Some(err) if err.contains("web.toml") && err.contains("0o777") => Ok(()),
+                other => Err(format!("unexpected invalid-umask result: {other:?}")),
+            }
+        }
+
+        verify(produce())
     }
 }

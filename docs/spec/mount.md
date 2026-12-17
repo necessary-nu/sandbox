@@ -133,3 +133,49 @@ still reachable, and has to be, because that is where the sources come from.
 > controls — and this is the rule for it anyway, because "bounded" was a
 > property of the ids the kernel happened to hand out rather than anything this
 > code arranged.
+
+## Final destination nodes are pinned, and magic links are blocked
+
+> [spec:sandbox:req:mount.destination-pinned]
+> Scoped resolution under the sandbox root MUST pass `RESOLVE_NO_MAGICLINKS`
+> alongside `RESOLVE_IN_ROOT` (falling back to refusing every symlink where
+> `openat2(2)` is absent), and intermediate parent lookups MUST resolve against
+> the sandbox root rather than the previous parent directory.
+>
+> Setup operations that mount onto or create a destination MUST open the final
+> component relative to its pinned parent with `O_NOFOLLOW | O_CLOEXEC` (using
+> `O_PATH` for mount targets and directories, and `O_NOCTTY` for writable file
+> opens), act through that descriptor rather than re-walking a path, and MUST
+> refuse any mount operation whose final destination is a symbolic link
+> (`S_IFLNK`).
+>
+> Scoping only the parent directory leaves two escape routes open. First,
+> `RESOLVE_IN_ROOT` without `RESOLVE_NO_MAGICLINKS` still traverses procfs
+> magic links such as `/proc/self/fd/N`, which jump directly to a descriptor
+> outside `/newroot` once `/proc` is mounted in the sandbox. Second, handing
+> `<parent-fd>/<last>` to `mount(2)`, `stat(2)`, or `open(2)` lets the kernel
+> follow a final symlink `<last>` against the setup root — where `/oldroot` is
+> still the host — or redirect a mount onto another sensitive path inside the
+> sandbox.
+>
+> Pinning the final component with `O_NOFOLLOW` closes that window and removes
+> the per-operation descriptor leak from leaving parent descriptors open across
+> setup.
+
+## Bind-mount flags use `mount_setattr` when available
+
+> [spec:sandbox:req:mount.setattr-recursive]
+> Applying mount flags (`MOUNT_ATTR_NOSUID`, `MOUNT_ATTR_NODEV`, and
+> `MOUNT_ATTR_RDONLY`) to a bind mount MUST use `mount_setattr(2)` with
+> `AT_EMPTY_PATH` (and `AT_RECURSIVE` for recursive bind mounts) on the
+> destination mount when the running kernel supports the syscall.
+>
+> The `/proc/self/mountinfo` parser and per-submount `mount(MS_REMOUNT)`
+> fallback MUST be entered only when `mount_setattr(2)` fails with `ENOSYS`.
+> Any other error (such as `EPERM` or `EBUSY`) MUST be reported as a mount
+> failure and MUST NOT disable `mount_setattr` for later operations.
+>
+> Applying flags recursively in one kernel call avoids time-of-check/time-of-use
+> races against concurrent mount-table changes and avoids O(N) remount syscalls
+> when binding subtrees with many submounts, while preserving the `ENOSYS`
+> fallback for kernels older than Linux 5.12.

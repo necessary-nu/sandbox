@@ -290,6 +290,13 @@ Use a custom hostname in the sandbox (requires `--unshare uts`).
 
 Change directory to DIR.
 
+**`--umask OCTAL`**
+
+Set the initial file creation mask of the sandboxed command to an octal value
+from `0000` through `0777`. By default, the command inherits the caller's
+umask. Does not affect paths created during sandbox setup (use `perms=OCTAL` on
+those options instead).
+
 **`--setenv VAR VALUE`**
 
 Set an environment variable.
@@ -312,7 +319,8 @@ multiple times to take locks on multiple files.
 
 **`--sync-fd FD`**
 
-Keep this file descriptor open while the sandbox is running.
+Keep this file descriptor open while the sandbox is running. This option can be
+used multiple times to keep multiple sync descriptors open.
 
 ### Filesystem related options
 
@@ -866,6 +874,7 @@ what it can do and says what it got:
 | `--apparmor-profile` | `AppArmor` enabled and the profile loaded | Refused, naming which |
 | `--log-exec` | 5.0 (seccomp user notification), 5.5 to continue a notified call | Refused, naming the version |
 | A destination routed through a symlink | 5.6 (`openat2`) | Stricter: no symlink in a destination is traversed at all |
+| Atomic recursive bind-mount flags | 5.12 (`mount_setattr`) | Falls back to `/proc/self/mountinfo` remounting on `ENOSYS` |
 
 The last row is not a control anyone asks for, and is listed because it is the
 one place where the base sandbox behaves differently on an older kernel.

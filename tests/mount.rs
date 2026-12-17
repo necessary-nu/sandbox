@@ -352,3 +352,208 @@ fn a_bind_try_source_that_appears_late_is_not_taken_by_name() {
     flipper.join().expect("the flipping thread");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Mounting onto a symlink destination is refused rather than following the
+/// symlink to redirect the mount onto another location (including `/oldroot`).
+#[test]
+fn mounting_onto_a_symlink_destination_is_refused() {
+    let dir = common::scratch_dir("symlink-mount-dest");
+    let src_dir = dir.join("src-dir");
+    let src_file = dir.join("src-file");
+    std::fs::create_dir(&src_dir).expect("create src dir");
+    std::fs::write(&src_file, b"hello").expect("create src file");
+
+    // Directory bind onto a symlink destination.
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/usr:/usr:ro",
+            "--tmpfs",
+            "/tmp",
+            "--dir",
+            "/tmp/real",
+            "--symlink",
+            "real:/tmp/link",
+            "--bind",
+        ])
+        .arg(format!("{}:/tmp/link:ro", src_dir.display()))
+        .arg("/bin/true")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(!out.status.success(), "dir bind onto symlink succeeded");
+    assert!(
+        stderr(&out).contains("Can't mount on symlink destination"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    // File bind onto a symlink destination.
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/usr:/usr:ro",
+            "--tmpfs",
+            "/tmp",
+            "--symlink",
+            "real:/tmp/link",
+            "--bind",
+        ])
+        .arg(format!("{}:/tmp/link:ro", src_file.display()))
+        .arg("/bin/true")
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(!out.status.success(), "file bind onto symlink succeeded");
+    assert!(
+        stderr(&out).contains("Can't mount on symlink destination"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    // Tmpfs onto a symlink pointing at /oldroot.
+    let out = Command::new(sandbox_bin())
+        .args(["--bind", "/usr:/usr:ro", "--tmpfs", "/tmp", "--symlink"])
+        .arg(format!("/oldroot{}:/tmp/escape", dir.display()))
+        .args(["--tmpfs", "/tmp/escape", "/bin/true"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    assert!(!out.status.success(), "tmpfs onto symlink succeeded");
+    assert!(
+        stderr(&out).contains("Can't mount on symlink destination"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    // --file onto a symlink pointing at a host file must not follow or truncate it.
+    let host_victim = dir.join("victim");
+    std::fs::write(&host_victim, b"untouched").expect("create victim");
+    let (r, w) = rustix::pipe::pipe().expect("pipe");
+    rustix::io::write(&w, b"overwritten").expect("write pipe");
+    drop(w);
+    let r_raw = std::os::fd::AsRawFd::as_raw_fd(&r);
+    let out = Command::new(sandbox_bin())
+        .args(["--bind", "/usr:/usr:ro", "--tmpfs", "/tmp", "--symlink"])
+        .arg(format!("/oldroot{}:/tmp/escape", host_victim.display()))
+        .args(["--file", &format!("{r_raw}:/tmp/escape"), "/bin/true"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    drop(r);
+    assert!(!out.status.success(), "--file onto symlink succeeded");
+    assert_eq!(
+        std::fs::read(&host_victim).expect("read victim"),
+        b"untouched",
+        "host file was modified through final symlink"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A symlink pointing through `/proc/self/fd/N` to a directory outside the
+/// sandbox must be blocked by `RESOLVE_NO_MAGICLINKS`, even when `/proc` is
+/// mounted inside the sandbox.
+#[test]
+fn a_proc_magic_link_cannot_escape_the_sandbox() {
+    let dir = common::scratch_dir("proc-magiclink");
+    let escape_target = dir.join("target");
+    std::fs::create_dir(&escape_target).expect("create escape target");
+
+    // Inheritable (no O_CLOEXEC) O_PATH directory fd pointing outside /newroot.
+    let escape_fd = rustix::fs::open(
+        &escape_target,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("open escape target");
+    let fd_num = std::os::fd::AsRawFd::as_raw_fd(&escape_fd);
+
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/usr:/usr:ro",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--symlink",
+        ])
+        .arg(format!("/proc/self/fd/{fd_num}:/tmp/magic"))
+        .args(["--dir", "/tmp/magic/escaped", "/bin/true"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    drop(escape_fd);
+
+    assert!(
+        !out.status.success(),
+        "proc magic link escape succeeded: stderr: {}",
+        stderr(&out)
+    );
+    assert!(
+        !escape_target.join("escaped").exists(),
+        "directory was created outside sandbox via /proc/self/fd magic link"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An intermediate absolute symlink resolves against `/newroot`, not against
+/// the parent directory containing the symlink.
+#[test]
+fn intermediate_absolute_symlink_uses_sandbox_root() {
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/usr:/usr:ro",
+            "--symlink",
+            "usr/bin:/bin",
+            "--symlink",
+            "usr/lib:/lib",
+            "--symlink",
+            "usr/lib64:/lib64",
+            "--tmpfs",
+            "/data",
+            "--dir",
+            "/data/real",
+            "--tmpfs",
+            "/sub",
+            "--symlink",
+            "/data/real:/sub/link",
+            "--dir",
+            "/sub/link/inner",
+            "/bin/sh",
+            "-c",
+            "ls -d /data/real/inner",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "/data/real/inner");
+}
+
+/// A recursive read-only bind applies read-only and nosuid/nodev across the
+/// bound mount tree (via `mount_setattr` on kernels 5.12+ and via the
+/// mountinfo fallback on older ones).
+#[test]
+fn recursive_ro_bind_applies_flags_across_mounts() {
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/:/:ro",
+            "--proc",
+            "/proc",
+            "/bin/sh",
+            "-c",
+            "touch /tmp/should-fail 2>/dev/null && echo WRITABLE || echo RO-OK",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "RO-OK");
+}

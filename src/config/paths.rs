@@ -146,4 +146,39 @@ mod tests {
             joined.to_string_lossy(),
         );
     }
+
+    // [spec:sandbox:req:fd.multiple-sync-fd/test]
+    #[test]
+    fn multiple_sync_fds_serialise_in_order() -> std::result::Result<(), String> {
+        struct Observed {
+            args: Vec<String>,
+        }
+
+        fn produce() -> Observed {
+            let cfg = Config::new().sync_fd(6).sync_fd(8);
+            let args = cfg
+                .to_args()
+                .expect("sync_fd config is expressible")
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            Observed { args }
+        }
+
+        fn verify(Observed { args }: Observed) -> std::result::Result<(), String> {
+            let expected = vec![
+                "--sync-fd".to_owned(),
+                "6".to_owned(),
+                "--sync-fd".to_owned(),
+                "8".to_owned(),
+                "--".to_owned(),
+            ];
+            if args != expected {
+                return Err(format!("expected {expected:?}, got {args:?}"));
+            }
+            Ok(())
+        }
+
+        verify(produce())
+    }
 }

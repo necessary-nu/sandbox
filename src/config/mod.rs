@@ -60,6 +60,7 @@ pub struct Config {
     gid: Option<u32>,
     hostname: Option<OsString>,
     chdir: Option<PathBuf>,
+    umask: Option<u32>,
     argv0: Option<OsString>,
     new_session: bool,
     die_with_parent: bool,
@@ -79,7 +80,7 @@ pub struct Config {
     userns_fd: Option<RawFd>,
     userns_after_setup_fd: Option<RawFd>,
     pidns_fd: Option<RawFd>,
-    sync_fd: Option<RawFd>,
+    sync_fds: Vec<RawFd>,
     block_fd: Option<RawFd>,
     userns_block_fd: Option<RawFd>,
     status_fd: Option<RawFd>,
@@ -327,6 +328,16 @@ impl Config {
         self
     }
 
+    /// The initial file creation mask (octal `0o000..=0o777`) of the sandboxed
+    /// command. Does not affect permissions of paths created during setup.
+    //
+    // [spec:sandbox:req:lifecycle.umask]
+    #[must_use]
+    pub fn umask(mut self, mask: u32) -> Config {
+        self.umask = Some(mask);
+        self
+    }
+
     /// Override `argv[0]` of the sandboxed process.
     #[must_use]
     pub fn argv0(mut self, argv0: impl AsRef<OsStr>) -> Config {
@@ -430,10 +441,12 @@ impl Config {
         self
     }
 
-    /// Hold this descriptor open for the lifetime of the sandbox.
+    /// Hold this descriptor open for the lifetime of the sandbox. Repeatable.
+    //
+    // [spec:sandbox:req:fd.multiple-sync-fd]
     #[must_use]
     pub fn sync_fd(mut self, fd: RawFd) -> Config {
-        self.sync_fd = Some(fd);
+        self.sync_fds.push(fd);
         self
     }
 
@@ -585,6 +598,9 @@ impl Config {
         if let Some(dir) = &self.chdir {
             push_val(out, "--chdir", dir);
         }
+        if let Some(mask) = self.umask {
+            push_val(out, "--umask", octal(mask));
+        }
         if let Some(argv0) = &self.argv0 {
             push_val(out, "--argv0", argv0);
         }
@@ -609,12 +625,14 @@ impl Config {
         for fd in &self.seccomp_fds {
             push_val(out, "--seccomp", fd.to_string());
         }
+        for fd in &self.sync_fds {
+            push_val(out, "--sync-fd", fd.to_string());
+        }
 
         for (name, fd) in [
             ("--userns", self.userns_fd),
             ("--userns:after-setup", self.userns_after_setup_fd),
             ("--pidns", self.pidns_fd),
-            ("--sync-fd", self.sync_fd),
             ("--block-fd", self.block_fd),
             ("--userns-block-fd", self.userns_block_fd),
             ("--status-fd", self.status_fd),
@@ -1048,12 +1066,16 @@ mod tests {
         let cfg = Config::new()
             .seccomp_fd(4)
             .seccomp_fd(5)
+            .sync_fd(6)
+            .sync_fd(8)
             .status_fd(9)
             .userns_fd(3)
             .userns_after_setup_fd(7);
         let a = args(&cfg);
         assert!(a.windows(2).any(|w| w == ["--seccomp", "4"]));
         assert!(a.windows(2).any(|w| w == ["--seccomp", "5"]));
+        assert!(a.windows(2).any(|w| w == ["--sync-fd", "6"]));
+        assert!(a.windows(2).any(|w| w == ["--sync-fd", "8"]));
         assert!(a.windows(2).any(|w| w == ["--status-fd", "9"]));
         assert!(a.windows(2).any(|w| w == ["--userns", "3"]));
         assert!(a.windows(2).any(|w| w == ["--userns:after-setup", "7"]));

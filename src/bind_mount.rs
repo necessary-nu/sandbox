@@ -20,17 +20,19 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_ulong};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fs::{Mode, OFlags};
 use rustix::io::retry_on_intr;
 use rustix::mount::{MountFlags, mount};
 
 use crate::utils::{
-    die, die_with_error, error_message, get_oldroot_path, has_path_prefix, load_file_at,
-    mount_error_message, path_bytes, path_equal, path_from_bytes, readlink_malloc, warn,
+    die, die_with_error, error_message, has_path_prefix, load_file_at, mount_error_message,
+    path_bytes, path_equal, path_from_bytes, path_from_vec, warn,
 };
 
 bitflags::bitflags! {
@@ -61,10 +63,8 @@ pub enum BindMountResult {
     Success = 0,
     /// The initial `mount(2)` failed.
     ErrorMount,
-    /// The destination could not be resolved to a real path.
-    ErrorRealpathDest,
-    /// The destination could not be reopened after being resolved.
-    ErrorReopenDest,
+    /// Opening the source or destination with `O_PATH` failed.
+    ErrorOpenFd,
     /// `/proc/self/fd/N` for the destination could not be read back.
     ErrorReadlinkDestProcFd,
     /// The destination was not found in `/proc/self/mountinfo`.
@@ -73,14 +73,78 @@ pub enum BindMountResult {
     ErrorRemountDest,
     /// Applying the requested flags to a submount of the destination failed.
     ErrorRemountSubmount,
+    /// Applying flags atomically via `mount_setattr(2)` returned a non-`ENOSYS`
+    /// error rather than falling back to the mountinfo remount loop.
+    ErrorMountSetattr,
 }
 
 use BindMountResult::{
-    ErrorFindDestMount, ErrorMount, ErrorReadlinkDestProcFd, ErrorRealpathDest, ErrorRemountDest,
-    ErrorRemountSubmount, ErrorReopenDest, Success,
+    ErrorFindDestMount, ErrorMount, ErrorMountSetattr, ErrorOpenFd, ErrorReadlinkDestProcFd,
+    ErrorRemountDest, ErrorRemountSubmount, Success,
 };
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MountAttr {
+    attr_set: u64,
+    attr_clr: u64,
+    propagation: u64,
+    userns_fd: u64,
+}
+
+const MOUNT_ATTR_RDONLY: u64 = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: u64 = 0x0000_0002;
+const MOUNT_ATTR_NODEV: u64 = 0x0000_0004;
+const AT_RECURSIVE: libc::c_uint = 0x8000;
+
+// [spec:sandbox:req:mount.setattr-recursive]
+fn mount_attr_for_options(options: BindOptions) -> (MountAttr, libc::c_uint) {
+    let mut attr = MountAttr {
+        attr_set: MOUNT_ATTR_NOSUID,
+        attr_clr: 0,
+        propagation: 0,
+        userns_fd: 0,
+    };
+    if !options.contains(BindOptions::DEVICES) {
+        attr.attr_set |= MOUNT_ATTR_NODEV;
+    }
+    if options.contains(BindOptions::READONLY) {
+        attr.attr_set |= MOUNT_ATTR_RDONLY;
+    }
+    let mut flags = libc::c_uint::try_from(libc::AT_EMPTY_PATH).expect("AT_EMPTY_PATH fits c_uint");
+    if options.contains(BindOptions::RECURSIVE) {
+        flags |= AT_RECURSIVE;
+    }
+    (attr, flags)
+}
+
+fn sys_mount_setattr(
+    dirfd: BorrowedFd<'_>,
+    path: &CStr,
+    flags: libc::c_uint,
+    attr: &MountAttr,
+) -> io::Result<()> {
+    // SAFETY: `path` is NUL-terminated, `attr` is a valid `#[repr(C)]`
+    // `struct mount_attr` matching the kernel ABI, and `size_of::<MountAttr>()`
+    // gives its exact byte length.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            dirfd.as_raw_fd(),
+            path.as_ptr(),
+            flags,
+            std::ptr::from_ref(attr),
+            mem::size_of::<MountAttr>(),
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// A failed bind mount: the step that failed, plus the error it reported.
+#[derive(Debug)]
 pub struct BindMountError {
     /// The step that failed.
     pub res: BindMountResult,
@@ -437,13 +501,12 @@ fn parse_mountinfo_lines(mountinfo: &mut [u8], root_mount: &Path) -> MountInfoLi
         while end < mountinfo.len() && mountinfo[end] != 0 && mountinfo[end] != b'\n' {
             end += 1;
         }
-        let next_line;
-        if end < mountinfo.len() && mountinfo[end] == b'\n' {
+        let next_line = if end < mountinfo.len() && mountinfo[end] == b'\n' {
             mountinfo[end] = 0;
-            next_line = end + 1;
+            end + 1
         } else {
-            next_line = end; // line + strlen (line), i.e. the NUL
-        }
+            end // line + strlen (line), i.e. the NUL
+        };
 
         let (rc, id, parent_id, consumed) = parse_mountinfo_prefix(mountinfo, line);
         if rc != 4 {
@@ -662,22 +725,13 @@ fn bind_mount_submounts(
 /// Bind `src` onto `dest` (or, with no `src`, adjust an existing mount at
 /// `dest`) with the flags `options` asks for.
 ///
-/// On failure, `failing_path` (if given) receives the path the failing step was
-/// working on.
+/// Opens both paths with `O_PATH | O_CLOEXEC` and delegates to
+/// [`bind_mount_fd`]. Callers that already hold pinned descriptors should call
+/// [`bind_mount_fd`] directly so no path is walked a second time.
 ///
 /// # Errors
 ///
-/// Returns the step that failed together with the error it reported: the bind
-/// `mount(2)` itself, resolving or reopening the destination, reading it back
-/// through `/proc/self/fd`, finding it in the mount table, or remounting it (or
-/// one of its submounts) with the requested flags.
-///
-/// # Panics
-///
-/// Panics if the mount table entry found for the destination is not the
-/// destination after all, or if `/proc/self/mountinfo` reports flags that do not
-/// fit the kernel's 32-bit `mount(2)` flag word. Neither is something the kernel
-/// can produce.
+/// Returns the step that failed together with the error it reported.
 pub fn bind_mount(
     proc_fd: BorrowedFd<'_>,
     src: Option<&Path>,
@@ -685,11 +739,103 @@ pub fn bind_mount(
     options: BindOptions,
     mut failing_path: Option<&mut Option<PathBuf>>,
 ) -> Result<(), BindMountError> {
-    let readonly = options.contains(BindOptions::READONLY);
-    let devices = options.contains(BindOptions::DEVICES);
+    let dest_fd = match retry_on_intr(|| {
+        rustix::fs::open(dest, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+    }) {
+        Ok(fd) => fd,
+        Err(e) => {
+            if let Some(fp) = failing_path.as_deref_mut() {
+                *fp = Some(dest.to_owned());
+            }
+            return Err(BindMountError {
+                res: ErrorOpenFd,
+                err: e.into(),
+            });
+        }
+    };
+
+    let src_fd = match src {
+        Some(src) => match retry_on_intr(|| {
+            rustix::fs::open(src, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+        }) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                if let Some(fp) = failing_path.as_deref_mut() {
+                    *fp = Some(src.to_owned());
+                }
+                return Err(BindMountError {
+                    res: ErrorOpenFd,
+                    err: e.into(),
+                });
+            }
+        },
+        None => None,
+    };
+
+    bind_mount_fd(
+        proc_fd,
+        src_fd.as_ref().map(AsFd::as_fd),
+        dest_fd.as_fd(),
+        options,
+        failing_path,
+    )
+}
+
+/// Bind `src_fd` onto `dest_fd` (or, with no `src_fd`, adjust an existing mount
+/// at `dest_fd`) with the flags `options` asks for.
+///
+/// Both endpoints are passed to `mount(2)` through `/proc/self/fd/N`, so the
+/// caller can pin them with `O_PATH | O_NOFOLLOW` beforehand and ensure no
+/// symlink is traversed at mount time.
+///
+/// On failure, `failing_path` (if given) receives the path the failing step was
+/// working on.
+///
+/// # Errors
+///
+/// Returns the step that failed together with the error it reported: reading
+/// `dest_fd` back through `/proc/self/fd`, the bind `mount(2)` itself, finding
+/// the destination in the mount table, or remounting it (or one of its
+/// submounts) with the requested flags.
+///
+/// # Panics
+///
+/// Panics if the mount table entry found for the destination is not the
+/// destination after all, or if `/proc/self/mountinfo` reports flags that do not
+/// fit the kernel's `mount(2)` flag word. Neither is something the kernel can
+/// produce.
+//
+// [spec:sandbox:req:mount.destination-pinned]
+pub fn bind_mount_fd(
+    proc_fd: BorrowedFd<'_>,
+    src_fd: Option<BorrowedFd<'_>>,
+    dest_fd: BorrowedFd<'_>,
+    options: BindOptions,
+    mut failing_path: Option<&mut Option<PathBuf>>,
+) -> Result<(), BindMountError> {
     let recursive = options.contains(BindOptions::RECURSIVE);
 
-    if let Some(src) = src {
+    let dest_proc = PathBuf::from(format!("/proc/self/fd/{}", dest_fd.as_raw_fd()));
+
+    // Read back the kernel's dcache path via `proc_fd` before mounting over
+    // `dest_fd` so that on case-insensitive filesystems the path matches
+    // `/proc/self/mountinfo` and error diagnostics carry a real path.
+    let rel_dest_proc = format!("self/fd/{}", dest_fd.as_raw_fd());
+    let resolved_dest = match rustix::fs::readlinkat(proc_fd, &rel_dest_proc, Vec::new()) {
+        Ok(k) => path_from_vec(k.into_bytes()),
+        Err(err) => {
+            if let Some(fp) = failing_path.as_deref_mut() {
+                *fp = Some(dest_proc);
+            }
+            return Err(BindMountError {
+                res: ErrorReadlinkDestProcFd,
+                err: err.into(),
+            });
+        }
+    };
+
+    if let Some(src_fd) = src_fd {
+        let src_proc = PathBuf::from(format!("/proc/self/fd/{}", src_fd.as_raw_fd()));
         let flags = MountFlags::SILENT
             | MountFlags::BIND
             | if recursive {
@@ -698,7 +844,10 @@ pub fn bind_mount(
                 MountFlags::empty()
             };
         // The filesystem type is ignored by the kernel for bind mounts.
-        if let Err(e) = mount(src, dest, c"", flags, None) {
+        if let Err(e) = mount(&src_proc, &dest_proc, c"", flags, None) {
+            if let Some(fp) = failing_path.as_deref_mut() {
+                *fp = Some(resolved_dest);
+            }
             return Err(BindMountError {
                 res: ErrorMount,
                 err: e.into(),
@@ -706,74 +855,113 @@ pub fn bind_mount(
         }
     }
 
-    // The mount operation will resolve any symlinks in the destination
-    // path, so to find it in the mount table we need to do that too.
-    //
-    // `std::fs::canonicalize` is a safe wrapper around exactly this C call —
-    // `realpath (path, NULL)` followed by `free` — so symlink resolution and
-    // the error cases are identical, and the malloc'd buffer is owned for us.
-    let resolved_dest = match std::fs::canonicalize(dest) {
-        Ok(p) => p,
-        Err(err) => {
-            return Err(BindMountError {
-                res: ErrorRealpathDest,
-                err,
-            });
-        }
-    };
+    mount_setattr_setup(proc_fd, &resolved_dest, options, failing_path)
+}
 
-    let dest_fd_owned = match retry_on_intr(|| {
-        rustix::fs::open(
-            &resolved_dest,
-            OFlags::PATH | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    }) {
-        Ok(fd) => fd,
-        Err(e) => {
-            if let Some(fp) = failing_path.as_deref_mut() {
-                *fp = Some(resolved_dest);
+// Whether `mount_setattr(2)` is supported by the running kernel; cleared only
+// after an `ENOSYS` response so later binds skip straight to the mountinfo
+// fallback.
+static MOUNT_SETATTR_SUPPORTED: AtomicBool = AtomicBool::new(true);
+
+// [spec:sandbox:req:mount.setattr-recursive]
+fn apply_mount_setattr_or_fallback<F, G>(
+    supported: &AtomicBool,
+    resolved_dest: &Path,
+    failing_path: Option<&mut Option<PathBuf>>,
+    try_setattr: F,
+    fallback: G,
+) -> Result<(), BindMountError>
+where
+    F: FnOnce() -> Result<(), BindMountError>,
+    G: FnOnce(Option<&mut Option<PathBuf>>) -> Result<(), BindMountError>,
+{
+    if supported.load(Ordering::Relaxed) {
+        match try_setattr() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.res == ErrorMountSetattr && e.err.raw_os_error() == Some(libc::ENOSYS) => {
+                supported.store(false, Ordering::Relaxed);
             }
-            return Err(BindMountError {
-                res: ErrorReopenDest,
+            Err(e) => {
+                if let Some(fp) = failing_path {
+                    *fp = Some(resolved_dest.to_owned());
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    fallback(failing_path)
+}
+
+// [spec:sandbox:req:mount.setattr-recursive]
+fn mount_setattr_setup(
+    proc_fd: BorrowedFd<'_>,
+    resolved_dest: &Path,
+    options: BindOptions,
+    failing_path: Option<&mut Option<PathBuf>>,
+) -> Result<(), BindMountError> {
+    let (attr, setattr_flags) = mount_attr_for_options(options);
+
+    apply_mount_setattr_or_fallback(
+        &MOUNT_SETATTR_SUPPORTED,
+        resolved_dest,
+        failing_path,
+        || {
+            tracing::debug!(
+                "Setting mount attributes ({} {}) on \"{}\" {}",
+                if options.contains(BindOptions::READONLY) {
+                    "ro"
+                } else {
+                    "rw"
+                },
+                if options.contains(BindOptions::DEVICES) {
+                    "dev"
+                } else {
+                    "nodev"
+                },
+                resolved_dest.display(),
+                if options.contains(BindOptions::RECURSIVE) {
+                    "recursively"
+                } else {
+                    "only"
+                },
+            );
+
+            // Reopen after mount(2) so the descriptor refers to the newly
+            // mounted filesystem rather than the covered mountpoint beneath it.
+            let resolved_dest_fd = retry_on_intr(|| {
+                rustix::fs::open(resolved_dest, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+            })
+            .map_err(|e| BindMountError {
+                res: ErrorOpenFd,
                 err: e.into(),
-            });
-        }
-    };
-    // The descriptor's *number* names the /proc/self/fd/N path read below, so
-    // it is spelled out here; the owning handle stays alive until the end of
-    // the function, which keeps that path valid.
-    let dest_fd = dest_fd_owned.as_raw_fd();
+            })?;
 
-    // If we are in a case-insensitive filesystem, mountinfo might contain a
-    // different case combination of the path we requested to mount.
-    // This is due to the fact that the kernel, as of the beginning of 2021,
-    // populates mountinfo with whatever case combination first appeared in the
-    // dcache; kernel developers plan to change this in future so that it
-    // reflects the on-disk encoding instead.
-    // To avoid throwing an error when this happens, we use readlink() result
-    // instead of the provided @root_mount, so that we can compare the mountinfo
-    // entries with the same case combination that the kernel is expected to
-    // use.
-    let dest_proc = PathBuf::from(format!("/proc/self/fd/{dest_fd}"));
-    let oldroot_dest_proc = get_oldroot_path(&dest_proc);
-    let kernel_case_combination = match readlink_malloc(&oldroot_dest_proc) {
-        Ok(k) => k,
-        Err(err) => {
-            if let Some(fp) = failing_path.as_deref_mut() {
-                *fp = Some(resolved_dest);
-            }
-            return Err(BindMountError {
-                res: ErrorReadlinkDestProcFd,
-                err,
-            });
-        }
-    };
+            sys_mount_setattr(resolved_dest_fd.as_fd(), c"", setattr_flags, &attr).map_err(|err| {
+                BindMountError {
+                    res: ErrorMountSetattr,
+                    err,
+                }
+            })
+        },
+        |fp| mount_setattr_fallback(proc_fd, resolved_dest, options, fp),
+    )
+}
 
-    let mount_tab = parse_mountinfo(proc_fd, &kernel_case_combination);
+fn mount_setattr_fallback(
+    proc_fd: BorrowedFd<'_>,
+    resolved_dest: &Path,
+    options: BindOptions,
+    mut failing_path: Option<&mut Option<PathBuf>>,
+) -> Result<(), BindMountError> {
+    let readonly = options.contains(BindOptions::READONLY);
+    let devices = options.contains(BindOptions::DEVICES);
+    let recursive = options.contains(BindOptions::RECURSIVE);
+
+    let mount_tab = parse_mountinfo(proc_fd, resolved_dest);
     if mount_tab[0].mountpoint.is_none() {
         if let Some(fp) = failing_path.as_deref_mut() {
-            *fp = Some(kernel_case_combination);
+            *fp = Some(resolved_dest.to_owned());
         }
 
         return Err(BindMountError {
@@ -784,7 +972,7 @@ pub fn bind_mount(
 
     assert!(path_equal(
         mount_tab[0].mountpoint.as_deref().unwrap(),
-        &kernel_case_combination
+        resolved_dest
     ));
     let current_flags = mount_tab[0].options;
     let new_flags = current_flags
@@ -792,10 +980,10 @@ pub fn bind_mount(
         | libc::MS_NOSUID
         | (if readonly { libc::MS_RDONLY } else { 0 });
     if new_flags != current_flags
-        && let Err(e) = mount(c"none", &resolved_dest, c"", remount_flags(new_flags), None)
+        && let Err(e) = mount(c"none", resolved_dest, c"", remount_flags(new_flags), None)
     {
         if let Some(fp) = failing_path.as_deref_mut() {
-            *fp = Some(resolved_dest);
+            *fp = Some(resolved_dest.to_owned());
         }
 
         return Err(BindMountError {
@@ -828,9 +1016,7 @@ pub fn bind_mount_result_to_string(
     let string: String = match res {
         ErrorMount => "Unable to mount source on destination".to_string(),
 
-        ErrorRealpathDest => "realpath(destination)".to_string(),
-
-        ErrorReopenDest => format!("open(\"{fp}\", O_PATH)"),
+        ErrorOpenFd => format!("open(\"{fp}\", O_PATH)"),
 
         ErrorReadlinkDestProcFd => format!("readlink(/proc/self/fd/N) for \"{fp}\""),
 
@@ -847,6 +1033,8 @@ pub fn bind_mount_result_to_string(
         ErrorRemountSubmount => {
             format!("Unable to apply mount flags: remount \"{fp}\"")
         }
+
+        ErrorMountSetattr => format!("mount_setattr() failed at \"{fp}\""),
 
         Success => "Success".to_string(),
         // The C `default` case ("(unknown/invalid BindMountResult)") handles
@@ -881,10 +1069,10 @@ pub fn die_with_bind_result(e: &BindMountError, failing_path: Option<&Path>, mes
         let detail = match res {
             ErrorMount | ErrorRemountDest | ErrorRemountSubmount => mount_error_message(&e.err),
 
-            ErrorRealpathDest
-            | ErrorReopenDest
+            ErrorOpenFd
             | ErrorReadlinkDestProcFd
             | ErrorFindDestMount
+            | ErrorMountSetattr
             | Success => error_message(&e.err),
         };
         out.push_str(": ");
@@ -1055,11 +1243,7 @@ mod tests {
         // One message per enum variant.
         assert_eq!(s(Success, None), "Success");
         assert_eq!(s(ErrorMount, None), "Unable to mount source on destination");
-        assert_eq!(s(ErrorRealpathDest, None), "realpath(destination)");
-        assert_eq!(
-            s(ErrorReopenDest, Some(&fp)),
-            "open(\"/some/path\", O_PATH)"
-        );
+        assert_eq!(s(ErrorOpenFd, Some(&fp)), "open(\"/some/path\", O_PATH)");
         assert_eq!(
             s(ErrorReadlinkDestProcFd, Some(&fp)),
             "readlink(/proc/self/fd/N) for \"/some/path\""
@@ -1076,9 +1260,13 @@ mod tests {
             s(ErrorRemountSubmount, Some(&fp)),
             "Unable to apply mount flags: remount \"/some/path\""
         );
+        assert_eq!(
+            s(ErrorMountSetattr, Some(&fp)),
+            "mount_setattr() failed at \"/some/path\""
+        );
 
         // A None failing_path renders as "(null)".
-        assert_eq!(s(ErrorReopenDest, None), "open(\"(null)\", O_PATH)");
+        assert_eq!(s(ErrorOpenFd, None), "open(\"(null)\", O_PATH)");
 
         // want_errno_p is set true for variants whose errno is meaningful...
         let mut want = false;
@@ -1089,6 +1277,111 @@ mod tests {
         let mut want = true;
         let _ = bind_mount_result_to_string(ErrorFindDestMount, Some(&fp), Some(&mut want));
         assert!(!want);
+    }
+
+    /// `mount_setattr` maps bind options onto the expected kernel attribute
+    /// bits and AT_* flags, falls back to the mountinfo remount path only on
+    /// `ENOSYS`, and preserves `supported` on other errors like `EPERM`.
+    //
+    // [spec:sandbox:req:mount.setattr-recursive/test]
+    #[test]
+    fn mount_setattr_dispatch_and_flags() -> Result<(), String> {
+        struct DispatchOutcome {
+            res: Option<BindMountResult>,
+            errno: Option<i32>,
+            path: Option<PathBuf>,
+            fallback_ran: bool,
+            still_supported: bool,
+        }
+
+        struct Observed {
+            ro_rec: (MountAttr, libc::c_uint),
+            dev: (MountAttr, libc::c_uint),
+            eperm: DispatchOutcome,
+            enosys: DispatchOutcome,
+        }
+
+        fn run_case(supported: &AtomicBool, err_code: i32) -> DispatchOutcome {
+            let mut path = None;
+            let mut fallback_ran = false;
+            let res = apply_mount_setattr_or_fallback(
+                supported,
+                Path::new("/newroot/x"),
+                Some(&mut path),
+                || {
+                    Err(BindMountError {
+                        res: ErrorMountSetattr,
+                        err: io::Error::from_raw_os_error(err_code),
+                    })
+                },
+                |_| {
+                    fallback_ran = true;
+                    Ok(())
+                },
+            );
+            let (res, errno) = match res {
+                Ok(()) => (None, None),
+                Err(e) => (Some(e.res), e.err.raw_os_error()),
+            };
+            DispatchOutcome {
+                res,
+                errno,
+                path,
+                fallback_ran,
+                still_supported: supported.load(Ordering::Relaxed),
+            }
+        }
+
+        fn produce() -> Observed {
+            let supported = AtomicBool::new(true);
+            Observed {
+                ro_rec: mount_attr_for_options(BindOptions::READONLY | BindOptions::RECURSIVE),
+                dev: mount_attr_for_options(BindOptions::DEVICES),
+                eperm: run_case(&supported, libc::EPERM),
+                enosys: run_case(&supported, libc::ENOSYS),
+            }
+        }
+
+        fn verify(
+            Observed {
+                ro_rec: (ro_rec_attr, ro_rec_flags),
+                dev: (dev_attr, dev_flags),
+                eperm,
+                enosys,
+            }: Observed,
+        ) -> Result<(), String> {
+            if ro_rec_attr.attr_set != (MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_RDONLY)
+                || ro_rec_attr.attr_clr != 0
+                || ro_rec_flags & AT_RECURSIVE == 0
+            {
+                return Err(format!(
+                    "unexpected ro+rec attrs: {ro_rec_attr:?} {ro_rec_flags:#x}"
+                ));
+            }
+            if dev_attr.attr_set != MOUNT_ATTR_NOSUID || dev_flags & AT_RECURSIVE != 0 {
+                return Err(format!("unexpected dev attrs: {dev_attr:?} {dev_flags:#x}"));
+            }
+            if eperm.res != Some(ErrorMountSetattr)
+                || eperm.errno != Some(libc::EPERM)
+                || eperm.path.as_deref() != Some(Path::new("/newroot/x"))
+                || eperm.fallback_ran
+                || !eperm.still_supported
+            {
+                return Err(format!(
+                    "non-ENOSYS error mis-dispatched: {:?} {:?} {:?} fallback={} supported={}",
+                    eperm.res, eperm.errno, eperm.path, eperm.fallback_ran, eperm.still_supported
+                ));
+            }
+            if enosys.res.is_some() || !enosys.fallback_ran || enosys.still_supported {
+                return Err(format!(
+                    "ENOSYS fallback mis-dispatched: {:?} fallback={} supported={}",
+                    enosys.res, enosys.fallback_ran, enosys.still_supported
+                ));
+            }
+            Ok(())
+        }
+
+        verify(produce())
     }
 }
 

@@ -53,3 +53,19 @@ why a configuration document may not name one at all.
 > what to close by consulting the filesystem the sandbox was just told to build
 > is a control the sandbox's own configuration can disable. `close_range(2)`
 > asks the kernel and cannot be misdirected.
+
+## Multiple sync descriptors
+
+> [spec:sandbox:req:fd.multiple-sync-fd]
+> `--sync-fd` MUST be repeatable. Every descriptor given MUST be kept open for
+> the lifetime of the sandbox (in pid 1 when a reaper runs, or inherited by the
+> sandboxed command under `--as-pid-1`), MUST be exempted from `--close-fds`,
+> and MUST be closed in the sandboxed child when pid 1 holds it.
+>
+> The `Config` API MUST allow supplying multiple sync descriptors and emit each
+> one as `--sync-fd FD`.
+>
+> Multiple external supervisors (for example a D-Bus proxy and a Wayland
+> security context) each need their own pipe end to observe when the sandbox
+> exits; overwriting an earlier `--sync-fd` leaves earlier watchers unable to
+> detect exit reliably.

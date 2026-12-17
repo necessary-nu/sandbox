@@ -245,3 +245,95 @@ fn every_program_run_in_the_sandbox_is_recorded() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Multiple `--sync-fd` arguments are all kept open for the sandbox's lifetime
+/// without warning, closed in the child when pid 1 holds them, and exempted
+/// from `--close-fds` under `--as-pid-1`.
+#[test]
+fn multiple_sync_fds_are_all_honoured() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let (r1, w1) = rustix::pipe::pipe().expect("pipe 1");
+    let (r2, w2) = rustix::pipe::pipe().expect("pipe 2");
+    let w1_raw = w1.as_raw_fd();
+    let w2_raw = w2.as_raw_fd();
+
+    let child = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/:/:ro",
+            "--proc",
+            "/proc",
+            "--unshare",
+            "user,pid",
+            "--sync-fd",
+            &w1_raw.to_string(),
+            "--sync-fd",
+            &w2_raw.to_string(),
+            "/bin/sh",
+            "-c",
+            &format!(
+                "test ! -e /proc/self/fd/{w1_raw} && test ! -e /proc/self/fd/{w2_raw} && echo CHILD-CLEAN && sleep 0.1"
+            ),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sandbox");
+    drop(w1);
+    drop(w2);
+
+    let out = child.wait_with_output().expect("wait sandbox");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(
+        stderr(&out).is_empty(),
+        "unexpected warning on repeated --sync-fd: {}",
+        stderr(&out)
+    );
+    assert_eq!(stdout(&out).trim(), "CHILD-CLEAN");
+
+    let mut buf = Vec::new();
+    let mut f1 = std::fs::File::from(r1);
+    let mut f2 = std::fs::File::from(r2);
+    assert_eq!(f1.read_to_end(&mut buf).expect("read r1"), 0);
+    assert_eq!(f2.read_to_end(&mut buf).expect("read r2"), 0);
+
+    // Under --as-pid-1, no reaper runs so the command itself must hold every
+    // sync fd and --close-fds must keep them while still closing unrelated fds.
+    let (r1, w1) = rustix::pipe::pipe().expect("pipe 1");
+    let (r2, w2) = rustix::pipe::pipe().expect("pipe 2");
+    let (_r3, w3) = rustix::pipe::pipe().expect("pipe 3");
+    let w1_raw = w1.as_raw_fd();
+    let w2_raw = w2.as_raw_fd();
+    let w3_raw = w3.as_raw_fd();
+
+    let out = Command::new(sandbox_bin())
+        .args([
+            "--bind",
+            "/:/:ro",
+            "--proc",
+            "/proc",
+            "--unshare",
+            "user,pid",
+            "--as-pid-1",
+            "--close-fds",
+            "--sync-fd",
+            &w1_raw.to_string(),
+            "--sync-fd",
+            &w2_raw.to_string(),
+            "/bin/sh",
+            "-c",
+            &format!(
+                "test -e /proc/self/fd/{w1_raw} && test -e /proc/self/fd/{w2_raw} && test ! -e /proc/self/fd/{w3_raw} && echo KEPT-BOTH"
+            ),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn sandbox");
+    drop((r1, w1, r2, w2, w3));
+
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "KEPT-BOTH");
+}

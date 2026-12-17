@@ -8,7 +8,7 @@ platforms (
                 fix "cargo fmt"
             }
             lint {
-                cmd "cargo clippy --all-targets --quiet"
+                cmd "if [ \"$(uname -s)\" = Darwin ]; then cargo clippy --target aarch64-unknown-linux-gnu --all-targets --quiet; else cargo clippy --all-targets --quiet; fi"
             }
         }
     }

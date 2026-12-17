@@ -429,7 +429,7 @@ unsafe fn do_init(st: &mut State, event_fd: RawFd, initial_pid: libc::pid_t) -> 
         let fd = retry_on_intr(|| {
             open(
                 &st.lock_files[k].path,
-                OFlags::RDONLY | OFlags::CLOEXEC,
+                OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC,
                 Mode::empty(),
             )
         })
@@ -533,8 +533,15 @@ fn namespace_ids_read(st: &mut State, pid: libc::pid_t) {
     let dir = PathBuf::from(format!("{pid}/ns"));
     // Relative to the process's own /proc handle. The descriptor comes back
     // owned and is closed by dropping it at the end of this function.
-    let ns_fd = retry_on_intr(|| openat(st.proc_fd(), &dir, OFlags::PATH, Mode::empty()))
-        .unwrap_or_else(|e| die_with_error(&format!("open /proc/{}/ns failed", dir.display()), e));
+    let ns_fd = retry_on_intr(|| {
+        openat(
+            st.proc_fd(),
+            &dir,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })
+    .unwrap_or_else(|e| die_with_error(&format!("open /proc/{}/ns failed", dir.display()), e));
 
     for idx in 0..st.ns_infos.len() {
         // if we don't unshare this ns, ignore it
@@ -761,7 +768,7 @@ fn open_proc_fd(st: &mut State) -> SetupResult<()> {
     // Keep an fd to /proc open for the pivot_root dance, etc. `State` owns the
     // descriptor from here on; it is closed before the exec (or handed to the
     // mass close in the monitor / pid 1 processes, see release_owned_fds()).
-    let proc_fd = retry_on_intr(|| open(c"/proc", OFlags::PATH, Mode::empty()))
+    let proc_fd = retry_on_intr(|| open(c"/proc", OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
         .map_err(|e| Error::with_source("Can't open /proc", e))?;
     st.proc_fd = Some(proc_fd);
     Ok(())
@@ -1248,11 +1255,39 @@ fn setup_base_tmpfs(st: &mut State, base_path: &Path) -> (Mode, Option<PathBuf>)
         die_with_error("chdir / (base path)", e);
     }
 
+    // Bind-mount proc onto /proc so /proc/self/fd/N paths work for fd-based
+    // mount(2) calls while the setup root tmpfs is active.
+    if let Err(e) = mkdir(Path::new("proc"), Mode::from_bits_retain(0o755)) {
+        die_with_error("Creating proc failed", e);
+    }
+    if let Err(e) = mount(
+        Path::new("oldroot/proc"),
+        Path::new("proc"),
+        c"",
+        MountFlags::SILENT | MountFlags::BIND | MountFlags::REC,
+        None::<&CStr>,
+    ) {
+        die_with_mount_error("mounting proc", e);
+    }
+
     (old_umask, old_cwd)
 }
 
 /// The second `pivot_root`: detach the old root and make /newroot the real root.
 fn pivot_into_newroot() {
+    // Detach the setup /proc bind before detaching oldroot; make it rprivate
+    // first so unmount events cannot propagate back to the host.
+    if let Err(e) = mount_change(
+        Path::new("proc"),
+        MountPropagationFlags::SILENT | MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+    ) {
+        die_with_mount_error("Failed to make setup proc rprivate", e);
+    }
+
+    if let Err(e) = unmount(Path::new("proc"), UnmountFlags::DETACH) {
+        die_with_error("unmount setup proc", e);
+    }
+
     // The old root better be rprivate or we send unmount events to the parent.
     // This is a propagation change (MS_PRIVATE), for which the kernel ignores
     // the source argument, so rustix's mount_change() (which passes NULL source)
@@ -1271,9 +1306,14 @@ fn pivot_into_newroot() {
     // Second pivot: make /newroot the real root and get rid of /oldroot.
     {
         // Owned, and so closed by dropping it at the end of this block.
-        let oldrootfd =
-            retry_on_intr(|| open(c"/", OFlags::DIRECTORY | OFlags::RDONLY, Mode::empty()))
-                .unwrap_or_else(|e| die_with_error("can't open /", e));
+        let oldrootfd = retry_on_intr(|| {
+            open(
+                c"/",
+                OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .unwrap_or_else(|e| die_with_error("can't open /", e));
         if let Err(e) = rustix::process::chdir(Path::new("/newroot")) {
             die_with_error("chdir /newroot", e);
         }
@@ -1323,7 +1363,7 @@ fn setup_nested_userns(st: &State, ns_uid: libc::uid_t, ns_gid: libc::gid_t) {
                 openat(
                     st.proc_fd(),
                     c"sys/user/max_user_namespaces",
-                    OFlags::WRONLY,
+                    OFlags::WRONLY | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
             })
@@ -1407,15 +1447,21 @@ fn wait_block_fd_and_load_seccomp(st: &mut State) {
     }
 }
 
-/// Restore the umask, chdir into the sandbox's working directory (and export
-/// it as $PWD), then optionally start a new session and set the exec label.
+/// Restore the umask (or apply `--umask`), chdir into the sandbox's working
+/// directory (and export it as $PWD), then optionally start a new session and
+/// set the exec label.
+//
+// [spec:sandbox:req:lifecycle.umask]
 fn restore_umask_and_enter_cwd(
     st: &State,
     old_umask: Mode,
     old_cwd: Option<PathBuf>,
     cmd: &[OsString],
 ) {
-    umask(old_umask);
+    let target_umask = st
+        .opt_umask
+        .map_or(old_umask, |mask| Mode::from_bits_retain(mask as _));
+    umask(target_umask);
 
     let mut new_cwd: PathBuf = PathBuf::from("/");
     if let Some(chdir_path) = &st.opt_chdir_path {
@@ -1456,11 +1502,13 @@ fn restore_umask_and_enter_cwd(
 /// Fork off the process that stays behind as pid 1 of the sandbox, to reap
 /// zombies and to own `sync_fd` / `lock_files`. Returns the sandbox's exit status
 /// in that process, and `None` in the one that goes on to exec the command.
+// [spec:sandbox:req:fd.multiple-sync-fd]
 fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
-    if !st.opt_as_pid_1 && (st.opt_unshare_pid || !st.lock_files.is_empty() || st.opt_sync_fd != -1)
+    if !st.opt_as_pid_1
+        && (st.opt_unshare_pid || !st.lock_files.is_empty() || !st.opt_sync_fds.is_empty())
     {
         // We have to have a pid 1 in the pid namespace to reap zombies, or
-        // to own sync_fd / lock_files.
+        // to own sync_fds / lock_files.
         // As at the clone: recorded before the fork, assigned only in the
         // child, so that the process staying behind as pid 1 keeps expecting
         // the parent it actually has.
@@ -1476,19 +1524,14 @@ fn maybe_fork_pid1(st: &mut State, event_fd: RawFd) -> Option<i32> {
         if pid1 != 0 {
             drop_all_caps(st, false);
 
-            // Close fds in pid 1, except stdio and optionally event_fd and
-            // st.opt_sync_fd.
-            let mut dont_close: [RawFd; 3] = [-1, -1, -1];
-            let mut j = 0;
+            // Close fds in pid 1, except stdio, event_fd, and all --sync-fd
+            // descriptors.
+            let mut dont_close: Vec<RawFd> = Vec::with_capacity(st.opt_sync_fds.len() + 2);
             if event_fd != -1 {
-                dont_close[j] = event_fd;
-                j += 1;
+                dont_close.push(event_fd);
             }
-            if st.opt_sync_fd != -1 {
-                dont_close[j] = st.opt_sync_fd;
-                j += 1;
-            }
-            dont_close[j] = -1;
+            dont_close.extend_from_slice(&st.opt_sync_fds);
+            dont_close.push(-1);
             // As in monitor_child(): the walk closes descriptors by number,
             // so release the ones `State` still owns before it runs.
             let proc_fd = st.release_owned_fds();
@@ -1808,7 +1851,6 @@ fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
     // Everything above the standard streams that has to survive, in order and
     // without duplicates, so that what gets closed is the gaps between them.
     let mut keep: Vec<u32> = [
-        st.opt_sync_fd,
         st.opt_block_fd,
         st.opt_userns_block_fd,
         st.opt_status_fd,
@@ -1816,6 +1858,7 @@ fn close_inherited_fds(st: &State, setup_finished_pipe: [RawFd; 2]) {
         setup_finished_pipe[1],
     ]
     .into_iter()
+    .chain(st.opt_sync_fds.iter().copied())
     .filter(|fd| *fd > 2)
     .filter_map(|fd| u32::try_from(fd).ok())
     .collect();
@@ -1860,13 +1903,14 @@ fn exec_sandbox_command(st: &mut State, cmd: &[OsString], setup_finished_pipe: &
     // Dropping our /proc handle closes it.
     st.proc_fd = None;
 
-    // If we are using --as-pid-1 leak the sync fd into the sandbox. Otherwise
-    // close it here: --sync-fd is a descriptor the caller passed by number, so
-    // it is not ours to own, only to close at exactly this point.
-    // SAFETY: the descriptor is not used again in this process.
-    unsafe {
-        if !st.opt_as_pid_1 && st.opt_sync_fd != -1 {
-            libc::close(st.opt_sync_fd);
+    // If we are using --as-pid-1 leak the sync fds into the sandbox. Otherwise
+    // close them here: pid 1 holds its copies open for the sandbox's lifetime.
+    // SAFETY: these descriptors are not used again in this process.
+    if !st.opt_as_pid_1 {
+        for &fd in &st.opt_sync_fds {
+            unsafe {
+                libc::close(fd);
+            }
         }
     }
 

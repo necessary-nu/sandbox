@@ -60,6 +60,7 @@ pub(super) struct State {
 
     pub(super) opt_argv0: Option<OsString>,
     pub(super) opt_chdir_path: Option<PathBuf>,
+    pub(super) opt_umask: Option<u32>,
     pub(super) opt_assert_userns_disabled: bool,
     pub(super) opt_disable_userns: bool,
     pub(super) opt_unshare_user: bool,
@@ -84,7 +85,7 @@ pub(super) struct State {
     //
     // [spec:sandbox:req:fd.inheritance]
     pub(super) opt_close_fds: bool,
-    pub(super) opt_sync_fd: RawFd,
+    pub(super) opt_sync_fds: Vec<RawFd>,
     pub(super) opt_block_fd: RawFd,
     pub(super) opt_userns_block_fd: RawFd,
     pub(super) opt_status_fd: RawFd,
@@ -163,6 +164,7 @@ impl State {
 
             opt_argv0: None,
             opt_chdir_path: None,
+            opt_umask: None,
             opt_assert_userns_disabled: false,
             opt_disable_userns: false,
             opt_unshare_user: false,
@@ -183,7 +185,7 @@ impl State {
             opt_sandbox_uid: libc::uid_t::MAX, // (uid_t) -1
             opt_sandbox_gid: libc::gid_t::MAX, // (gid_t) -1
             opt_close_fds: false,
-            opt_sync_fd: -1,
+            opt_sync_fds: Vec::new(),
             opt_block_fd: -1,
             opt_userns_block_fd: -1,
             opt_status_fd: -1,

@@ -46,6 +46,11 @@ hostname = "sandbox"
 # Working directory for the command.
 chdir = "/"
 
+# Initial file creation mask for the command (octal 0o000 through 0o777).
+# By default the command inherits the caller's umask; setup operations always
+# run with umask 0 regardless of this setting.
+# umask = 0o022
+
 # argv[0] as the command will see it, when that should differ from its path.
 argv0 = "sh"
 

@@ -3,21 +3,23 @@
 // builds the sandbox filesystem.
 
 use crate::{bind_mount, utils};
-use bind_mount::{BindOptions, bind_mount, die_with_bind_result};
+use bind_mount::{BindOptions, bind_mount_fd, die_with_bind_result};
 use utils::{
-    copy_file_data, create_file, cstr_to_path, die, die_with_error, die_with_mount_error,
-    ensure_dir, ensure_file, get_newroot_path, path_append, path_bytes, path_child,
-    readlink_malloc,
+    copy_file_data, cstr_to_path, die, die_with_error, die_with_mount_error, path_append,
+    path_bytes, path_child, path_from_vec, readlink_malloc,
 };
 
 use std::ffi::{CStr, CString, OsStr, c_char};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{
-    Access, Mode, OFlags, access, chmod, fchmod, fstat, lstat, mkdir, open, symlink, unlink,
+    Access, AtFlags, Mode, OFlags, accessat, chmod, fchmod, fstat, mkdirat, open, openat,
+    readlinkat, symlinkat, unlink,
 };
+use rustix::io::{Errno, retry_on_intr};
 use rustix::mount::{MountFlags, mount};
 
 use super::MAX_TMPFS_BYTES;
@@ -28,28 +30,71 @@ use super::state::SetupOpType::{
 };
 use super::state::{SetupOpFlags, SetupOpType, State};
 
-/// `src` and `dest` are what the kernel is given, `shown` the pair of names to
-/// put in a message if it refuses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NodeType {
+    None,
+    Dir,
+    File,
+    Existing,
+}
+
+fn op_type_is_mount(kind: SetupOpType) -> bool {
+    matches!(
+        kind,
+        BindMount
+            | RoBindMount
+            | DevBindMount
+            | OverlayMount
+            | TmpOverlayMount
+            | RoOverlayMount
+            | OverlaySrc
+            | MountProc
+            | MountDev
+            | MountTmpfs
+            | MountMqueue
+            | RemountRoNoRecursive
+            | MakeBindFile
+            | MakeRoBindFile
+    )
+}
+
+fn dest_node_type(kind: SetupOpType, source_mode: u32) -> NodeType {
+    match kind {
+        MakeSymlink | SetHostname => NodeType::None,
+        RemountRoNoRecursive | Chmod => NodeType::Existing,
+        MakeFile | MakeBindFile | MakeRoBindFile => NodeType::File,
+        BindMount | RoBindMount | DevBindMount => {
+            if source_mode == libc::S_IFDIR {
+                NodeType::Dir
+            } else {
+                NodeType::File
+            }
+        }
+        OverlayMount | RoOverlayMount | TmpOverlayMount | OverlaySrc | MountProc | MountDev
+        | MountTmpfs | MountMqueue | MakeDir => NodeType::Dir,
+    }
+}
+
+/// Bind `src_fd` onto `dest_fd`, reporting `shown` in diagnostics if the kernel
+/// refuses.
 ///
-/// They are not the same thing any more. A source is named by the descriptor it
-/// was pinned to and a destination by the one it resolved to inside the
-/// sandbox, so both arrive here as `/proc/self/fd/N` paths, which name the right
-/// files and tell a reader nothing.
-fn setup_op_bind_mount(
+/// Both endpoints are pinned descriptors passed through `/proc/self/fd/N`, so
+/// neither path is walked again and `shown` supplies the caller-facing names.
+fn setup_op_bind_mount_fd(
     st: &State,
     options: BindOptions,
-    src: &Path,
-    dest: &Path,
+    src_fd: Option<BorrowedFd<'_>>,
+    dest_fd: BorrowedFd<'_>,
     shown: (&Path, &Path),
 ) {
     let mut failing_path: Option<PathBuf> = None;
 
     // We always bind directories recursively, otherwise this would let us
     // access files that are otherwise covered on the host.
-    let bind_result = bind_mount(
+    let bind_result = bind_mount_fd(
         st.proc_fd(),
-        Some(src),
-        dest,
+        src_fd,
+        dest_fd,
         BindOptions::RECURSIVE | options,
         Some(&mut failing_path),
     );
@@ -80,7 +125,13 @@ fn octal_hash(v: u32) -> String {
     }
 }
 
-fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, op_dest: &Path, dest: &Path) {
+fn setup_op_tmpfs_mount(
+    st: &State,
+    perms: u32,
+    size: usize,
+    op_dest: &Path,
+    dest_fd: BorrowedFd<'_>,
+) {
     // This check should be unnecessary but better be safe than sorry.
     if size > MAX_TMPFS_BYTES {
         die(&format!(
@@ -96,10 +147,11 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, op_dest: &Path, des
         format!("mode={}", octal_hash(perms))
     };
 
+    let dest = path_through_fd(dest_fd.as_raw_fd());
     let opt_label = utils::label_mount(Some(OsStr::new(&mode)), opt_file_label_opt(st));
     if let Err(e) = mount(
         c"tmpfs",
-        dest,
+        &dest,
         c"tmpfs",
         MountFlags::NOSUID | MountFlags::NODEV,
         opt_label.as_deref(),
@@ -108,7 +160,7 @@ fn setup_op_tmpfs_mount(st: &State, perms: u32, size: usize, op_dest: &Path, des
     }
 }
 
-// Helper: opt_file_label as Option<&CStr>.
+// Helper: opt_file_label as Option<&OsStr>.
 fn opt_file_label_opt(st: &State) -> Option<&OsStr> {
     st.opt_file_label.as_deref()
 }
@@ -134,30 +186,109 @@ fn sb_append_escape_for_mount_options(sb: &mut Vec<u8>, s: &[u8]) {
     }
 }
 
+/// Ensure a destination node of `node_type` exists under `parent_fd` at `name`
+/// and return an `O_NOFOLLOW | O_CLOEXEC` descriptor to it.
+///
+/// The returned descriptor is `O_PATH` unless `return_writable` is set (for
+/// `--file`), in which case it is a writable `O_NOCTTY` descriptor opened with
+/// `O_CREAT | O_TRUNC | O_NOFOLLOW`.
+//
+// [spec:sandbox:req:mount.destination-pinned]
+fn ensure_node_at(
+    parent_fd: BorrowedFd<'_>,
+    name: &OsStr,
+    node_type: NodeType,
+    perms: libc::mode_t,
+    return_writable: bool,
+) -> io::Result<OwnedFd> {
+    assert_ne!(node_type, NodeType::None);
+
+    let open_path_nofollow = || {
+        retry_on_intr(|| {
+            openat(
+                parent_fd,
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+    };
+
+    match node_type {
+        NodeType::None => unreachable!("caller checks node_type != None"),
+        NodeType::Existing => open_path_nofollow().map_err(Into::into),
+        NodeType::Dir => match open_path_nofollow() {
+            Ok(fd) => Ok(fd),
+            Err(Errno::NOENT) => {
+                match retry_on_intr(|| mkdirat(parent_fd, name, Mode::from_bits_truncate(perms))) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                open_path_nofollow().map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
+        },
+        NodeType::File if return_writable => retry_on_intr(|| {
+            openat(
+                parent_fd,
+                name,
+                OFlags::WRONLY
+                    | OFlags::CREATE
+                    | OFlags::TRUNC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NOCTTY
+                    | OFlags::CLOEXEC,
+                Mode::from_bits_truncate(perms),
+            )
+        })
+        .map_err(Into::into),
+        NodeType::File => match open_path_nofollow() {
+            Ok(fd) => Ok(fd),
+            Err(Errno::NOENT) => {
+                match retry_on_intr(|| {
+                    openat(
+                        parent_fd,
+                        name,
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::NOCTTY
+                            | OFlags::CLOEXEC,
+                        Mode::from_bits_truncate(perms),
+                    )
+                }) {
+                    Ok(_) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                open_path_nofollow().map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
+        },
+    }
+}
+
+/// Reopen `op_dest` under `/newroot` after mounting over it, so subsequent
+/// operations see the newly mounted root rather than the covered mountpoint.
+fn reopen_newroot_fd(op_dest: &Path) -> OwnedFd {
+    let newroot = newroot_fd();
+    let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
+    utils::resolve_in_root(newroot.as_fd(), rel, OFlags::PATH | OFlags::NOFOLLOW)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't reopen {}", op_dest.display()), e))
+}
+
 // --- Per-op handlers -------------------------------------------------------
 // One function per SetupOpType arm of the `setup_newroot` dispatch. Each takes
-// the loop-computed paths (`dest`/`source` under /newroot and /oldroot, and the
-// op's own `op_dest`/`op_source` for messages) plus whatever fields of the op it
-// reads.
+// the pinned descriptors opened for the op plus `op_dest`/`op_source` for
+// diagnostics.
 
 fn setup_op_bind(
     st: &mut State,
     i: usize,
-    source_mode: u32,
     op_source: &Path,
     op_dest: &Path,
-    source: &Path,
-    dest: &Path,
+    dest_fd: BorrowedFd<'_>,
 ) {
-    if source_mode == libc::S_IFDIR {
-        ensure_dir(dest, 0o755)
-            .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
-    } else {
-        ensure_file(dest, 0o444).unwrap_or_else(|e| {
-            die_with_error(&format!("Can't create file at {}", op_dest.display()), e)
-        });
-    }
-
     let mut bind_flags = BindOptions::empty();
 
     if st.opt_not_a_security_boundary {
@@ -172,15 +303,27 @@ fn setup_op_bind(
         bind_flags |= BindOptions::DEVICES;
     }
 
-    setup_op_bind_mount(st, bind_flags, source, dest, (op_source, op_dest));
+    let source_fd = st.ops[i]
+        .source_fd
+        .as_ref()
+        .expect("caller skipped unpinned --bind-try")
+        .as_fd();
+    setup_op_bind_mount_fd(
+        st,
+        bind_flags,
+        Some(source_fd),
+        dest_fd,
+        (op_source, op_dest),
+    );
 
-    // Taken out of the op here, so that it is closed by dropping it at the end
-    // of this block -- where the C code closed it -- and cleared either way.
+    // Taken out of the op here so it is closed by dropping it at the end of
+    // this block. Reopen the mount target so fstat inspects the mounted inode
+    // rather than the covered mountpoint.
     if let Some(op_fd) = st.ops[i].fd.take() {
-        // Detect a TOCTOU race for a descriptor-sourced bind via fstat/lstat compare.
+        let mounted_fd = reopen_newroot_fd(op_dest);
         let fd_st = fstat(op_fd.as_fd())
             .unwrap_or_else(|e| die_with_error(&format!("Can't stat fd {}", op_fd.as_raw_fd()), e));
-        let mount_st = lstat(dest).unwrap_or_else(|e| {
+        let mount_st = fstat(mounted_fd.as_fd()).unwrap_or_else(|e| {
             die_with_error(&format!("Can't stat mount at {}", op_dest.display()), e)
         });
 
@@ -197,13 +340,10 @@ fn setup_op_overlay(
     tmp_overlay_idx: &mut i32,
     op_source: Option<&Path>,
     op_dest: &Path,
-    dest: &Path,
+    dest_fd: BorrowedFd<'_>,
 ) {
     let mut sb: Vec<u8> = Vec::new();
     let mut multi_src = false;
-
-    ensure_dir(dest, 0o755)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
 
     // Each layer is named by the descriptor it was pinned to, for the reason
     // every other source is: the kernel resolves these option paths itself,
@@ -247,10 +387,11 @@ fn setup_op_overlay(
 
     sb_append(&mut sb, b",userxattr");
 
+    let dest = path_through_fd(dest_fd.as_raw_fd());
     let data = CString::new(sb.clone()).unwrap();
     if let Err(e) = mount(
         c"overlay",
-        dest,
+        &dest,
         c"overlay",
         // MS_MGC_VAL is the historical mount(2) magic word (0xC0ED0000). The
         // width of `MountFlags` follows the target, so the conversion infers
@@ -265,7 +406,7 @@ fn setup_op_overlay(
     ) {
         // The standard ELOOP message is not helpful here.
         let opts = String::from_utf8_lossy(&sb);
-        if e == rustix::io::Errno::LOOP {
+        if e == Errno::LOOP {
             die(&format!(
                 "Can't make overlay mount on {} with options {}: \
                  Overlay directories may not overlap",
@@ -284,13 +425,13 @@ fn setup_op_overlay(
     }
 }
 
-fn setup_op_remount_ro(st: &State, op_dest: &Path, dest: &Path) {
+fn setup_op_remount_ro(st: &State, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
     let mut failing_path: Option<PathBuf> = None;
 
-    let bind_result = bind_mount(
+    let bind_result = bind_mount_fd(
         st.proc_fd(),
         None,
-        dest,
+        dest_fd,
         BindOptions::READONLY,
         Some(&mut failing_path),
     );
@@ -306,15 +447,13 @@ fn setup_op_remount_ro(st: &State, op_dest: &Path, dest: &Path) {
     assert!(failing_path.is_none()); // otherwise we would have died
 }
 
-fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
-    ensure_dir(dest, 0o755)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
-
+fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
+    let dest = path_through_fd(dest_fd.as_raw_fd());
     if unshare_pid || st.opt_pidns_fd != -1 {
         // Our own procfs
         if let Err(e) = mount(
             c"proc",
-            dest,
+            &dest,
             c"proc",
             MountFlags::NOSUID | MountFlags::NOEXEC | MountFlags::NODEV,
             None::<&CStr>,
@@ -323,83 +462,143 @@ fn setup_op_proc(st: &State, unshare_pid: bool, op_dest: &Path, dest: &Path) {
         }
     } else {
         // Use system procfs, as we share pid namespace anyway
-        setup_op_bind_mount(
+        let host_proc_fd = retry_on_intr(|| {
+            open(
+                c"/oldroot/proc",
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .unwrap_or_else(|e| die_with_error("Can't open /proc", e));
+        setup_op_bind_mount_fd(
             st,
             BindOptions::empty(),
-            Path::new("oldroot/proc"),
-            dest,
+            Some(host_proc_fd.as_fd()),
+            dest_fd,
             (Path::new("/proc"), op_dest),
         );
     }
 
+    let mounted_fd = reopen_newroot_fd(op_dest);
+
     // Cover weird old subdirs of /proc that could be problematic.
-    let cover_proc_dirs: [&[u8]; 4] = [b"sys", b"sysrq-trigger", b"irq", b"bus"];
+    let cover_proc_dirs: [&CStr; 4] = [c"sys", c"sysrq-trigger", c"irq", c"bus"];
     for name in cover_proc_dirs {
-        let subdir = path_child(dest, name);
-        let shown = path_child(op_dest, name);
-        if let Err(e) = access(&subdir, Access::WRITE_OK) {
+        let shown = path_child(op_dest, name.to_bytes());
+        if let Err(e) = accessat(mounted_fd.as_fd(), name, Access::WRITE_OK, AtFlags::empty()) {
             // The file is already read-only or doesn't exist.
-            if matches!(
-                e,
-                rustix::io::Errno::ACCESS | rustix::io::Errno::NOENT | rustix::io::Errno::ROFS
-            ) {
+            if matches!(e, Errno::ACCESS | Errno::NOENT | Errno::ROFS) {
                 continue;
             }
 
             die_with_error(&format!("Can't access {}", shown.display()), e);
         }
 
-        setup_op_bind_mount(
+        let subdir_fd = retry_on_intr(|| {
+            openat(
+                mounted_fd.as_fd(),
+                name,
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+        })
+        .unwrap_or_else(|e| die_with_error(&format!("Can't open {}", shown.display()), e));
+
+        setup_op_bind_mount_fd(
             st,
             BindOptions::READONLY,
-            &subdir,
-            &subdir,
+            Some(subdir_fd.as_fd()),
+            subdir_fd.as_fd(),
             (&shown, &shown),
         );
     }
 }
 
-fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
-    ensure_dir(dest, 0o755)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
+fn setup_dev_pts(op_dest: &Path, mounted_fd: BorrowedFd<'_>) {
+    if let Err(e) = mkdirat(mounted_fd, c"shm", Mode::from_bits_retain(0o755)) {
+        die_with_error(&format!("Can't create {}/shm", op_dest.display()), e);
+    }
 
-    setup_op_tmpfs_mount(st, 0o755, 0, op_dest, dest);
+    if let Err(e) = mkdirat(mounted_fd, c"pts", Mode::from_bits_retain(0o755)) {
+        die_with_error(&format!("Can't create {}/devpts", op_dest.display()), e);
+    }
 
-    let devnodes: [&[u8]; 6] = [b"null", b"zero", b"full", b"random", b"urandom", b"tty"];
+    let pts_fd = retry_on_intr(|| {
+        openat(
+            mounted_fd,
+            c"pts",
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+    })
+    .unwrap_or_else(|e| die_with_error(&format!("Can't open {}/pts", op_dest.display()), e));
+    let pts_path = path_through_fd(pts_fd.as_raw_fd());
+
+    if let Err(e) = mount(
+        c"devpts",
+        &pts_path,
+        c"devpts",
+        MountFlags::NOSUID | MountFlags::NOEXEC,
+        Some(c"newinstance,ptmxmode=0666,mode=620"),
+    ) {
+        die_with_mount_error(
+            &format!("Can't mount devpts on {}/pts", op_dest.display()),
+            e,
+        );
+    }
+
+    if let Err(e) = symlinkat(Path::new("pts/ptmx"), mounted_fd, c"ptmx") {
+        die_with_error(
+            &format!("Can't make symlink at {}/ptmx", op_dest.display()),
+            e,
+        );
+    }
+}
+
+fn setup_op_dev(st: &State, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
+    setup_op_tmpfs_mount(st, 0o755, 0, op_dest, dest_fd);
+
+    let mounted_fd = reopen_newroot_fd(op_dest);
+
+    let devnodes: [&CStr; 6] = [c"null", c"zero", c"full", c"random", c"urandom", c"tty"];
     for node in devnodes {
-        let node_dest = path_child(dest, node);
-        let node_src = path_child(Path::new("/oldroot/dev"), node);
-        let shown_src = path_child(Path::new("/dev"), node);
-        let shown_dest = path_child(op_dest, node);
-        create_file(&node_dest, 0o444, None).unwrap_or_else(|e| {
-            die_with_error(
-                &format!(
-                    "Can't create file {}/{}",
-                    op_dest.display(),
-                    String::from_utf8_lossy(node)
-                ),
-                e,
-            )
+        let node_bytes = node.to_bytes();
+        let node_src = path_child(Path::new("/oldroot/dev"), node_bytes);
+        let shown_src = path_child(Path::new("/dev"), node_bytes);
+        let shown_dest = path_child(op_dest, node_bytes);
+        let node_fd = ensure_node_at(
+            mounted_fd.as_fd(),
+            OsStr::from_bytes(node_bytes),
+            NodeType::File,
+            0o444,
+            false,
+        )
+        .unwrap_or_else(|e| {
+            die_with_error(&format!("Can't create file {}", shown_dest.display()), e)
         });
-        setup_op_bind_mount(
+        let node_src_fd =
+            retry_on_intr(|| open(&node_src, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
+                .unwrap_or_else(|e| {
+                    die_with_error(&format!("Can't open source {}", shown_src.display()), e)
+                });
+        setup_op_bind_mount_fd(
             st,
             BindOptions::DEVICES,
-            &node_src,
-            &node_dest,
+            Some(node_src_fd.as_fd()),
+            node_fd.as_fd(),
             (&shown_src, &shown_dest),
         );
     }
 
-    let stdionodes: [&[u8]; 3] = [b"stdin", b"stdout", b"stderr"];
+    let stdionodes: [&CStr; 3] = [c"stdin", c"stdout", c"stderr"];
     for (fd_num, node) in stdionodes.iter().enumerate() {
         let target = PathBuf::from(format!("/proc/self/fd/{fd_num}"));
-        let node_dest = path_child(dest, node);
-        if let Err(e) = symlink(&target, &node_dest) {
+        if let Err(e) = symlinkat(&target, mounted_fd.as_fd(), *node) {
             die_with_error(
                 &format!(
                     "Can't create symlink {}/{}",
                     op_dest.display(),
-                    String::from_utf8_lossy(node)
+                    node.to_string_lossy()
                 ),
                 e,
             );
@@ -407,49 +606,17 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
     }
 
     // /dev/fd and /dev/core - legacy, but both nspawn and docker do these
-    {
-        let dev_fd = path_append(dest, b"/fd");
-        if let Err(e) = symlink(Path::new("/proc/self/fd"), &dev_fd) {
-            die_with_error(&format!("Can't create symlink {}", dev_fd.display()), e);
-        }
+    if let Err(e) = symlinkat(Path::new("/proc/self/fd"), mounted_fd.as_fd(), c"fd") {
+        die_with_error(&format!("Can't create symlink {}/fd", op_dest.display()), e);
     }
-    {
-        let dev_core = path_append(dest, b"/core");
-        if let Err(e) = symlink(Path::new("/proc/kcore"), &dev_core) {
-            die_with_error(&format!("Can't create symlink {}", dev_core.display()), e);
-        }
+    if let Err(e) = symlinkat(Path::new("/proc/kcore"), mounted_fd.as_fd(), c"core") {
+        die_with_error(
+            &format!("Can't create symlink {}/core", op_dest.display()),
+            e,
+        );
     }
 
-    {
-        let pts = path_append(dest, b"/pts");
-        let ptmx = path_append(dest, b"/ptmx");
-        let shm = path_append(dest, b"/shm");
-
-        if let Err(e) = mkdir(&shm, Mode::from_bits_retain(0o755)) {
-            die_with_error(&format!("Can't create {}/shm", op_dest.display()), e);
-        }
-
-        if let Err(e) = mkdir(&pts, Mode::from_bits_retain(0o755)) {
-            die_with_error(&format!("Can't create {}/devpts", op_dest.display()), e);
-        }
-
-        if let Err(e) = mount(
-            c"devpts",
-            &pts,
-            c"devpts",
-            MountFlags::NOSUID | MountFlags::NOEXEC,
-            Some(c"newinstance,ptmxmode=0666,mode=620"),
-        ) {
-            die_with_mount_error(&format!("Can't mount devpts on {}", pts.display()), e);
-        }
-
-        if let Err(e) = symlink(Path::new("pts/ptmx"), &ptmx) {
-            die_with_error(
-                &format!("Can't make symlink at {}/ptmx", op_dest.display()),
-                e,
-            );
-        }
-    }
+    setup_dev_pts(op_dest, mounted_fd.as_fd());
 
     // If stdout is a tty, create a /dev/console pointing to it.
     let host_tty_dev = st
@@ -458,38 +625,41 @@ fn setup_op_dev(st: &State, op_dest: &Path, dest: &Path) {
         .filter(|tty| !path_bytes(tty).is_empty());
     if let Some(host_tty_dev) = host_tty_dev {
         let src_tty_dev = path_append(Path::new("/oldroot"), path_bytes(host_tty_dev));
-        let dest_console = path_append(dest, b"/console");
+        let console_fd = ensure_node_at(
+            mounted_fd.as_fd(),
+            OsStr::new("console"),
+            NodeType::File,
+            0o444,
+            false,
+        )
+        .unwrap_or_else(|e| die_with_error(&format!("creating {}/console", op_dest.display()), e));
+        let src_tty_fd =
+            retry_on_intr(|| open(&src_tty_dev, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
+                .unwrap_or_else(|e| {
+                    die_with_error(&format!("Can't open source {}", host_tty_dev.display()), e)
+                });
 
-        create_file(&dest_console, 0o444, None).unwrap_or_else(|e| {
-            die_with_error(&format!("creating {}/console", op_dest.display()), e)
-        });
-
-        setup_op_bind_mount(
+        setup_op_bind_mount_fd(
             st,
             BindOptions::DEVICES,
-            &src_tty_dev,
-            &dest_console,
+            Some(src_tty_fd.as_fd()),
+            console_fd.as_fd(),
             (host_tty_dev, &path_append(op_dest, b"/console")),
         );
     }
 }
 
-fn setup_op_tmpfs(st: &State, perms: u32, size: usize, op_dest: &Path, dest: &Path) {
+fn setup_op_tmpfs(st: &State, perms: u32, size: usize, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
     assert!(perms <= 0o7777);
 
-    ensure_dir(dest, 0o755)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
-
-    setup_op_tmpfs_mount(st, perms, size, op_dest, dest);
+    setup_op_tmpfs_mount(st, perms, size, op_dest, dest_fd);
 }
 
-fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
-    ensure_dir(dest, 0o755)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
-
+fn setup_op_mqueue(op_dest: &Path, dest_fd: BorrowedFd<'_>) {
+    let dest = path_through_fd(dest_fd.as_raw_fd());
     if let Err(e) = mount(
         c"mqueue",
-        dest,
+        &dest,
         c"mqueue",
         MountFlags::empty(),
         None::<&CStr>,
@@ -498,24 +668,17 @@ fn setup_op_mqueue(op_dest: &Path, dest: &Path) {
     }
 }
 
-fn setup_op_make_dir(perms: u32, op_dest: &Path, dest: &Path) {
-    assert!(perms <= 0o7777);
-
-    ensure_dir(dest, perms as libc::mode_t)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't mkdir {}", op_dest.display()), e));
-}
-
-fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
+fn setup_op_chmod(perms: u32, op_dest: &Path) {
     // NO_CREATE_DEST, so there is no prepared destination to use -- but the
     // path still has to be resolved with the sandbox as the root, or chmod
     // follows a final symlink out of it.
     //
     // [spec:sandbox:req:mount.destination-stays-inside]
-    assert!(dest.is_none());
-    let d = existing_dest_in_root(op_dest);
+    let resolved = existing_dest_in_root(op_dest);
+    let dest = path_through_fd(resolved.as_raw_fd());
     assert!(perms <= 0o7777);
 
-    if let Err(e) = chmod(&d, Mode::from_bits_retain(perms)) {
+    if let Err(e) = chmod(&dest, Mode::from_bits_retain(perms)) {
         die_with_error(
             &format!("Can't chmod {} {}", octal_hash(perms), op_dest.display()),
             e,
@@ -523,21 +686,11 @@ fn setup_op_chmod(perms: u32, op_dest: &Path, dest: Option<&Path>) {
     }
 }
 
-fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
+fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
     assert!(st.ops[i].perms <= 0o7777);
 
-    // creat(path, mode) == open(path, O_WRONLY | O_CREAT | O_TRUNC, mode). The
-    // descriptor comes back owned and is closed by dropping it at the end of
-    // this function.
-    let dest_fd = rustix::fs::open(
-        dest,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-        Mode::from_bits_retain(st.ops[i].perms),
-    )
-    .unwrap_or_else(|e| die_with_error(&format!("Can't create file {}", op_dest.display()), e));
-
     let src_fd = st.ops[i].fd.take().expect("--file op without an fd");
-    copy_file_data(src_fd.as_fd(), dest_fd.as_fd()).unwrap_or_else(|e| {
+    copy_file_data(src_fd.as_fd(), dest_fd).unwrap_or_else(|e| {
         die_with_error(
             &format!("Can't write data to file {}", op_dest.display()),
             e,
@@ -545,25 +698,25 @@ fn setup_op_make_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
     });
 }
 
-fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path) {
+fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest_fd: BorrowedFd<'_>) {
     let mut tempfile = *b"/bindfileXXXXXX\0";
 
     assert!(st.ops[i].perms <= 0o7777);
 
-    // SAFETY: mkstemp() rewrites the trailing XXXXXX of the local
+    // SAFETY: mkostemp() rewrites the trailing XXXXXX of the local
     // NUL-terminated template in place.
-    let dest_fd = unsafe { libc::mkstemp(tempfile.as_mut_ptr().cast::<c_char>()) };
-    if dest_fd == -1 {
+    let tmp_fd = unsafe { libc::mkostemp(tempfile.as_mut_ptr().cast::<c_char>(), libc::O_CLOEXEC) };
+    if tmp_fd == -1 {
         die_with_error(
             &format!("Can't create tmpfile for {}", op_dest.display()),
             io::Error::last_os_error(),
         );
     }
-    // SAFETY: mkstemp() just handed us this descriptor, so we own it; it is
+    // SAFETY: mkostemp() just handed us this descriptor, so we own it; it is
     // closed by dropping it below.
-    let dest_fd = unsafe { OwnedFd::from_raw_fd(dest_fd) };
+    let tmp_fd = unsafe { OwnedFd::from_raw_fd(tmp_fd) };
 
-    if let Err(e) = fchmod(dest_fd.as_fd(), Mode::from_bits_retain(st.ops[i].perms)) {
+    if let Err(e) = fchmod(tmp_fd.as_fd(), Mode::from_bits_retain(st.ops[i].perms)) {
         die_with_error(
             &format!(
                 "Can't set mode {} on file to be used for {}",
@@ -575,61 +728,58 @@ fn setup_op_make_bind_file(st: &mut State, i: usize, op_dest: &Path, dest: &Path
     }
 
     let src_fd = st.ops[i].fd.take().expect("--bind-data op without an fd");
-    copy_file_data(src_fd.as_fd(), dest_fd.as_fd()).unwrap_or_else(|e| {
+    copy_file_data(src_fd.as_fd(), tmp_fd.as_fd()).unwrap_or_else(|e| {
         die_with_error(
             &format!("Can't write data to file {}", op_dest.display()),
             e,
         )
     });
-
-    // Both descriptors have served their purpose; close them before the bind,
-    // as the C code did.
     drop(src_fd);
-    drop(dest_fd);
 
-    ensure_file(dest, 0o444).unwrap_or_else(|e| {
-        die_with_error(&format!("Can't create file at {}", op_dest.display()), e)
-    });
-
-    // mkstemp() left the generated name in the template buffer.
+    // mkostemp() left the generated name in the template buffer.
     let tempfile = cstr_to_path(CStr::from_bytes_until_nul(&tempfile).unwrap());
-    setup_op_bind_mount(
+    setup_op_bind_mount_fd(
         st,
         if st.ops[i].kind == MakeRoBindFile {
             BindOptions::READONLY
         } else {
             BindOptions::empty()
         },
-        tempfile,
-        dest,
+        Some(tmp_fd.as_fd()),
+        dest_fd,
         (tempfile, op_dest),
     );
+    drop(tmp_fd);
 
     // Remove the file so the app can't get to it in any other way.
     let _ = unlink(tempfile);
 }
 
-fn setup_op_make_symlink(op_source: &Path, op_dest: &Path, dest: &Path) {
-    if let Err(e) = symlink(op_source, dest) {
-        if e == rustix::io::Errno::EXIST {
-            let existing = match readlink_malloc(dest) {
-                Err(e) => {
-                    if e.raw_os_error() == Some(libc::EINVAL) {
-                        die(&format!(
-                            "Can't make symlink at {}: destination exists and is not a symlink",
-                            op_dest.display()
-                        ));
-                    } else {
-                        die_with_error(
-                            &format!(
-                                "Can't make symlink at {}: destination exists, and cannot read symlink target",
-                                op_dest.display()
-                            ),
-                            e,
-                        );
-                    }
+fn setup_op_make_symlink(
+    parent_fd: BorrowedFd<'_>,
+    last_name: &OsStr,
+    op_source: &Path,
+    op_dest: &Path,
+) {
+    if let Err(e) = symlinkat(op_source, parent_fd, last_name) {
+        if e == Errno::EXIST {
+            let existing = match readlinkat(parent_fd, last_name, Vec::new()) {
+                Err(Errno::INVAL) => {
+                    die(&format!(
+                        "Can't make symlink at {}: destination exists and is not a symlink",
+                        op_dest.display()
+                    ));
                 }
-                Ok(existing) => existing,
+                Err(e) => {
+                    die_with_error(
+                        &format!(
+                            "Can't make symlink at {}: destination exists, and cannot read symlink target",
+                            op_dest.display()
+                        ),
+                        e,
+                    );
+                }
+                Ok(existing) => path_from_vec(existing.into_bytes()),
             };
 
             // A byte comparison: Path's own PartialEq compares
@@ -665,49 +815,35 @@ fn setup_op_overlay_src(kind: SetupOpType) -> ! {
     die(&format!("Unexpected type {}", kind as i32));
 }
 
-// Create the parent directories of the op's destination under /newroot.
+// Compute the mode for newly created parent directories of an op's destination.
 #[allow(
     clippy::verbose_bit_mask,
     reason = "the two tests below mask the group and other permission bits; spelling one of them as trailing_zeros() would hide that symmetry"
 )]
-fn create_dest_parents(st: &State, i: usize, op_dest: &Path) -> PathBuf {
+fn dest_parent_mode(perms: u32) -> libc::mode_t {
     let mut parent_mode: libc::mode_t = 0o755;
 
     // If we're creating a file that is inaccessible by the owning
     // group, try to achieve least-astonishment by creating parents
-    // also inaccessible by that group. `perms` defaults to 0, so an
-    // op that never set one takes both branches -- as it did in C,
-    // where the `perms >= 0` guard was likewise always true.
-    if (st.ops[i].perms & 0o070) == 0 {
+    // also inaccessible by that group.
+    if (perms & 0o070) == 0 {
         parent_mode &= !0o050;
     }
 
     // The same, but for users other than the owner and group.
-    if (st.ops[i].perms & 0o007) == 0 {
+    if (perms & 0o007) == 0 {
         parent_mode &= !0o005;
     }
 
-    dest_path_in_root(st, op_dest, parent_mode)
+    parent_mode
 }
 
-/// The path an op should act on for its destination, with everything above the
-/// last component already resolved as though the sandbox were the root.
-///
-/// Setup runs before the sandbox becomes the root, so `/newroot/<dest>` is
-/// resolved by the kernel against the *setup* root -- where `/oldroot` is the
-/// host. A symlink inside the sandbox pointing outside it therefore redirects
-/// the operation onto the host, and the path can be absolute and free of `..`
-/// while doing so, which is why inspecting the text does not help.
-///
-/// So the parents are created and resolved scoped, and what comes back names
-/// the resolved directory by descriptor with a single component after it. The
-/// kernel has nothing left to traverse: the one name that remains cannot climb
-/// anywhere, and everything before it was resolved with the sandbox as the
-/// root.
+/// Open `/newroot` fresh for each operation so mounts placed onto `/` itself
+/// are visible to subsequent resolutions.
 //
 // [spec:sandbox:req:mount.destination-stays-inside]
 fn newroot_fd() -> OwnedFd {
-    rustix::io::retry_on_intr(|| {
+    retry_on_intr(|| {
         open(
             Path::new("/newroot"),
             OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -717,19 +853,10 @@ fn newroot_fd() -> OwnedFd {
     .unwrap_or_else(|e| die_with_error("Can't open /newroot", io::Error::from(e)))
 }
 
-/// Name what `fd` refers to as a path, through this process's own `/proc`.
-///
-/// During setup that is the host's, mounted under `/oldroot` -- the sandbox may
-/// have been told to put something else at `/proc`, or nothing, and this must
-/// not depend on which.
-///
-/// The path names the descriptor, so it is worth only as much as the
-/// descriptor's remaining lifetime. A source is named by a descriptor the op
-/// holds until `close_ops_fd`; a destination is named by one that is leaked
-/// deliberately at the call site with `into_raw_fd`, because nothing survives
-/// there to hold it and setup ends in `execve`.
+/// Name what `fd` refers to as a path through `/proc/self/fd`, which is
+/// bind-mounted from the host's procfs for the duration of setup.
 fn path_through_fd(fd: RawFd) -> PathBuf {
-    PathBuf::from(format!("/oldroot/proc/self/fd/{fd}"))
+    PathBuf::from(format!("/proc/self/fd/{fd}"))
 }
 
 /// An overlay layer's path: the descriptor it was pinned to, named through
@@ -771,63 +898,108 @@ fn pinned_source_mode(st: &State, i: usize, op_source: &Path) -> u32 {
     (buf.st_mode & libc::S_IFMT) as u32
 }
 
-/// The path an op should act on for a destination that must already exist,
-/// resolved with the sandbox as the root and creating nothing.
+/// Resolve an existing destination inside `/newroot` without creating it.
 ///
-/// `--chmod` is the one operation in this shape. It carries `NO_CREATE_DEST`,
-/// which used to mean it skipped destination handling altogether and rebuilt
-/// `/newroot/<dest>` as an ordinary pathname -- so `chmod` followed a final
-/// symlink wherever it led, including out of the sandbox and onto the host.
-/// Not creating the destination is not a reason to resolve it unsafely.
+/// Used by `--chmod`, which carries `NO_CREATE_DEST` and legitimately follows
+/// symlinks that stay inside the sandbox while refusing any escape out of it.
 //
 // [spec:sandbox:req:mount.destination-stays-inside]
-fn existing_dest_in_root(op_dest: &Path) -> PathBuf {
+fn existing_dest_in_root(op_dest: &Path) -> OwnedFd {
     let newroot = newroot_fd();
     let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
-    let resolved = utils::resolve_in_root(newroot.as_fd(), rel, OFlags::PATH)
-        .unwrap_or_else(|e| die_with_error(&format!("Can't resolve {}", op_dest.display()), e));
-    path_through_fd(resolved.into_raw_fd())
+    utils::resolve_in_root(newroot.as_fd(), rel, OFlags::PATH)
+        .unwrap_or_else(|e| die_with_error(&format!("Can't resolve {}", op_dest.display()), e))
 }
 
-fn dest_path_in_root(st: &State, op_dest: &Path, parent_mode: libc::mode_t) -> PathBuf {
+/// Resolve (and create) the parent directories of `op_dest` under `/newroot`,
+/// then open or create the final destination node with `O_NOFOLLOW | O_CLOEXEC`.
+//
+// [spec:sandbox:req:mount.destination-pinned]
+fn prepare_dest(
+    kind: SetupOpType,
+    perms: u32,
+    source_mode: u32,
+    op_dest: &Path,
+) -> (OwnedFd, std::ffi::OsString, Option<OwnedFd>) {
     let newroot = newroot_fd();
     let rel = op_dest.strip_prefix("/").unwrap_or(op_dest);
-    let parent = utils::mkdir_with_parents_in_root(newroot.as_fd(), rel, parent_mode, false)
+    let parent_mode = dest_parent_mode(perms);
+    let parent_fd = utils::mkdir_with_parents_in_root(newroot.as_fd(), rel, parent_mode, false)
         .unwrap_or_else(|e| {
             die_with_error(&format!("Can't mkdir parents for {}", op_dest.display()), e)
         });
+    let last_name = rel
+        .file_name()
+        .map_or_else(|| std::ffi::OsString::from("."), OsStr::to_owned);
 
-    let Some(last) = rel.file_name() else {
-        // The destination is the sandbox root itself, which has no last
-        // component to resolve and no parent to escape through.
-        return get_newroot_path(op_dest);
+    let dest_type = dest_node_type(kind, source_mode);
+    if dest_type == NodeType::None {
+        return (parent_fd, last_name, None);
+    }
+
+    let return_writable = kind == MakeFile;
+    let node_perms: libc::mode_t = match kind {
+        MakeDir | MakeFile => perms as libc::mode_t,
+        _ if dest_type == NodeType::Dir => 0o755,
+        _ => 0o444,
     };
 
-    let mut path = path_through_fd(parent.into_raw_fd());
-    path.push(last);
-    let _ = st;
-    path
+    let dest_fd = ensure_node_at(
+        parent_fd.as_fd(),
+        &last_name,
+        dest_type,
+        node_perms,
+        return_writable,
+    )
+    .unwrap_or_else(|e| die_with_error(&format!("Can't create file {}", op_dest.display()), e));
+
+    let dest_mode = (fstat(dest_fd.as_fd())
+        .unwrap_or_else(|e| {
+            die_with_error(&format!("Can't get type of dest {}", op_dest.display()), e)
+        })
+        .st_mode
+        & libc::S_IFMT) as u32;
+
+    // Mount syscalls always follow symlinks, so a symlink target would let an
+    // untrusted subtree redirect a later mount to an arbitrary location.
+    if op_type_is_mount(kind) && dest_mode == libc::S_IFLNK {
+        die(&format!(
+            "Can't mount on symlink destination {}",
+            op_dest.display()
+        ));
+    }
+    if dest_type == NodeType::Dir && dest_mode != libc::S_IFDIR {
+        die(&format!(
+            "Destination is not a directory {}",
+            op_dest.display()
+        ));
+    }
+    if dest_type == NodeType::File && dest_mode == libc::S_IFDIR {
+        die(&format!("Destination is not a file {}", op_dest.display()));
+    }
+
+    (parent_fd, last_name, Some(dest_fd))
 }
 
 // Walk the ops in order and build the sandbox filesystem out of them.
 //
 // [spec:sandbox:req:mount.source-pinned]
+// [spec:sandbox:req:mount.destination-pinned]
 pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
     let mut tmp_overlay_idx: i32 = 0;
 
     let mut i = 0usize;
     while i < st.ops.len() {
-        // The op's own source/dest (as given on the command line); `source` and
-        // `dest` below are the corresponding paths under /oldroot and /newroot.
-        // Copied out so the op can be mutated while they are in use.
+        let kind = st.ops[i].kind;
+        let perms = st.ops[i].perms;
+        let size = st.ops[i].size;
+        let flags = st.ops[i].flags;
         let op_source = st.ops[i].source.clone();
         let op_dest = st.ops[i].dest.clone();
-        let mut source: Option<PathBuf> = None;
-        let mut dest: Option<PathBuf> = None;
         let mut source_mode: u32 = 0;
 
         if let Some(op_source) = op_source.as_deref()
-            && st.ops[i].kind != MakeSymlink
+            && kind != MakeSymlink
         {
             // A source is named by the descriptor it was pinned to. No pin
             // means a --bind-try whose source was not there when the sources
@@ -835,100 +1007,60 @@ pub(super) fn setup_newroot(st: &mut State, unshare_pid: bool) {
             // resolution, and looking again would answer a question already
             // asked -- about a path, which is what this avoids. So the op is
             // skipped, destination and all.
-            let Some(s) = st.ops[i]
-                .source_fd
-                .as_ref()
-                .map(|fd| path_through_fd(fd.as_raw_fd()))
-            else {
+            if st.ops[i].source_fd.is_none() {
                 i += 1;
-                continue; // Ignore and move on
-            };
+                continue;
+            }
             source_mode = pinned_source_mode(st, i, op_source);
-            source = Some(s);
         }
 
-        if let Some(op_dest) = op_dest.as_deref()
-            && !st.ops[i].flags.contains(SetupOpFlags::NO_CREATE_DEST)
-        {
-            dest = Some(create_dest_parents(st, i, op_dest));
-        }
+        let prepared = op_dest
+            .as_deref()
+            .filter(|_| !flags.contains(SetupOpFlags::NO_CREATE_DEST))
+            .map(|d| prepare_dest(kind, perms, source_mode, d));
+        let dest_fd = || prepared.as_ref().unwrap().2.as_ref().unwrap().as_fd();
 
-        match st.ops[i].kind {
+        match kind {
             RoBindMount | DevBindMount | BindMount => setup_op_bind(
                 st,
                 i,
-                source_mode,
                 op_source.as_deref().unwrap(),
                 op_dest.as_deref().unwrap(),
-                source.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
+                dest_fd(),
             ),
-
             OverlayMount | RoOverlayMount | TmpOverlayMount => setup_op_overlay(
                 st,
                 &mut i,
                 &mut tmp_overlay_idx,
                 op_source.as_deref(),
                 op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
+                dest_fd(),
             ),
-
-            RemountRoNoRecursive => {
-                setup_op_remount_ro(st, op_dest.as_deref().unwrap(), dest.as_deref().unwrap());
+            RemountRoNoRecursive => setup_op_remount_ro(st, op_dest.as_deref().unwrap(), dest_fd()),
+            MountProc => setup_op_proc(st, unshare_pid, op_dest.as_deref().unwrap(), dest_fd()),
+            MountDev => setup_op_dev(st, op_dest.as_deref().unwrap(), dest_fd()),
+            MountTmpfs => setup_op_tmpfs(st, perms, size, op_dest.as_deref().unwrap(), dest_fd()),
+            MountMqueue => setup_op_mqueue(op_dest.as_deref().unwrap(), dest_fd()),
+            MakeDir => assert!(perms <= 0o7777),
+            Chmod => {
+                assert!(prepared.is_none());
+                setup_op_chmod(perms, op_dest.as_deref().unwrap());
             }
-
-            MountProc => setup_op_proc(
-                st,
-                unshare_pid,
-                op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
-            ),
-
-            MountDev => setup_op_dev(st, op_dest.as_deref().unwrap(), dest.as_deref().unwrap()),
-
-            MountTmpfs => setup_op_tmpfs(
-                st,
-                st.ops[i].perms,
-                st.ops[i].size,
-                op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
-            ),
-
-            MountMqueue => setup_op_mqueue(op_dest.as_deref().unwrap(), dest.as_deref().unwrap()),
-
-            MakeDir => setup_op_make_dir(
-                st.ops[i].perms,
-                op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
-            ),
-
-            Chmod => setup_op_chmod(
-                st.ops[i].perms,
-                op_dest.as_deref().unwrap(),
-                dest.as_deref(),
-            ),
-
-            MakeFile => {
-                setup_op_make_file(st, i, op_dest.as_deref().unwrap(), dest.as_deref().unwrap());
+            MakeFile => setup_op_make_file(st, i, op_dest.as_deref().unwrap(), dest_fd()),
+            MakeBindFile | MakeRoBindFile => {
+                setup_op_make_bind_file(st, i, op_dest.as_deref().unwrap(), dest_fd());
             }
-
-            MakeBindFile | MakeRoBindFile => setup_op_make_bind_file(
-                st,
-                i,
-                op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
-            ),
-
-            MakeSymlink => setup_op_make_symlink(
-                // source is guaranteed by the constructor
-                op_source.as_deref().unwrap(),
-                op_dest.as_deref().unwrap(),
-                dest.as_deref().unwrap(),
-            ),
-
+            MakeSymlink => {
+                let (parent_fd, last_name, _) = prepared.as_ref().unwrap();
+                setup_op_make_symlink(
+                    parent_fd.as_fd(),
+                    last_name,
+                    op_source.as_deref().unwrap(),
+                    op_dest.as_deref().unwrap(),
+                );
+            }
             SetHostname => setup_op_set_hostname(op_dest.as_deref()),
-
-            OverlaySrc => setup_op_overlay_src(st.ops[i].kind),
+            OverlaySrc => setup_op_overlay_src(kind),
         }
 
         i += 1;
@@ -1016,9 +1148,8 @@ pub(super) fn resolve_symlinks_in_ops(st: &mut State) {
 /// `/proc` is this process's own here: `pivot_root` has not happened yet, so
 /// none of this goes through `/oldroot`.
 fn pin_source(source: &Path, from_fd: bool) -> io::Result<(PathBuf, OwnedFd)> {
-    let open_path = |p: &Path| {
-        rustix::io::retry_on_intr(|| open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()))
-    };
+    let open_path =
+        |p: &Path| retry_on_intr(|| open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()));
 
     if from_fd {
         let named = std::fs::canonicalize(source)?;
@@ -1070,5 +1201,43 @@ mod tests {
         sb_append(&mut out, b"a,b");
         sb_append(&mut out, b":c");
         assert_eq!(out, b"a,b:c");
+    }
+
+    #[test]
+    fn dest_node_types_and_mount_classification() {
+        assert!(op_type_is_mount(BindMount));
+        assert!(op_type_is_mount(RoBindMount));
+        assert!(op_type_is_mount(DevBindMount));
+        assert!(op_type_is_mount(MountTmpfs));
+        assert!(op_type_is_mount(MountProc));
+        assert!(op_type_is_mount(MountDev));
+        assert!(op_type_is_mount(MountMqueue));
+        assert!(op_type_is_mount(RemountRoNoRecursive));
+        assert!(op_type_is_mount(MakeBindFile));
+        assert!(op_type_is_mount(MakeRoBindFile));
+        assert!(op_type_is_mount(OverlayMount));
+        assert!(!op_type_is_mount(MakeDir));
+        assert!(!op_type_is_mount(MakeFile));
+        assert!(!op_type_is_mount(MakeSymlink));
+        assert!(!op_type_is_mount(Chmod));
+        assert!(!op_type_is_mount(SetHostname));
+
+        assert_eq!(dest_node_type(BindMount, libc::S_IFDIR), NodeType::Dir);
+        assert_eq!(dest_node_type(BindMount, libc::S_IFREG), NodeType::File);
+        assert_eq!(dest_node_type(BindMount, libc::S_IFSOCK), NodeType::File);
+        assert_eq!(dest_node_type(MakeFile, 0), NodeType::File);
+        assert_eq!(dest_node_type(MakeDir, 0), NodeType::Dir);
+        assert_eq!(dest_node_type(RemountRoNoRecursive, 0), NodeType::Existing);
+        assert_eq!(dest_node_type(MakeSymlink, 0), NodeType::None);
+        assert_eq!(dest_node_type(SetHostname, 0), NodeType::None);
+    }
+
+    #[test]
+    fn dest_parent_mode_mirrors_group_and_other_visibility() {
+        assert_eq!(dest_parent_mode(0o755), 0o755);
+        assert_eq!(dest_parent_mode(0o750), 0o750);
+        assert_eq!(dest_parent_mode(0o700), 0o700);
+        assert_eq!(dest_parent_mode(0o705), 0o705);
+        assert_eq!(dest_parent_mode(0), 0o700);
     }
 }

@@ -25,6 +25,7 @@ const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
 // Unsigned "greater than or equal", which is what makes the x32 test a single
 // comparison: every marked number is at or above the marker bit.
+#[cfg(any(target_arch = "x86_64", test))]
 const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;

@@ -1565,3 +1565,88 @@ fn dev_creates_expected_devices() {
     assert!(out.status.success(), "stderr: {}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "ok");
 }
+
+/// `--umask` sets the command's initial file creation mask without changing
+/// the 0 umask used during setup; without it, the caller's umask is inherited;
+/// invalid values are rejected; and TOML documents express it via `[sandbox] umask`.
+#[test]
+fn umask_inheritance_override_and_validation() {
+    let run_with_host_umask = |host_umask: &str, extra: &str, cmd: &str| {
+        let script = format!(
+            "umask {host_umask}; {} --unshare user --bind /usr:/usr:ro --bind /etc:/etc:ro \
+             --symlink usr/bin:/bin --symlink usr/lib:/lib --symlink usr/lib64:/lib64 \
+             --symlink usr/sbin:/sbin --tmpfs /tmp {extra} -- /bin/sh -c '{cmd}'",
+            sandbox_bin(),
+        );
+        Command::new("/bin/sh")
+            .args(["-c", &script])
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn sh")
+    };
+
+    let out = run_with_host_umask("027", "", ": > /tmp/created; stat -c %a /tmp/created");
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "640");
+
+    // Setup ops run under umask 0 so --dir keeps 0755 even when --umask is 077.
+    let out = run_with_host_umask(
+        "027",
+        "--unshare pid --umask 077 --dir /tmp/setup",
+        ": > /tmp/created; stat -c \"%a %n\" /tmp/created /tmp/setup",
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "600 /tmp/created\n755 /tmp/setup");
+
+    let out = run_with_host_umask(
+        "027",
+        "--umask 077 --umask 000",
+        ": > /tmp/created; stat -c %a /tmp/created",
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "666");
+    assert!(
+        stderr(&out).contains("Only the last --umask option will take effect"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    for bad in [
+        "",
+        "008",
+        "1000",
+        "-0",
+        "+077",
+        " 077",
+        "077x",
+        "777777777777777777777777",
+    ] {
+        let out = run(&["--umask", bad, "true"]);
+        assert!(!out.status.success(), "invalid umask {bad:?} was accepted");
+        assert!(
+            stderr(&out).contains("--umask takes an octal argument <= 0777"),
+            "bad={bad:?}, stderr={}",
+            stderr(&out)
+        );
+    }
+
+    let out = run(&["--umask"]);
+    assert!(!out.status.success(), "missing --umask value was accepted");
+    assert!(
+        stderr(&out).contains("--umask takes an argument"),
+        "stderr: {}",
+        stderr(&out)
+    );
+
+    let dir = scratch_dir("umask-toml");
+    let cfg = dir.join("umask.toml");
+    std::fs::write(&cfg, "[sandbox]\numask = 0o077\n").expect("write toml");
+    let out = run_with_host_umask(
+        "022",
+        &format!("--config {}", cfg.display()),
+        ": > /tmp/from-toml; stat -c %a /tmp/from-toml",
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "600");
+    let _ = std::fs::remove_dir_all(&dir);
+}

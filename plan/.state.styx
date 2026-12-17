@@ -1,63 +1,69 @@
-schema_version 7
+schema_version 8
 
 last_sync_at 2026-08-03T11:57:37.67970612Z
 
 rule_versions (
-    {id apparmor.confinement, version 0}
-    {id apparmor.detect-at-runtime, version 0}
-    {id apparmor.shipped-profile, version 0}
-    {id apparmor.transition, version 0}
-    {id apparmor.transition-order, version 0}
-    {id apparmor.userns-diagnostic, version 1}
-    {id config-file.diagnostics, version 0}
-    {id config-file.document, version 0}
-    {id config-file.every-other-option, version 0}
-    {id config-file.hardening-shape, version 0}
-    {id config-file.no-descriptors-or-command, version 0}
-    {id config-file.order-preserved, version 0}
-    {id config-file.schema, version 0}
-    {id config-file.single-implementation, version 0}
-    {id config-file.splice, version 0}
-    {id config.paths-round-trip, version 0}
-    {id fd.consumed-once, version 0}
-    {id fd.inheritance, version 0}
-    {id hardening.expressible-in-config, version 0}
-    {id hardening.no-silent-degradation, version 0}
-    {id landlock.abi-degradation, version 0}
-    {id landlock.abi-negotiation, version 0}
-    {id landlock.apply-order, version 0}
-    {id landlock.fs-rights, version 0}
-    {id landlock.net-ports, version 0}
-    {id landlock.newer-abi-reported, version 0}
-    {id landlock.path-spec, version 0}
-    {id landlock.ruleset, version 0}
-    {id lifecycle.die-with-parent-race, version 0}
-    {id limits.apply-order, version 0}
-    {id limits.cgroup-cleanup, version 0}
-    {id limits.cgroup-delegation, version 1}
-    {id limits.cgroup-placement, version 0}
-    {id limits.lower-only, version 0}
-    {id limits.pids-max, version 0}
-    {id limits.rlimit-set, version 0}
-    {id limits.spec, version 0}
-    {id mount.destination-stays-inside, version 0}
-    {id mount.source-pinned, version 0}
-    {id mount.table-by-id, version 0}
-    {id seccomp.argument-mask, version 0}
-    {id seccomp.composition, version 1}
-    {id seccomp.default-denies, version 0}
-    {id seccomp.deny-action, version 1}
-    {id seccomp.filter-arch-check, version 0}
-    {id seccomp.io-uring, version 0}
-    {id seccomp.no-libseccomp, version 0}
-    {id seccomp.profile, version 0}
-    {id seccomp.profile-spec, version 0}
-    {id seccomp.root-emulation, version 0}
-    {id seccomp.root-emulation-arch, version 0}
-    {id seccomp.root-emulation-syscalls, version 0}
-    {id seccomp.tty-injection, version 0}
-    {id seccomp.x32, version 0}
-    {id sync.barriers-fail-closed, version 0}
+    {id sandbox:def:apparmor.confinement, version 0}
+    {id sandbox:def:config-file.document, version 0}
+    {id sandbox:def:landlock.ruleset, version 0}
+    {id sandbox:def:limits.rlimit-set, version 0}
+    {id sandbox:def:seccomp.profile, version 0}
+    {id sandbox:def:seccomp.root-emulation, version 0}
+    {id sandbox:req:apparmor.detect-at-runtime, version 0}
+    {id sandbox:req:apparmor.shipped-profile, version 0}
+    {id sandbox:req:apparmor.transition, version 0}
+    {id sandbox:req:apparmor.userns-diagnostic, version 1}
+    {id sandbox:req:config-file.diagnostics, version 0}
+    {id sandbox:req:config-file.every-other-option, version 0}
+    {id sandbox:req:config-file.no-descriptors-or-command, version 0}
+    {id sandbox:req:config-file.order-preserved, version 0}
+    {id sandbox:req:config-file.single-implementation, version 0}
+    {id sandbox:req:config-file.splice, version 0}
+    {id sandbox:req:config.paths-round-trip, version 0}
+    {id sandbox:req:fd.consumed-once, version 0}
+    {id sandbox:req:fd.inheritance, version 0}
+    {id sandbox:req:fd.multiple-sync-fd, version 0}
+    {id sandbox:req:hardening.expressible-in-config, version 0}
+    {id sandbox:req:hardening.no-silent-degradation, version 0}
+    {id sandbox:req:hardening.preflight, version 0}
+    {id sandbox:req:landlock.abi-degradation, version 0}
+    {id sandbox:req:landlock.abi-negotiation, version 0}
+    {id sandbox:req:landlock.fs-rights, version 0}
+    {id sandbox:req:landlock.net-ports, version 0}
+    {id sandbox:req:landlock.newer-abi-reported, version 0}
+    {id sandbox:req:lifecycle.die-with-parent-race, version 0}
+    {id sandbox:req:lifecycle.umask, version 0}
+    {id sandbox:req:limits.cgroup-cleanup, version 0}
+    {id sandbox:req:limits.cgroup-delegation, version 1}
+    {id sandbox:req:limits.lower-only, version 0}
+    {id sandbox:req:limits.pids-max, version 0}
+    {id sandbox:req:mount.destination-pinned, version 0}
+    {id sandbox:req:mount.destination-stays-inside, version 0}
+    {id sandbox:req:mount.setattr-recursive, version 0}
+    {id sandbox:req:mount.source-pinned, version 0}
+    {id sandbox:req:mount.table-by-id, version 0}
+    {id sandbox:req:seccomp.argument-mask, version 0}
+    {id sandbox:req:seccomp.composition, version 1}
+    {id sandbox:req:seccomp.default-denies, version 0}
+    {id sandbox:req:seccomp.exec-log, version 0}
+    {id sandbox:req:seccomp.filter-arch-check, version 0}
+    {id sandbox:req:seccomp.io-uring, version 0}
+    {id sandbox:req:seccomp.no-libseccomp, version 0}
+    {id sandbox:req:seccomp.root-emulation-arch, version 0}
+    {id sandbox:req:seccomp.root-emulation-syscalls, version 0}
+    {id sandbox:req:seccomp.tty-injection, version 0}
+    {id sandbox:req:seccomp.x32, version 0}
+    {id sandbox:req:sync.barriers-fail-closed, version 0}
+    {id sandbox:sem:apparmor.transition-order, version 0}
+    {id sandbox:sem:landlock.apply-order, version 0}
+    {id sandbox:sem:limits.apply-order, version 0}
+    {id sandbox:sem:limits.cgroup-placement, version 0}
+    {id sandbox:sem:seccomp.deny-action, version 1}
+    {id sandbox:syn:config-file.hardening-shape, version 0}
+    {id sandbox:syn:config-file.schema, version 0}
+    {id sandbox:syn:landlock.path-spec, version 0}
+    {id sandbox:syn:limits.spec, version 0}
+    {id sandbox:syn:seccomp.profile-spec, version 0}
 )
 
 derived_priorities (
@@ -66,312 +72,325 @@ derived_priorities (
     {id post-port, priority 0, derived_at 2026-08-01T19:01:44.062014749Z}
     {id post-port.destinations, priority 0, derived_at 2026-08-02T11:26:40.684368965Z}
     {id post-port.die-with-parent, priority 0, derived_at 2026-08-03T11:51:54.929255439Z}
+    {id post-port.exec-log, priority 0, derived_at 2026-12-17T19:21:29.936842Z}
     {id post-port.fail-closed, priority 0, derived_at 2026-08-02T12:43:01.074609993Z}
     {id post-port.mount-table, priority 0, derived_at 2026-08-02T12:45:51.036361624Z}
+    {id post-port.preflight, priority 0, derived_at 2026-12-17T19:21:29.936842Z}
     {id post-port.review-findings, priority 0, derived_at 2026-08-02T12:34:22.090128531Z}
     {id post-port.source-pinned, priority 0, derived_at 2026-08-03T11:52:00.999441763Z}
+    {id upstream-sync.dest-pin, priority 0, derived_at 2026-12-17T19:21:29.936842Z}
+    {id upstream-sync.mount-setattr, priority 1, derived_at 2026-12-17T19:21:29.936842Z}
+    {id upstream-sync.sync-fd, priority 0, derived_at 2026-12-17T19:21:29.936842Z}
+    {id upstream-sync.umask, priority 0, derived_at 2026-12-17T19:21:29.936842Z}
 )
 
 impl_evidence (
     {id apparmor.detect, covered_rules (
-        apparmor.confinement
-        apparmor.detect-at-runtime
+        sandbox:def:apparmor.confinement
+        sandbox:req:apparmor.detect-at-runtime
     ), covered_claims (
-        {impl_name main, rule apparmor.confinement}
-        {impl_name main, rule apparmor.detect-at-runtime}
+        {impl_name main, rule sandbox:def:apparmor.confinement}
+        {impl_name main, rule sandbox:req:apparmor.detect-at-runtime}
     ), rule_versions_seen (
-        {id apparmor.confinement, version 0}
-        {id apparmor.detect-at-runtime, version 0}
+        {id sandbox:def:apparmor.confinement, version 0}
+        {id sandbox:req:apparmor.detect-at-runtime, version 0}
     )}
     {id apparmor.diagnose, covered_rules (
-        apparmor.userns-diagnostic
+        sandbox:req:apparmor.userns-diagnostic
     ), covered_claims (
-        {impl_name main, rule apparmor.userns-diagnostic}
+        {impl_name main, rule sandbox:req:apparmor.userns-diagnostic}
     ), rule_versions_seen (
-        {id apparmor.userns-diagnostic, version 1}
+        {id sandbox:req:apparmor.userns-diagnostic, version 1}
     )}
     {id apparmor.profile, covered_rules (
-        apparmor.shipped-profile
+        sandbox:req:apparmor.shipped-profile
     ), covered_claims (
-        {impl_name main, rule apparmor.shipped-profile}
+        {impl_name main, rule sandbox:req:apparmor.shipped-profile}
     ), rule_versions_seen (
-        {id apparmor.shipped-profile, version 0}
+        {id sandbox:req:apparmor.shipped-profile, version 0}
     )}
     {id apparmor.transition, covered_rules (
-        apparmor.transition
-        apparmor.transition-order
+        sandbox:req:apparmor.transition
+        sandbox:sem:apparmor.transition-order
     ), covered_claims (
-        {impl_name main, rule apparmor.transition}
-        {impl_name main, rule apparmor.transition-order}
+        {impl_name main, rule sandbox:req:apparmor.transition}
+        {impl_name main, rule sandbox:sem:apparmor.transition-order}
     ), rule_versions_seen (
-        {id apparmor.transition, version 0}
-        {id apparmor.transition-order, version 0}
+        {id sandbox:req:apparmor.transition, version 0}
+        {id sandbox:sem:apparmor.transition-order, version 0}
     )}
     {id config-file.config, covered_rules (
-        config-file.order-preserved
-        config-file.single-implementation
+        sandbox:req:config-file.order-preserved
+        sandbox:req:config-file.single-implementation
     ), covered_claims (
-        {impl_name main, rule config-file.order-preserved}
-        {impl_name main, rule config-file.single-implementation}
+        {impl_name main, rule sandbox:req:config-file.order-preserved}
+        {impl_name main, rule sandbox:req:config-file.single-implementation}
     ), rule_versions_seen (
         {id config-file.no-descriptors-or-command, version 0}
-        {id config-file.order-preserved, version 0}
+        {id sandbox:req:config-file.order-preserved, version 0}
         {id config-file.schema, version 0}
-        {id config-file.single-implementation, version 0}
+        {id sandbox:req:config-file.single-implementation, version 0}
     )}
     {id config-file.diagnostics, covered_rules (
-        config-file.diagnostics
+        sandbox:req:config-file.diagnostics
     ), covered_claims (
-        {impl_name main, rule config-file.diagnostics}
+        {impl_name main, rule sandbox:req:config-file.diagnostics}
     ), rule_versions_seen (
-        {id config-file.diagnostics, version 0}
+        {id sandbox:req:config-file.diagnostics, version 0}
         {id config-file.document, version 0}
     )}
     {id config-file.hardening, covered_rules (
-        config-file.every-other-option
-        config-file.hardening-shape
+        sandbox:req:config-file.every-other-option
+        sandbox:syn:config-file.hardening-shape
     ), covered_claims (
-        {impl_name main, rule config-file.every-other-option}
-        {impl_name main, rule config-file.hardening-shape}
+        {impl_name main, rule sandbox:req:config-file.every-other-option}
+        {impl_name main, rule sandbox:syn:config-file.hardening-shape}
     ), rule_versions_seen (
-        {id config-file.every-other-option, version 0}
-        {id config-file.hardening-shape, version 0}
+        {id sandbox:req:config-file.every-other-option, version 0}
+        {id sandbox:syn:config-file.hardening-shape, version 0}
         {id hardening.expressible-in-config, version 0}
     )}
     {id config-file.schema, covered_rules (
-        config-file.document
-        config-file.no-descriptors-or-command
-        config-file.schema
+        sandbox:def:config-file.document
+        sandbox:req:config-file.no-descriptors-or-command
+        sandbox:syn:config-file.schema
     ), covered_claims (
-        {impl_name main, rule config-file.document}
-        {impl_name main, rule config-file.no-descriptors-or-command}
-        {impl_name main, rule config-file.schema}
+        {impl_name main, rule sandbox:def:config-file.document}
+        {impl_name main, rule sandbox:req:config-file.no-descriptors-or-command}
+        {impl_name main, rule sandbox:syn:config-file.schema}
     ), rule_versions_seen (
-        {id config-file.document, version 0}
-        {id config-file.no-descriptors-or-command, version 0}
+        {id sandbox:def:config-file.document, version 0}
+        {id sandbox:req:config-file.no-descriptors-or-command, version 0}
         {id config-file.order-preserved, version 0}
-        {id config-file.schema, version 0}
+        {id sandbox:syn:config-file.schema, version 0}
         {id config-file.single-implementation, version 0}
     )}
     {id config-file.surface, covered_rules (
-        config-file.splice
+        sandbox:req:config-file.splice
     ), covered_claims (
-        {impl_name main, rule config-file.splice}
+        {impl_name main, rule sandbox:req:config-file.splice}
     ), rule_versions_seen (
-        {id config-file.splice, version 0}
+        {id sandbox:req:config-file.splice, version 0}
     )}
     {id hardening.api, covered_rules (
-        hardening.expressible-in-config
+        sandbox:req:hardening.expressible-in-config
     ), covered_claims (
-        {impl_name main, rule hardening.expressible-in-config}
+        {impl_name main, rule sandbox:req:hardening.expressible-in-config}
     ), rule_versions_seen (
         {id config-file.every-other-option, version 0}
         {id config-file.hardening-shape, version 0}
-        {id hardening.expressible-in-config, version 0}
+        {id sandbox:req:hardening.expressible-in-config, version 0}
     )}
     {id hardening.degradation, covered_rules (
-        hardening.no-silent-degradation
+        sandbox:req:hardening.no-silent-degradation
     ), covered_claims (
-        {impl_name main, rule hardening.no-silent-degradation}
+        {impl_name main, rule sandbox:req:hardening.no-silent-degradation}
     ), rule_versions_seen (
-        {id hardening.no-silent-degradation, version 0}
+        {id sandbox:req:hardening.no-silent-degradation, version 0}
     )}
     {id landlock.abi, covered_rules (
-        landlock.abi-degradation
-        landlock.abi-negotiation
+        sandbox:req:landlock.abi-degradation
+        sandbox:req:landlock.abi-negotiation
     ), covered_claims (
-        {impl_name main, rule landlock.abi-degradation}
-        {impl_name main, rule landlock.abi-negotiation}
+        {impl_name main, rule sandbox:req:landlock.abi-degradation}
+        {impl_name main, rule sandbox:req:landlock.abi-negotiation}
     ), rule_versions_seen (
-        {id landlock.abi-degradation, version 0}
-        {id landlock.abi-negotiation, version 0}
+        {id sandbox:req:landlock.abi-degradation, version 0}
+        {id sandbox:req:landlock.abi-negotiation, version 0}
     )}
     {id landlock.fs, covered_rules (
-        landlock.fs-rights
-        landlock.ruleset
+        sandbox:req:landlock.fs-rights
+        sandbox:def:landlock.ruleset
     ), covered_claims (
-        {impl_name main, rule landlock.fs-rights}
-        {impl_name main, rule landlock.ruleset}
+        {impl_name main, rule sandbox:req:landlock.fs-rights}
+        {impl_name main, rule sandbox:def:landlock.ruleset}
     ), rule_versions_seen (
-        {id landlock.fs-rights, version 0}
-        {id landlock.ruleset, version 0}
+        {id sandbox:req:landlock.fs-rights, version 0}
+        {id sandbox:def:landlock.ruleset, version 0}
     )}
     {id landlock.net, covered_rules (
-        landlock.net-ports
+        sandbox:req:landlock.net-ports
     ), covered_claims (
-        {impl_name main, rule landlock.net-ports}
+        {impl_name main, rule sandbox:req:landlock.net-ports}
     ), rule_versions_seen (
-        {id landlock.net-ports, version 0}
+        {id sandbox:req:landlock.net-ports, version 0}
     )}
     {id landlock.surface, covered_rules (
-        landlock.apply-order
-        landlock.path-spec
+        sandbox:sem:landlock.apply-order
+        sandbox:syn:landlock.path-spec
     ), covered_claims (
-        {impl_name main, rule landlock.apply-order}
-        {impl_name main, rule landlock.path-spec}
+        {impl_name main, rule sandbox:sem:landlock.apply-order}
+        {impl_name main, rule sandbox:syn:landlock.path-spec}
     ), rule_versions_seen (
-        {id landlock.apply-order, version 0}
-        {id landlock.path-spec, version 0}
+        {id sandbox:sem:landlock.apply-order, version 0}
+        {id sandbox:syn:landlock.path-spec, version 0}
     )}
     {id limits.cgroup, covered_rules (
-        limits.cgroup-cleanup
-        limits.cgroup-delegation
-        limits.cgroup-placement
-        limits.pids-max
+        sandbox:req:limits.cgroup-cleanup
+        sandbox:req:limits.cgroup-delegation
+        sandbox:sem:limits.cgroup-placement
+        sandbox:req:limits.pids-max
     ), covered_claims (
-        {impl_name main, rule limits.cgroup-cleanup}
-        {impl_name main, rule limits.cgroup-delegation}
-        {impl_name main, rule limits.cgroup-placement}
-        {impl_name main, rule limits.pids-max}
+        {impl_name main, rule sandbox:req:limits.cgroup-cleanup}
+        {impl_name main, rule sandbox:req:limits.cgroup-delegation}
+        {impl_name main, rule sandbox:sem:limits.cgroup-placement}
+        {impl_name main, rule sandbox:req:limits.pids-max}
     ), rule_versions_seen (
-        {id limits.cgroup-cleanup, version 0}
-        {id limits.cgroup-delegation, version 1}
-        {id limits.cgroup-placement, version 0}
-        {id limits.pids-max, version 0}
+        {id sandbox:req:limits.cgroup-cleanup, version 0}
+        {id sandbox:req:limits.cgroup-delegation, version 1}
+        {id sandbox:sem:limits.cgroup-placement, version 0}
+        {id sandbox:req:limits.pids-max, version 0}
     )}
     {id limits.rlimit, covered_rules (
-        limits.lower-only
-        limits.rlimit-set
+        sandbox:req:limits.lower-only
+        sandbox:def:limits.rlimit-set
     ), covered_claims (
-        {impl_name main, rule limits.lower-only}
-        {impl_name main, rule limits.rlimit-set}
+        {impl_name main, rule sandbox:req:limits.lower-only}
+        {impl_name main, rule sandbox:def:limits.rlimit-set}
     ), rule_versions_seen (
-        {id limits.lower-only, version 0}
-        {id limits.rlimit-set, version 0}
+        {id sandbox:req:limits.lower-only, version 0}
+        {id sandbox:def:limits.rlimit-set, version 0}
     )}
     {id limits.surface, covered_rules (
-        limits.apply-order
-        limits.spec
+        sandbox:sem:limits.apply-order
+        sandbox:syn:limits.spec
     ), covered_claims (
-        {impl_name main, rule limits.apply-order}
-        {impl_name main, rule limits.spec}
+        {impl_name main, rule sandbox:sem:limits.apply-order}
+        {impl_name main, rule sandbox:syn:limits.spec}
     ), rule_versions_seen (
-        {id limits.apply-order, version 0}
-        {id limits.spec, version 0}
+        {id sandbox:sem:limits.apply-order, version 0}
+        {id sandbox:syn:limits.spec, version 0}
     )}
     {id post-port.destinations, covered_rules (
-        mount.destination-stays-inside
+        sandbox:req:mount.destination-stays-inside
     ), covered_claims (
-        {impl_name main, rule mount.destination-stays-inside}
+        {impl_name main, rule sandbox:req:mount.destination-stays-inside}
     ), rule_versions_seen (
-        {id mount.destination-stays-inside, version 0}
+        {id sandbox:req:mount.destination-stays-inside, version 0}
     )}
     {id post-port.die-with-parent, covered_rules (
-        lifecycle.die-with-parent-race
+        sandbox:req:lifecycle.die-with-parent-race
     ), covered_claims (
-        {impl_name main, rule lifecycle.die-with-parent-race}
+        {impl_name main, rule sandbox:req:lifecycle.die-with-parent-race}
     ), rule_versions_seen (
-        {id lifecycle.die-with-parent-race, version 0}
+        {id sandbox:req:lifecycle.die-with-parent-race, version 0}
         {id mount.destination-stays-inside, version 0}
     )}
-    {id post-port.fail-closed, covered_rules (
-        landlock.newer-abi-reported
-        sync.barriers-fail-closed
+    {id post-port.exec-log, covered_rules (
+        sandbox:req:seccomp.exec-log
     ), covered_claims (
-        {impl_name main, rule landlock.newer-abi-reported}
-        {impl_name main, rule sync.barriers-fail-closed}
+        {impl_name main, rule sandbox:req:seccomp.exec-log}
+    )}
+    {id post-port.fail-closed, covered_rules (
+        sandbox:req:landlock.newer-abi-reported
+        sandbox:req:sync.barriers-fail-closed
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:landlock.newer-abi-reported}
+        {impl_name main, rule sandbox:req:sync.barriers-fail-closed}
     ), rule_versions_seen (
-        {id landlock.newer-abi-reported, version 0}
-        {id sync.barriers-fail-closed, version 0}
+        {id sandbox:req:landlock.newer-abi-reported, version 0}
+        {id sandbox:req:sync.barriers-fail-closed, version 0}
     )}
     {id post-port.mount-table, covered_rules (
-        mount.table-by-id
+        sandbox:req:mount.table-by-id
     ), covered_claims (
-        {impl_name main, rule mount.table-by-id}
+        {impl_name main, rule sandbox:req:mount.table-by-id}
     ), rule_versions_seen (
         {id hardening.no-silent-degradation, version 0}
-        {id mount.table-by-id, version 0}
-    )}
-    {id post-port.review-findings, covered_rules (
-        config.paths-round-trip
-        fd.consumed-once
-        fd.inheritance
-    ), covered_claims (
-        {impl_name main, rule config.paths-round-trip}
-        {impl_name main, rule fd.consumed-once}
-        {impl_name main, rule fd.inheritance}
-    ), rule_versions_seen (
-        {id config.paths-round-trip, version 0}
-        {id fd.consumed-once, version 0}
-        {id fd.inheritance, version 0}
-    )}
-    {id post-port.source-pinned, covered_rules (
-        mount.source-pinned
-    ), covered_claims (
-        {impl_name main, rule mount.source-pinned}
-    ), rule_versions_seen (
-        {id mount.source-pinned, version 0}
-    )}
-    {id root-emulation.mask, covered_rules (
-        seccomp.argument-mask
-    ), covered_claims (
-        {impl_name main, rule seccomp.argument-mask}
-    ), rule_versions_seen (
-        {id seccomp.argument-mask, version 0}
-    )}
-    {id root-emulation.profile, covered_rules (
-        seccomp.root-emulation
-        seccomp.root-emulation-arch
-        seccomp.root-emulation-syscalls
-    ), covered_claims (
-        {impl_name main, rule seccomp.root-emulation}
-        {impl_name main, rule seccomp.root-emulation-arch}
-        {impl_name main, rule seccomp.root-emulation-syscalls}
-    ), rule_versions_seen (
-        {id seccomp.root-emulation, version 0}
-        {id seccomp.root-emulation-arch, version 0}
-        {id seccomp.root-emulation-syscalls, version 0}
-    )}
-    {id seccomp-profile.default, covered_rules (
-        seccomp.default-denies
-        seccomp.deny-action
-        seccomp.io-uring
-        seccomp.profile
-        seccomp.tty-injection
-    ), covered_claims (
-        {impl_name main, rule seccomp.default-denies}
-        {impl_name main, rule seccomp.deny-action}
-        {impl_name main, rule seccomp.io-uring}
-        {impl_name main, rule seccomp.profile}
-        {impl_name main, rule seccomp.tty-injection}
-    ), rule_versions_seen (
-        {id seccomp.default-denies, version 0}
-        {id seccomp.deny-action, version 1}
-        {id seccomp.io-uring, version 0}
-        {id seccomp.profile, version 0}
-        {id seccomp.tty-injection, version 0}
-    )}
-    {id seccomp-profile.filter, covered_rules (
-        seccomp.filter-arch-check
-        seccomp.no-libseccomp
-        seccomp.x32
-    ), covered_claims (
-        {impl_name main, rule seccomp.filter-arch-check}
-        {impl_name main, rule seccomp.no-libseccomp}
-        {impl_name main, rule seccomp.x32}
-    ), rule_versions_seen (
-        {id seccomp.filter-arch-check, version 0}
-        {id seccomp.no-libseccomp, version 0}
-        {id seccomp.x32, version 0}
-    )}
-    {id seccomp-profile.surface, covered_rules (
-        seccomp.composition
-        seccomp.profile-spec
-    ), covered_claims (
-        {impl_name main, rule seccomp.composition}
-        {impl_name main, rule seccomp.profile-spec}
-    ), rule_versions_seen (
-        {id seccomp.composition, version 1}
-        {id seccomp.profile-spec, version 0}
-    )}
-    {id post-port.exec-log, covered_rules (
-        seccomp.exec-log
-    ), covered_claims (
-        {impl_name main, rule seccomp.exec-log}
+        {id sandbox:req:mount.table-by-id, version 0}
     )}
     {id post-port.preflight, covered_rules (
-        hardening.preflight
+        sandbox:req:hardening.preflight
     ), covered_claims (
-        {impl_name main, rule hardening.preflight}
+        {impl_name main, rule sandbox:req:hardening.preflight}
+    )}
+    {id post-port.review-findings, covered_rules (
+        sandbox:req:config.paths-round-trip
+        sandbox:req:fd.consumed-once
+        sandbox:req:fd.inheritance
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:config.paths-round-trip}
+        {impl_name main, rule sandbox:req:fd.consumed-once}
+        {impl_name main, rule sandbox:req:fd.inheritance}
+    ), rule_versions_seen (
+        {id sandbox:req:config.paths-round-trip, version 0}
+        {id sandbox:req:fd.consumed-once, version 0}
+        {id sandbox:req:fd.inheritance, version 0}
+    )}
+    {id post-port.source-pinned, covered_rules (
+        sandbox:req:mount.source-pinned
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:mount.source-pinned}
+    ), rule_versions_seen (
+        {id sandbox:req:mount.source-pinned, version 0}
+    )}
+    {id root-emulation.mask, covered_rules (
+        sandbox:req:seccomp.argument-mask
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:seccomp.argument-mask}
+    ), rule_versions_seen (
+        {id sandbox:req:seccomp.argument-mask, version 0}
+    )}
+    {id root-emulation.profile, covered_rules (
+        sandbox:def:seccomp.root-emulation
+        sandbox:req:seccomp.root-emulation-arch
+        sandbox:req:seccomp.root-emulation-syscalls
+    ), covered_claims (
+        {impl_name main, rule sandbox:def:seccomp.root-emulation}
+        {impl_name main, rule sandbox:req:seccomp.root-emulation-arch}
+        {impl_name main, rule sandbox:req:seccomp.root-emulation-syscalls}
+    ), rule_versions_seen (
+        {id sandbox:def:seccomp.root-emulation, version 0}
+        {id sandbox:req:seccomp.root-emulation-arch, version 0}
+        {id sandbox:req:seccomp.root-emulation-syscalls, version 0}
+    )}
+    {id seccomp-profile.default, covered_rules (
+        sandbox:req:seccomp.default-denies
+        sandbox:sem:seccomp.deny-action
+        sandbox:req:seccomp.io-uring
+        sandbox:def:seccomp.profile
+        sandbox:req:seccomp.tty-injection
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:seccomp.default-denies}
+        {impl_name main, rule sandbox:sem:seccomp.deny-action}
+        {impl_name main, rule sandbox:req:seccomp.io-uring}
+        {impl_name main, rule sandbox:def:seccomp.profile}
+        {impl_name main, rule sandbox:req:seccomp.tty-injection}
+    ), rule_versions_seen (
+        {id sandbox:req:seccomp.default-denies, version 0}
+        {id sandbox:sem:seccomp.deny-action, version 1}
+        {id sandbox:req:seccomp.io-uring, version 0}
+        {id sandbox:def:seccomp.profile, version 0}
+        {id sandbox:req:seccomp.tty-injection, version 0}
+    )}
+    {id seccomp-profile.filter, covered_rules (
+        sandbox:req:seccomp.filter-arch-check
+        sandbox:req:seccomp.no-libseccomp
+        sandbox:req:seccomp.x32
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:seccomp.filter-arch-check}
+        {impl_name main, rule sandbox:req:seccomp.no-libseccomp}
+        {impl_name main, rule sandbox:req:seccomp.x32}
+    ), rule_versions_seen (
+        {id sandbox:req:seccomp.filter-arch-check, version 0}
+        {id sandbox:req:seccomp.no-libseccomp, version 0}
+        {id sandbox:req:seccomp.x32, version 0}
+    )}
+    {id seccomp-profile.surface, covered_rules (
+        sandbox:req:seccomp.composition
+        sandbox:syn:seccomp.profile-spec
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:seccomp.composition}
+        {impl_name main, rule sandbox:syn:seccomp.profile-spec}
+    ), rule_versions_seen (
+        {id sandbox:req:seccomp.composition, version 1}
+        {id sandbox:syn:seccomp.profile-spec, version 0}
+    )}
+    {id upstream-sync.dest-pin, covered_rules (
+        sandbox:req:mount.destination-pinned
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:mount.destination-pinned}
+    ), rule_versions_seen (
+        {id sandbox:req:mount.destination-pinned, version 0}
     )}
 )
