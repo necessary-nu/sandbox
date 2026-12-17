@@ -1,6 +1,6 @@
 schema_version 8
 
-last_sync_at 2026-08-03T11:57:37.67970612Z
+last_sync_at 2026-12-17T19:21:35.168588Z
 
 rule_versions (
     {id sandbox:def:apparmor.confinement, version 0}
@@ -126,9 +126,7 @@ impl_evidence (
         {impl_name main, rule sandbox:req:config-file.order-preserved}
         {impl_name main, rule sandbox:req:config-file.single-implementation}
     ), rule_versions_seen (
-        {id config-file.no-descriptors-or-command, version 0}
         {id sandbox:req:config-file.order-preserved, version 0}
-        {id config-file.schema, version 0}
         {id sandbox:req:config-file.single-implementation, version 0}
     )}
     {id config-file.diagnostics, covered_rules (
@@ -137,7 +135,6 @@ impl_evidence (
         {impl_name main, rule sandbox:req:config-file.diagnostics}
     ), rule_versions_seen (
         {id sandbox:req:config-file.diagnostics, version 0}
-        {id config-file.document, version 0}
     )}
     {id config-file.hardening, covered_rules (
         sandbox:req:config-file.every-other-option
@@ -148,7 +145,6 @@ impl_evidence (
     ), rule_versions_seen (
         {id sandbox:req:config-file.every-other-option, version 0}
         {id sandbox:syn:config-file.hardening-shape, version 0}
-        {id hardening.expressible-in-config, version 0}
     )}
     {id config-file.schema, covered_rules (
         sandbox:def:config-file.document
@@ -161,9 +157,7 @@ impl_evidence (
     ), rule_versions_seen (
         {id sandbox:def:config-file.document, version 0}
         {id sandbox:req:config-file.no-descriptors-or-command, version 0}
-        {id config-file.order-preserved, version 0}
         {id sandbox:syn:config-file.schema, version 0}
-        {id config-file.single-implementation, version 0}
     )}
     {id config-file.surface, covered_rules (
         sandbox:req:config-file.splice
@@ -177,8 +171,6 @@ impl_evidence (
     ), covered_claims (
         {impl_name main, rule sandbox:req:hardening.expressible-in-config}
     ), rule_versions_seen (
-        {id config-file.every-other-option, version 0}
-        {id config-file.hardening-shape, version 0}
         {id sandbox:req:hardening.expressible-in-config, version 0}
     )}
     {id hardening.degradation, covered_rules (
@@ -274,12 +266,13 @@ impl_evidence (
         {impl_name main, rule sandbox:req:lifecycle.die-with-parent-race}
     ), rule_versions_seen (
         {id sandbox:req:lifecycle.die-with-parent-race, version 0}
-        {id mount.destination-stays-inside, version 0}
     )}
     {id post-port.exec-log, covered_rules (
         sandbox:req:seccomp.exec-log
     ), covered_claims (
         {impl_name main, rule sandbox:req:seccomp.exec-log}
+    ), rule_versions_seen (
+        {id sandbox:req:seccomp.exec-log, version 0}
     )}
     {id post-port.fail-closed, covered_rules (
         sandbox:req:landlock.newer-abi-reported
@@ -296,13 +289,14 @@ impl_evidence (
     ), covered_claims (
         {impl_name main, rule sandbox:req:mount.table-by-id}
     ), rule_versions_seen (
-        {id hardening.no-silent-degradation, version 0}
         {id sandbox:req:mount.table-by-id, version 0}
     )}
     {id post-port.preflight, covered_rules (
         sandbox:req:hardening.preflight
     ), covered_claims (
         {impl_name main, rule sandbox:req:hardening.preflight}
+    ), rule_versions_seen (
+        {id sandbox:req:hardening.preflight, version 0}
     )}
     {id post-port.review-findings, covered_rules (
         sandbox:req:config.paths-round-trip
@@ -392,5 +386,12 @@ impl_evidence (
         {impl_name main, rule sandbox:req:mount.destination-pinned}
     ), rule_versions_seen (
         {id sandbox:req:mount.destination-pinned, version 0}
+    )}
+    {id upstream-sync.mount-setattr, covered_rules (
+        sandbox:req:mount.setattr-recursive
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:mount.setattr-recursive}
+    ), rule_versions_seen (
+        {id sandbox:req:mount.setattr-recursive, version 0}
     )}
 )

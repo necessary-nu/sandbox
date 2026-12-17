@@ -562,6 +562,14 @@ children (
                     main ([spec:sandbox:req:mount.setattr-recursive])
                 }
                 deps (upstream-sync.dest-pin)
+                log (
+                    {
+                        at 2026-12-17T19:23:04.882089Z
+                        author "brendan@necessary.nu"
+                        kind @status
+                        text "Todo → Doing (nplan start)"
+                    }
+                )
             }
 
             {
