@@ -394,4 +394,18 @@ impl_evidence (
     ), rule_versions_seen (
         {id sandbox:req:mount.setattr-recursive, version 0}
     )}
+    {id upstream-sync.sync-fd, covered_rules (
+        sandbox:req:fd.multiple-sync-fd
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:fd.multiple-sync-fd}
+    ), rule_versions_seen (
+        {id sandbox:req:fd.multiple-sync-fd, version 0}
+    )}
+    {id upstream-sync.umask, covered_rules (
+        sandbox:req:lifecycle.umask
+    ), covered_claims (
+        {impl_name main, rule sandbox:req:lifecycle.umask}
+    ), rule_versions_seen (
+        {id sandbox:req:lifecycle.umask, version 0}
+    )}
 )
